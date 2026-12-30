@@ -388,16 +388,6 @@ extern "C" __global__ void h146_l2pf(const unsigned char* src, long long bytes) 
     asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(src + o), "r"((u32)n) : "memory");
   }
 }
-
-// ---------------- bench helpers: an SM occupier (1 CTA per SM via SMEM) and a spin predecessor
-extern "C" __global__ void h146_occ(u64* ts, unsigned ns) {
-  extern __shared__ __align__(128) unsigned char sm[];
-  u64 t0, t1;
-  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
-  if (ts && threadIdx.x == 0) ts[2 * blockIdx.x] = t0;
-  do { asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t1)); sm[threadIdx.x] = (u8)t1; } while (t1 - t0 < ns);
-  if (ts && threadIdx.x == 0) ts[2 * blockIdx.x + 1] = t1;
-}
 """
 
 
@@ -412,13 +402,11 @@ def _kernels(cph: int, nst: int, evf: int = 1, wkreg: int = 0, qfirst: int = 1):
     mt, ct = 16 // cph, 32 // cph
     smem = nst * 16384 + 8 * 3088 + 128 + 16 * 32 * 8 + 8 * 32 * 16 + 2 * nst * 8 + 8
     k = jit.load(cubin, "h146_abs6", (288, 1, 1), smem)
-    ko = jit.load(cubin, "h146_occ", (256, 1, 1), 200 * 1024)
     kp = jit.load(cubin, "h146_l2pf", (256, 1, 1), 0)
     cu = jit.driver()
     A = cu.CUfunction_attribute
-    for kk in (k, ko):
-        jit.check(cu.cuFuncSetAttribute(kk.function, A.CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100), "carveout")
-    return k, ko, kp
+    jit.check(cu.cuFuncSetAttribute(k.function, A.CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100), "carveout")
+    return k, kp
 
 
 class _PX(ctypes.Structure):
@@ -497,26 +485,6 @@ class Abs6:
     def l2_prefetch(self, stream=None):
         from sgl_nvidia_mega.common import jit
 
-        kp = _kernels(*self.kcfg)[2]
+        kp = _kernels(*self.kcfg)[1]
         s = torch.cuda.current_stream().cuda_stream if stream is None else stream
         jit.launch(kp, (1, 1, 1), [ctypes.c_void_p(self.blob.data_ptr()), ctypes.c_longlong(self.blob.numel())], s)
-
-
-def occupy(nctas: int, ns: int, ts=None, kcfg=(4, 11, 1, 0, 1), stream=None):
-    from sgl_nvidia_mega.common import jit
-
-    ko = _kernels(*kcfg)[1]
-    s = torch.cuda.current_stream().cuda_stream if stream is None else stream
-    jit.launch(ko, (nctas, 1, 1), [ctypes.c_void_p(_p(ts)), ctypes.c_uint(ns)], s)
-
-
-def regs(k):
-    from sgl_nvidia_mega.common import jit
-
-    cu = jit.driver()
-    A = cu.CUfunction_attribute
-    out = []
-    for at in (A.CU_FUNC_ATTRIBUTE_NUM_REGS, A.CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES):
-        r = cu.cuFuncGetAttribute(at, k.function)
-        out.append(int(r[1]) if isinstance(r, tuple) else int(r))
-    return tuple(out)
