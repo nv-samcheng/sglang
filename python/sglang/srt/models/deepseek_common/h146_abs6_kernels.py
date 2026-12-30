@@ -56,7 +56,6 @@ typedef unsigned int u32; typedef unsigned long long u64; typedef unsigned short
 #define S_BN (S_BQ + 8 * QROWB + 128)
 #define S_RED (S_BN + 16 * 32 * 8)
 #define S_BAR (S_RED + 8 * 32 * 16)
-#define SMEM_TOTAL (S_BAR + 2 * NST * 8 + 8)
 #ifndef QFIRST
 #define QFIRST 1              // 1: the producer waits for the inputs and copies q before any weight chunk
 #endif
@@ -85,7 +84,6 @@ static __device__ __forceinline__ uint2 lds64(u32 a) {
 static __device__ __forceinline__ uint4 ldg_v4(const void* p) {
   uint4 v; asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory"); return v;
 }
-static __device__ __forceinline__ u32 ldg_u32(const void* p) { u32 v; asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
 static __device__ __forceinline__ void mbar_init(u32 a, u32 n) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(a), "r"(n) : "memory"); }
 static __device__ __forceinline__ void mbar_expect(u32 a, u32 b) { asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(a), "r"(b) : "memory"); }
 static __device__ __forceinline__ void mbar_arrive(u32 a) { asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(a) : "memory"); }
@@ -112,7 +110,6 @@ static __device__ __forceinline__ uint4 ldg_w(const void* p) {
 static __device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
 static __device__ __forceinline__ void pdl_trigger() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
 static __device__ __forceinline__ u32 mapa(u32 a, u32 rank) { u32 r; asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(rank)); return r; }
-static __device__ __forceinline__ void st_cl16(u32 a, u16 x) { asm volatile("st.shared::cluster.u16 [%0], %1;" :: "r"(a), "h"(x) : "memory"); }
 static __device__ __forceinline__ void cl_arrive_rlx() { asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory"); }
 static __device__ __forceinline__ void cl_arrive_rel() { asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory"); }
 static __device__ __forceinline__ void cl_wait() { asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory"); }
