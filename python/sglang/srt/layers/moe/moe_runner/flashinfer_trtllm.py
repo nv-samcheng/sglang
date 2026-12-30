@@ -2489,7 +2489,7 @@ def _h117_draft_moe_args(hidden_states, topk_output, quant_info, runner_config):
         mod = get_draft_moe_c16(hidden_states.device, router=False)
         if mod is None:
             return None
-    return dict(il=il, scale=float(runner_config.routed_scaling_factor), limit=float(limit), mod=mod)
+    return dict(scale=float(runner_config.routed_scaling_factor), limit=float(limit), mod=mod)
 
 
 @register_fused_func("none", "flashinfer_trtllm")
