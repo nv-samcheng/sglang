@@ -78,8 +78,6 @@ def _module():
             ("run", "h67_smla::Binding::run"),
             ("merge", "h67_smla::Binding::merge"),
             ("mvc", "h67_smla::Binding::mvc"),
-            ("run_cm", "h67_smla::Binding::run_cm"),
-            ("uv", "h67_smla::Binding::uv"),
             ("muv", "h67_smla::Binding::muv"),
         ],
         extra_include_paths=[str(Path(sglang.__file__).parent / "kernels/jit/csrc")],
