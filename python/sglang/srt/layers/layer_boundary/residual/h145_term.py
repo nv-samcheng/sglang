@@ -168,13 +168,7 @@ extern "C" __global__ void __launch_bounds__(NT, 1) h145_term(const P p) {
   u32 ov[16];
 #pragma unroll
   for (int k = 0; k < 16; ++k) {
-#if NORM_ORD == 0
     const u32 lo = f2bf((bf2f(zv[k]) * bf2f(wv[k])) * r), hi = f2bf((bf2f(zv[k] >> 16) * bf2f(wv[k] >> 16)) * r);
-#elif NORM_ORD == 1
-    const u32 lo = f2bf((bf2f(zv[k]) * r) * bf2f(wv[k])), hi = f2bf((bf2f(zv[k] >> 16) * r) * bf2f(wv[k] >> 16));
-#else
-    const u32 lo = f2bf(bf2f(f2bf(bf2f(zv[k]) * r)) * bf2f(wv[k])), hi = f2bf(bf2f(f2bf(bf2f(zv[k] >> 16) * r)) * bf2f(wv[k] >> 16));
-#endif
     ov[k] = lo | (hi << 16);
   }
 #pragma unroll
@@ -212,9 +206,11 @@ def _kernel(variant):
     from sgl_nvidia_mega.common import jit
 
     pf, so, no = variant
+    if no != 0:
+        raise ValueError("H145 TERM only supports NORM_ORD=0")
     major, minor = torch.cuda.get_device_capability()
     cubin = jit.compile_source(_SOURCE, f"h145_term_v2_f{pf}_s{so}_n{no}", f"sm_{major}{minor}a",
-                               ("-std=c++17", f"-DPOST_FMA={pf}", f"-DSUM_ORD={so}", f"-DNORM_ORD={no}"))
+                               ("-std=c++17", f"-DPOST_FMA={pf}", f"-DSUM_ORD={so}"))
     return jit.load(cubin, "h145_term", (128, 1, 1), 0)
 
 
