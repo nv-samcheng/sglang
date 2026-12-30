@@ -29,7 +29,6 @@ import torch
 
 HID, NE, TOPK = 4096, 288, 8
 IL = 256
-Q = 16
 THREADS = 288
 
 SOURCE = r"""
@@ -491,26 +490,6 @@ def _kernel(bias_bf16: bool, wout_bf16: bool, defs: tuple):
     A = cu.CUfunction_attribute
     jit.check(cu.cuFuncSetAttribute(k.function, A.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, dyn), "smem attr")
     return k, d
-
-
-def max_active_clusters(kernel, stream: int, q: int = 16) -> int:
-    """Probe: co-resident clusters of q CTAs for this kernel's resources (H117 v1 needed 8 of 16; GB300 gives 7)."""
-    from sgl_nvidia_mega.common import jit
-
-    cu = jit.driver()
-    A = cu.CUfunction_attribute
-    jit.check(cu.cuFuncSetAttribute(kernel.function, A.CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1), "attr")
-    config = cu.CUlaunchConfig()
-    config.gridDimX, config.gridDimY, config.gridDimZ = q * 16, 1, 1
-    config.blockDimX, config.blockDimY, config.blockDimZ = kernel.block
-    config.sharedMemBytes = kernel.shared_memory_bytes
-    config.hStream = cu.CUstream(stream)
-    dims = cu.CUlaunchAttribute()
-    dims.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
-    dims.value.clusterDim.x, dims.value.clusterDim.y, dims.value.clusterDim.z = q, 1, 1
-    config.attrs = [dims]
-    config.numAttrs = 1
-    return int(jit.check(cu.cuOccupancyMaxActiveClusters(kernel.function, config), "cuOccupancyMaxActiveClusters")[0])
 
 
 class _Params(ctypes.Structure):
