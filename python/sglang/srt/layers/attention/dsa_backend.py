@@ -2927,10 +2927,6 @@ class DeepseekSparseAttnBackend(
             )
 
         self.forward_metadata = metadata
-        if h53_glue.CHECK:
-            h53_glue.stage_meta_apply_check(
-                self, bs, req_pool_indices, seq_lens, forward_mode, spec_info
-            )
 
     def init_forward_metadata_replay_cuda_graph_from_precomputed(
         self,
