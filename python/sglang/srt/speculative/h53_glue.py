@@ -12,10 +12,6 @@ torch); DeepGEMM's schedule is the legacy SM100 algorithm, its SPLIT_KV calibrat
 first eager call (and the whole schedule compared on a random sweep; any mismatch disables H53). Page tables are
 written over each row's live prefix only (the stock path also writes uninitialised precompute tails, which no consumer
 reads: they bound reads by the seqlens).
-
-``SGLANG_OPT_DSA_STAGE_METADATA_KERNEL_CHECK=1``: every call also runs the stock path into the real buffers and H53 into shadow buffers, and
-compares every element H53 writes (page tables over the live prefix) on the device, captured into the graphs; counts
-are logged by ``check_report()`` (spec-step stats). The served values are the stock ones in this mode.
 """
 
 from __future__ import annotations
@@ -35,9 +31,10 @@ def _on(name: str) -> bool:
 
 
 ENABLED = _on("SGLANG_OPT_DSA_STAGE_METADATA_KERNEL")
-CHECK = _on("SGLANG_OPT_DSA_STAGE_METADATA_KERNEL_CHECK")
+CHECK = False  # Read by the GLM-5 verify page-view guard in dsa_indexer_kpool.py.
+if _on("SGLANG_OPT_DSA_STAGE_METADATA_KERNEL_CHECK"):
+    raise RuntimeError("Unset SGLANG_OPT_DSA_STAGE_METADATA_KERNEL_CHECK. H53 shadow comparison was removed.")
 SHARED_DRAFT_PREFIX = _on("SGLANG_OPT_DSA_DRAFT_SHARED_PREFIX")
-DIAG = _on("SGLANG_OPT_DSA_STAGE_METADATA_KERNEL_DIAG")
 STAGES = os.environ.get("SGLANG_OPT_DSA_STAGE_METADATA_KERNEL_STAGES", "decode,verify,extend").split(",")
 PAGE_CTAS = int(os.environ.get("SGLANG_OPT_DSA_STAGE_METADATA_KERNEL_PAGE_CTAS", "592"))
 # One request, one backend, GLM KPool 4 and MTP5. Zero keeps the general kernel.
@@ -86,9 +83,6 @@ def _v2_written(rows: int) -> Optional[bool]:
     if rows > _V2_PROBE_ROWS:
         return True
     return _state["v2w"][rows]
-_stats = {MODE_DECODE: [0, 0], MODE_VERIFY: [0, 0], MODE_EXTEND: [0, 0]}  # host calls, declines
-_check = {}  # mode -> (checked device counter, mismatch device counter)
-_last_report = {}
 
 
 def _log_once(key: str, msg: str, *args) -> None:
@@ -98,7 +92,6 @@ def _log_once(key: str, msg: str, *args) -> None:
 
 
 def _decline(mode: int, reason: str) -> bool:
-    _stats[mode][1] += 1
     _log_once(f"decline:{mode}:{reason}", "%s declined: %s (stock path)", _MODE_NAME[mode], reason)
     return False
 
@@ -218,16 +211,11 @@ def _check_i32(t: Optional[torch.Tensor], name: str, numel_min: int = 0) -> Opti
 
 
 class _Plan:
-    """Slots for one (stage, bs) plus the CHECK compare spec. Rebuilt when any buffer pointer changes."""
+    """Slots for one (stage, bs). Rebuilt when any buffer pointer changes."""
 
-    def __init__(self, mode, slots, dsts, page_spec, key):
-        self.mode = mode
+    def __init__(self, slots, dsts):
         self.slots = slots  # CPU int64 [_NSLOT]
-        self.dsts = dsts  # per backend: {field: (tensor, compare_numel or None for page tables)}
-        self.page_spec = page_spec  # (rows, max_len, pps, kpool, next_n, add) for the live masks
-        self.key = key
-        self.shadow = None
-        self.shadow_slots = None
+        self.dsts = dsts  # Keep destination tensors alive for pointers stored in slots.
         self.refresh = []
 
 
@@ -471,8 +459,7 @@ def _build(mode, backends, mds, bs, seq_lens, req_pool_indices, acc, add) -> Tup
         if "k_wloc" in d:
             s[base + _DI["k_wloc_s0"]] = d["k_wloc"][0].stride(0)
     slots = torch.tensor(s, dtype=torch.int64, device="cpu")
-    page_spec = (rows, max_len, b0.real_page_span, b0.dsa_index_kpool, n, add, bs)
-    pl = _Plan(mode, slots, dsts, page_spec, None)
+    pl = _Plan(slots, dsts)
     pl.refresh = refresh
     return None, pl
 
@@ -495,109 +482,12 @@ def _get_plan(mode, backends, mds, bs, seq_lens, req_pool_indices, acc, add):
         err, pl = _build(mode, backends, mds, bs, seq_lens, req_pool_indices, acc, add)
         if err:
             return err, None
-        pl.key = key
         _plans[key] = pl
-        if DIAG:
-            _log_once(f"diag:{mode}:{bs}", "%s bs %d plan: %s", _MODE_NAME[mode], bs,
-                      {k: v for k, v in zip(_G, pl.slots.tolist()) if not k.endswith("ptr")})
-            for j, d in enumerate(pl.dsts):
-                _log_once(f"diagd:{mode}:{bs}:{j}", "%s bs %d dst %d: %s", _MODE_NAME[mode], bs, j,
-                          {k: (tuple(t.shape), str(t.dtype).replace("torch.", ""), cnt) for k, (t, cnt) in d.items()})
     return None, pl
 
 
 def _launch(slots: torch.Tensor, anchor: torch.Tensor) -> None:
     _module().h53_stage_meta(slots, anchor)
-
-
-# ---------------------------------------------------------------------------------------------------------------
-# CHECK: shadow launch + on-device compare (captured)
-# ---------------------------------------------------------------------------------------------------------------
-
-
-_SENT = -1515870811  # 0xA5A5A5A5 as int32
-
-
-def _check_counters(mode, device):
-    c = _check.get(mode)
-    if c is None:
-        c = (torch.zeros(1, dtype=torch.int64, device=device), torch.zeros(1, dtype=torch.int64, device=device),
-             torch.zeros(1, dtype=torch.int64, device=device))
-        _check[mode] = c
-    return c
-
-
-def _live_cols(pl: _Plan, seq_lens: torch.Tensor) -> torch.Tensor:
-    rows, max_len, pps, kpool, n, add, bs = pl.page_spec
-    s = seq_lens[:bs].to(torch.int32)
-    if pl.mode == MODE_DECODE:
-        kv = s + add
-    elif pl.mode == MODE_VERIFY:
-        kv = (s + n).repeat_interleave(n)
-    else:
-        kv = s.repeat_interleave(n)
-    blocks = torch.div(kv + 127, 128, rounding_mode="trunc").clamp(min=0, max=(max_len + 127) // 128)
-    return (blocks * 128).clamp(max=max_len).to(torch.int64)  # [rows]
-
-
-def _run_check(pl: _Plan, seq_lens: torch.Tensor, anchor: torch.Tensor) -> None:
-    device = anchor.device
-    if pl.shadow is None:
-        shadow = []
-        s = pl.slots.clone()
-        for j, d in enumerate(pl.dsts):
-            sd = {}
-            for k, (t, cnt) in d.items():
-                st = torch.empty_like(t)
-                sd[k] = st
-                s[_BASE + j * _PER + _DI[k]] = st.data_ptr()
-            shadow.append(sd)
-        pl.shadow, pl.shadow_slots = shadow, s
-    for sd in pl.shadow:
-        for st in sd.values():
-            st.fill_(_SENT)
-    _launch(pl.shadow_slots, anchor)
-    checked, bad, bad_first = _check_counters(pl.mode, device)
-    rows, max_len, pps, kpool, n, add, bs = pl.page_spec
-    live = _live_cols(pl, seq_lens)  # [rows]
-    for j, d in enumerate(pl.dsts):
-        for k, (t, cnt) in d.items():
-            st = pl.shadow[j][k]
-            if cnt is not None:
-                diff = (st.reshape(-1)[:cnt] != t.reshape(-1)[:cnt]).sum()
-            elif k in ("pt1", "rpt", "prpt"):
-                div = 1 if k == "pt1" else (pps if k == "rpt" else pps * kpool)
-                lc = torch.div(live + div - 1, div, rounding_mode="floor")
-                if k == "prpt":
-                    lc = lc.clamp(max=t.shape[1])
-                cols = torch.arange(t.shape[1], device=device)
-                mask = cols[None, :] < lc[:, None]
-                diff = ((st[:rows] != t[:rows]) & mask).sum()
-            elif k == "ctx":
-                diff = (st != t).sum()
-            elif k == "k_wloc":
-                diff = (st[:bs] != t[:bs]).sum()
-            else:
-                continue
-            bad.add_(diff)
-            bad_first.add_(torch.where((bad_first == 0) & (diff > 0), 1000 * (j + 1) + _DI[k], 0))
-    checked.add_(1)
-
-
-def check_report(force: bool = False) -> Optional[str]:
-    """Read the CHECK counters (one D2H per stage); call outside capture."""
-    if not CHECK or not _check or _capturing():
-        return None
-    parts = []
-    for mode, (c, b, f) in sorted(_check.items()):
-        cv, bv, fv = int(c.item()), int(b.item()), int(f.item())
-        parts.append(f"{_MODE_NAME[mode]} checked {cv} mismatched {bv}" + (f" first dst/field code {fv}" if bv else ""))
-    msg = "; ".join(parts)
-    if force or msg != _last_report.get("m"):
-        _last_report["m"] = msg
-        logger.info("H53 CHECK: %s; host calls/declines %s", msg,
-                    {_MODE_NAME[m]: tuple(v) for m, v in _stats.items()})
-    return msg
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -608,8 +498,8 @@ def check_report(force: bool = False) -> Optional[str]:
 def bind_shared_draft_prefix(runner) -> None:
     """Bind the read-only DSA prefix before capturing any draft graph variant.
 
-    Keep the individual metadata allocations intact. H53 declines and its
-    CHECK reference can therefore still fill all siblings normally. The
+    Keep individual metadata allocations intact. If H53 declines, the
+    stock fallback can still fill all siblings normally. The
     captured forwards read step zero in either case. Counters, write slots,
     positions and indexer results stay local to the draft steps.
     """
@@ -685,7 +575,6 @@ def _stage_meta_decode_multi_impl(multi, forward_batch) -> bool:
     """DeepseekSparseAttnMultiStepBackend._init_forward_metadata_replay (CUDA, kpool fusion path)."""
     if not ENABLED or "decode" not in STAGES:
         return False
-    _stats[MODE_DECODE][0] += 1
     backends = multi.attn_backends[: multi.speculative_num_steps - 1]
     if backends and backends[0].draft_decode_len:
         backends = list(multi.attn_backends)  # the stock chain branch refreshes every backend
@@ -717,11 +606,6 @@ def _stage_meta_decode_multi_impl(multi, forward_batch) -> bool:
         if err:
             return _decline(MODE_DECODE, err)
         plans.append(pl)
-    if CHECK:
-        multi._h53_stock_replay(forward_batch)
-        for pl in plans:
-            _run_check(pl, seq_lens, seq_lens)
-        return True
     for be in backends:
         be.set_dsa_prefill_impl(forward_batch=None)
     for pl in plans:
@@ -746,7 +630,6 @@ def _stage_meta_apply_impl(backend, bs, req_pool_indices, seq_lens, forward_mode
         return False
     if _MODE_NAME[mode] not in STAGES:
         return False
-    _stats[mode][0] += 1
     err = _common_checks(backend)
     if err:
         return _decline(mode, err)
@@ -766,8 +649,6 @@ def _stage_meta_apply_impl(backend, bs, req_pool_indices, seq_lens, forward_mode
     err, pl = _get_plan(mode, [backend], [md], bs, seq_lens, req, acc, 0)
     if err:
         return _decline(mode, err)
-    if CHECK:
-        return False  # caller runs the stock path, then calls stage_meta_apply_check
     backend.set_dsa_prefill_impl(forward_batch=None)
     _launch(pl.slots, seq_lens)
     for f in pl.refresh:
@@ -775,29 +656,6 @@ def _stage_meta_apply_impl(backend, bs, req_pool_indices, seq_lens, forward_mode
     backend.forward_metadata = md
     _log_once(f"on:{mode}", "%s on (one launch)", _MODE_NAME[mode])
     return True
-
-
-def _stage_meta_apply_check_impl(backend, bs, req_pool_indices, seq_lens, forward_mode, spec_info) -> None:
-    """CHECK mode, after the stock _apply_cuda_graph_metadata: shadow H53 launch + compare."""
-    if not (ENABLED and CHECK):
-        return
-    mode = MODE_VERIFY if forward_mode.is_target_verify() else (
-        MODE_EXTEND if forward_mode.is_draft_extend_v2() else None)
-    if mode is None or _MODE_NAME[mode] not in STAGES or _common_checks(backend):
-        return
-    md = backend.decode_cuda_graph_metadata.get(bs)
-    if md is None:
-        return
-    acc = None
-    if mode == MODE_EXTEND and spec_info is not None:
-        acc = getattr(spec_info, "num_accept_tokens", None)
-        if acc is not None:
-            acc = acc[:bs]
-    err, pl = _get_plan(mode, [backend], [md], bs, seq_lens[:bs], req_pool_indices[:bs], acc, 0)
-    if err:
-        _decline(mode, err)
-        return
-    _run_check(pl, seq_lens[:bs], seq_lens)
 
 
 def _guard(fn, mode_of, *args):
@@ -822,9 +680,3 @@ def stage_meta_apply(backend, bs, req_pool_indices, seq_lens, forward_mode, spec
     if not ENABLED:
         return False
     return _guard(_stage_meta_apply_impl, None, backend, bs, req_pool_indices, seq_lens, forward_mode, spec_info)
-
-
-def stage_meta_apply_check(backend, bs, req_pool_indices, seq_lens, forward_mode, spec_info) -> None:
-    if not ENABLED:
-        return None
-    _guard(_stage_meta_apply_check_impl, None, backend, bs, req_pool_indices, seq_lens, forward_mode, spec_info)
