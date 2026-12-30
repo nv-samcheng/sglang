@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import ctypes
 import functools
-import logging
 import os
 from typing import Optional
 
@@ -43,15 +42,12 @@ _TP4_M1 = int(os.environ.get("SGLANG_OPT_NEXTN_DRAFT_HOP_TP4_M1", "0"))
 if not 0 <= _TP4_M1 <= 7:
     raise ValueError("SGLANG_OPT_NEXTN_DRAFT_HOP_TP4_M1 must be in [0, 7]")
 
-logger = logging.getLogger(__name__)
-
 NT = 256
 HID = 4096
 GRID = 128
 RPC = HID // GRID
 BLK = 2048  # argmax split width (NT * 8)
 MAXR = 16
-CAND_OFF = 0
 AR_OFF = 1 << 16
 
 SOURCE = r"""
