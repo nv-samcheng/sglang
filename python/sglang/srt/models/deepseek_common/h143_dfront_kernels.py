@@ -751,18 +751,6 @@ extern "C" __global__ void __launch_bounds__(NT + 32, 2) h143_qprep_k(const PB p
 #endif
   TS(p, 4);
 }
-
-// ------------------------------------------------------------------ bench predecessor (hop-shaped)
-extern "C" __global__ void h143_pred(u64* ts, unsigned ns, int trig_early, const uint4* src, uint4* dst, int n16) {
-  extern __shared__ __align__(128) unsigned char sm[];
-  if (trig_early) pdl_trigger();
-  pdl_wait();
-  u64 t0, t1;
-  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
-  do { asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t1)); sm[threadIdx.x] = (u8)t1; } while (t1 - t0 < ns);
-  if (dst && blockIdx.x == 0) for (int i = threadIdx.x; i < n16; i += blockDim.x) dst[i] = src[i];  // the hop's output
-  if (ts && threadIdx.x == 0) ts[blockIdx.x] = t1;
-}
 """
 
 
@@ -790,12 +778,11 @@ def _kernels(nh: int, ncta_a: int, g: int, trig_a_early: int, trig_b_early: int,
         kb = jit.load(cubin, "h143_qprep_k", (288, 1, 1), sm_c) if kvw else jit.load(cubin, "h143_qprep_c", (256, 1, 1), sm_c)
     else:
         kb = jit.load(cubin, "h143_qprep", (256, 1, 1), smem_b)
-    kp = jit.load(cubin, "h143_pred", (256, 1, 1), 78 * 1024)
     cu = jit.driver()
     A = cu.CUfunction_attribute
-    for k in (ka, kb, kp):  # max shared carveout, so FA / FB / the predecessor can co-reside on one SM
+    for k in (ka, kb):  # max shared carveout, so FA / FB can co-reside on one SM
         jit.check(cu.cuFuncSetAttribute(k.function, A.CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100), "carveout")
-    return ka, kb, kp
+    return ka, kb
 
 
 class _PA(ctypes.Structure):
@@ -845,7 +832,7 @@ class DFront:
     def front_a(self, x, stream=None, donorm=True):
         from sgl_nvidia_mega.common import jit
 
-        ka, _, _ = _kernels(*self.cfg)
+        ka, _ = _kernels(*self.cfg)
         s = torch.cuda.current_stream().cuda_stream if stream is None else stream
         assert x.dtype == torch.bfloat16 and x.numel() == HID and x.is_contiguous()
         A = _PA(x=_p(x), wn=_p(self.w_in_norm), w=_p(self.w_qkva), out=_p(self.lat), ts=_p(self.ts_a), eps=self.eps,
@@ -856,7 +843,7 @@ class DFront:
     def qprep(self, qout, kv, loc, kv_stride, *, qnope_out=None, kvn_out=None, stream=None):
         from sgl_nvidia_mega.common import jit
 
-        _, kb, _ = _kernels(*self.cfg)
+        _, kb = _kernels(*self.cfg)
         s = torch.cuda.current_stream().cuda_stream if stream is None else stream
         assert qout.dtype == torch.uint8 and qout.numel() == self.nh * 512 and kv.dtype == torch.uint8
         B = _PB(lat=_p(self.lat), wqn=_p(self.w_qn), wkvn=_p(self.w_kvn), wqb=_p(self.w_qb), wkc=_p(self.w_kc_t),
@@ -872,25 +859,3 @@ class DFront:
         lat = self.front_a(x, stream)
         self.qprep(qout, kv, loc, kv_stride, qnope_out=qnope_out, kvn_out=kvn_out, stream=stream)
         return lat
-
-
-def pred(ns: int, trig_early: int, ts=None, ctas: int = 129, cfg=(8, 128, 16, 1, 1, 0, 0), src=None, dst=None):
-    from sgl_nvidia_mega.common import jit
-
-    _, _, kp = _kernels(*cfg)
-    s = torch.cuda.current_stream().cuda_stream
-    n16 = 0 if dst is None else dst.numel() * dst.element_size() // 16
-    jit.launch(kp, (ctas, 1, 1), [ctypes.c_void_p(_p(ts)), ctypes.c_uint(ns), ctypes.c_int(trig_early),
-                                  ctypes.c_void_p(_p(src)), ctypes.c_void_p(_p(dst)), ctypes.c_int(n16)], s)
-
-
-def regs(k):
-    from sgl_nvidia_mega.common import jit
-
-    cu = jit.driver()
-    A = cu.CUfunction_attribute
-    out = []
-    for at in (A.CU_FUNC_ATTRIBUTE_NUM_REGS, A.CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES):
-        r = cu.cuFuncGetAttribute(at, k.function)
-        out.append(int(r[1]) if isinstance(r, tuple) else int(r))
-    return tuple(out)
