@@ -127,8 +127,6 @@ class IndexTopKShareState:
             spec_info.dsa_topk_indices = None
         from sglang.srt.layers.attention import dsa_backend as _dsa
 
-        # H124: the round scope of the padded top-k table reuse (no-op unless SGLANG_OPT_DSA_DRAFT_PAD_PAGE_TABLE_REUSE=1).
-        _dsa.h124_pad_round(object() if _dsa._H124_PAD_REUSE else None)
         try:
             if _PAD_SEED and spec_info.dsa_topk_indices is not None:
                 spec_info.dsa_topk_indices = _pad_mtp_seed(
@@ -136,7 +134,6 @@ class IndexTopKShareState:
                 )
             yield cls.from_mtp_carry(forward_batch)
         finally:
-            _dsa.h124_pad_round(None)
             spec_info.dsa_topk_indices = None
             forward_batch.reuse_dsa_topk_indices = False
 
