@@ -1,41 +1,15 @@
 # NVIDIA megakernel versions in Docker images
 
-## Branch `glm53-flash-agentx/gb300-lowlat`
+## GLM-5.3-Flash on GB300
 
-This branch is `glm53-flash-agentx/consolidated` plus the GB300 GLM-5.3-Flash low-latency
-decode work (all opt-in: env flags default off). `docker/Dockerfile` builds Mega from
-`https://github.com/sgl-project/sgl-nvidia-mega.git` at `GLM53_FLASH_AGENTX_MEGA_COMMIT`,
-which equals `docker/mega-release-ref.txt`: the head of sgl-nvidia-mega branch
-`glm53-flash-agentx/gb300-lowlat`. It also pins `ai-dynamo`/`ai-dynamo-runtime`
-`1.9.0.dev20261210` and `nixl`/`nixl-cu13` `1.5.2`, the versions in
-`lmsysorg/sglang:dev-glm53-flash-agentx@sha256:0dd53a4da901e196f9af84923cc7b4464c78670cd05ffa1c948f719be30516d9`.
+Use the original runtime image with the SGLang and Mega sources exported
+together by `agentx/prepare.py` from the paired checkouts. The Dockerfiles
+fetch a different Mega revision and cannot reproduce the four source profiles.
 
-Build the image with `release-agentx-image.yml`, which publishes `lmsysorg/sglang-agentx:<tag>`:
-
-```bash
-gh workflow run release-agentx-image.yml -R sgl-project/sglang \
-  -f branch=glm53-flash-agentx/gb300-lowlat -f tag=<tag>
-```
-
-## Branch `glm53-flash-agentx/consolidated`
-
-On this branch, `docker/Dockerfile` always builds Mega from
-`https://github.com/sgl-project/sgl-nvidia-mega.git` at
-`GLM53_FLASH_AGENTX_MEGA_COMMIT`, which equals `docker/mega-release-ref.txt`: the head
-of sgl-nvidia-mega PR #143 (`glm5-next-sm103`) when it was pinned, also held by branch
-`glm53-flash-agentx/consolidated`. It ignores the `SGL_NVIDIA_MEGA_REF` /
-`SGL_NVIDIA_MEGA_COMMIT` arguments that CI passes (Mega `main`), so CI and local
-builds of this branch contain the same Mega commit. To move the pin (for example to a
-newer PR #143 head), update both.
-
-`lmsysorg/sglang:dev-glm53-flash-agentx` (alias `dev-cu13-glm53-flash-agentx`,
-`linux/amd64` and `linux/arm64`) is built from this branch by
-`release-docker-dev.yml`:
-
-```bash
-gh workflow run release-docker-dev.yml -R sgl-project/sglang \
-  --ref glm53-flash-agentx/consolidated -f tag=glm53-flash-agentx
-```
+The primary Dockerfile uses `GLM53_FLASH_AGENTX_MEGA_COMMIT` and ignores
+`SGL_NVIDIA_MEGA_REF` and `SGL_NVIDIA_MEGA_COMMIT`. Keep its default pin in
+sync with `docker/mega-release-ref.txt`. The CUDA 13.4 Dockerfile accepts
+the latter two arguments and defaults to the head of Mega PR #143.
 
 The rest of this file describes Mega selection on SGLang `main`.
 
