@@ -15,18 +15,6 @@ the model's generation config, ignore_eos, fixed max_new_tokens):
    use (the nvidia-mega speculative step graph) are then captured here.
 3. A radix-cache flush, so no warmup KV stays resident.
 
-Before 1, a prefill shape ladder (SGLANG_SERVING_WARMUP_PREFILL, default on): one
-prefill per token-count bucket the prefill kernels specialize on (powers of two,
-every split-K bucket of the mHC pre-norm, the chunk size and a multi-chunk prompt),
-cold and as an extend of a cached prefix below and above the DSA top-k, each with
-one output token, then batches of 2-4 prompts at once. It builds every lazily compiled prefill kernel (DeepGEMM / TileLang
-mHC pre-norm per split-K, FlashInfer FP4 GEMM tiles per M, Triton specializations)
-before serving.
-
-On a PD prefill worker (which serves no decode), only the ladder runs, its requests
-carrying SGLang's fake bootstrap host; it runs inside the worker's own startup warmup
-request (Dynamo's warmup_prefill_engine), hooked in TokenizerManager.generate_request.
-
 Nothing persists beyond the process: it is a plain warmup, not a cache. The
 prompts are fixed pseudo-random token ids, length-blind and unrelated to any
 workload. Numerics are untouched (same kernels, same paths as serving).
@@ -76,23 +64,6 @@ def _disagg_mode(tm: TokenizerManager) -> str:
     return str(getattr(tm.server_args, "disaggregation_mode", None) or "null")
 
 
-def should_run_on_request(tm: TokenizerManager, obj) -> bool:
-    """A PD prefill worker's own warmup request (fake bootstrap host): run the
-    ladder before it, so it lands in startup."""
-    if not enabled() or getattr(tm, _DONE_ATTR, False):
-        return False
-    if _disagg_mode(tm) != "prefill" or not isinstance(obj, GenerateReqInput):
-        return False
-    rid = obj.rid if isinstance(obj.rid, str) else None
-    if rid is not None and rid.startswith("serving-warmup"):
-        return False
-    from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
-
-    host = obj.bootstrap_host
-    hosts = host if isinstance(host, list) else [host]
-    return any(h == FAKE_BOOTSTRAP_HOST for h in hosts)
-
-
 async def _one(tm: TokenizerManager, rid: str, ids: List[int], sp: Dict) -> int:
     obj = GenerateReqInput(input_ids=ids, sampling_params=dict(sp), rid=rid, stream=False)
     if _disagg_mode(tm) != "null":
@@ -106,78 +77,6 @@ async def _one(tm: TokenizerManager, rid: str, ids: List[int], sp: Dict) -> int:
         pass
     meta = (out or {}).get("meta_info", {}) if isinstance(out, dict) else {}
     return int(meta.get("completion_tokens") or 0)
-
-
-def _split_k_reps(max_tokens: int) -> List[int]:
-    """One token count per split-K bucket of the mHC pre-norm (see mhc_pre)."""
-    try:
-        from sglang.kernels.ops.layernorm.mhc import _compute_num_split_for_mhc_pre
-    except Exception:  # noqa: BLE001 - no mHC kernels on this platform
-        return []
-    reps = {}
-    for n in range(64, max_tokens + 1, 64):
-        reps[_compute_num_split_for_mhc_pre(n, 16384)] = n
-    return sorted(reps.values())
-
-
-async def _prefill_ladder(tm, rng, vocab, sp, chunk: int) -> int:
-    """Cold prefills and prefix extends over every prefill shape bucket."""
-    max_tokens = chunk
-    sizes = {1, 3, 8, 16, 17, 33, 100}
-    p = 32
-    while p <= max_tokens:
-        sizes.add(p)
-        sizes.add(max(1, p - 1))
-        p *= 2
-    sizes.update(_split_k_reps(max_tokens))
-    sizes.add(max_tokens)
-    sizes = sorted(s for s in sizes if 1 <= s <= max_tokens)
-    one = {**sp, "max_new_tokens": 1}
-    count = 0
-    t0 = time.perf_counter()
-    # Cold prompts of every size (plus one that spans 2.5 chunks: chunk
-    # continuations with a growing prefix).
-    for n in sizes + [chunk * 2 + chunk // 2]:
-        await _one(tm, f"serving-warmup-cold-{n}", _ids(rng, n, vocab), one)
-        count += 1
-    t1 = time.perf_counter()
-    # Extends of a cached prefix below and above the DSA top-k (2048).
-    for plen, ext in ((1024, [s for s in sizes if s <= 2048]), (8192, sizes)):
-        prefix = _ids(rng, plen, vocab)
-        await _one(tm, f"serving-warmup-pfx-{plen}", prefix, one)
-        count += 1
-        for n in ext:
-            await _one(
-                tm, f"serving-warmup-ext-{plen}-{n}", prefix + _ids(rng, n, vocab), one
-            )
-            count += 1
-    # Multi-request prefill batches (2..4 sequences at once, cold and extend):
-    # kernels specialized on the batch's sequence count.
-    for k in (2, 3, 4):
-        await asyncio.gather(
-            *[
-                _one(tm, f"serving-warmup-multi{k}-{j}", _ids(rng, 64 + 96 * j, vocab), one)
-                for j in range(k)
-            ]
-        )
-        await asyncio.gather(
-            *[
-                _one(
-                    tm,
-                    f"serving-warmup-multi{k}-ext-{j}",
-                    prefix + _ids(rng, 32 + 160 * j, vocab),
-                    one,
-                )
-                for j in range(k)
-            ]
-        )
-        count += 2 * k
-    logger.info(
-        "Serving warmup: prefill ladder %d requests (%d sizes up to %d), cold %.1f s, "
-        "extend %.1f s",
-        count, len(sizes), max_tokens, t1 - t0, time.perf_counter() - t1,
-    )
-    return count
 
 
 async def run_serving_warmup(tm: TokenizerManager) -> None:
@@ -214,11 +113,6 @@ async def run_serving_warmup(tm: TokenizerManager) -> None:
         mode, prefix_len, extend_len, max_bs, new_tokens, sp,
     )
 
-    # 0. Prefill shape ladder (every worker that prefills).
-    if mode != "decode" and os.environ.get(
-        "SGLANG_SERVING_WARMUP_PREFILL", "1"
-    ).strip() not in ("0", "false"):
-        await _prefill_ladder(tm, rng, vocab, sp, chunk)
     if mode == "prefill":
         await _flush(tm, t_start)
         return
