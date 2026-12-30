@@ -460,7 +460,6 @@ else:
 logger = logging.getLogger(__name__)
 
 
-_H137_TRACE = int(os.environ.get("SGLANG_OPT_SPEC_DECODE_TRACE", "0") or 0) > 0
 _H137_FOLD = os.environ.get("SGLANG_OPT_SPEC_STEP_GRAPH_PRELUDE_FOLD", "").strip().lower() in ("1", "true", "yes", "on")
 
 def _h79_seq_ordered() -> bool:
@@ -2422,13 +2421,6 @@ class Scheduler(
             self.running_batch = plan.running_batch
             batch = plan.batch_to_run
             self.cur_batch_for_debug = batch
-            if _H137_TRACE:
-                from sglang.srt.speculative import h137_glue
-
-                h137_glue.trace_tick(
-                    bool(batch) and batch.forward_mode.is_decode(),
-                    get_parallel().tp_rank == 0,
-                )
 
             # Launch the current batch
             if batch:
@@ -7687,17 +7679,6 @@ def run_scheduler_process(
     display_dp_rank: Optional[int] = None,
     display_moe_ep_rank: Optional[int] = None,
 ):
-    # H151: the CUDA Sanitizer can only report kernel code addresses for contexts created after it subscribed, so
-    # the mega top-k code prefetch (SGLANG_NVIDIA_MEGA_TOPK_CODE_L2_PREFETCH=1) subscribes here, before this rank's CUDA
-    # init. Mega reads the range at its first eager DSA layer and unsubscribes before any decode graph capture.
-    if os.environ.get("SGLANG_NVIDIA_MEGA_TOPK_CODE_L2_PREFETCH", "0").strip() not in ("", "0"):
-        try:
-            from sgl_nvidia_mega.common import codepf as _h151_codepf
-
-            _h151_rc = _h151_codepf.init("topk_small_batch_cluster_kernel")
-            logger.info(f"H151 sanitizer subscribed before CUDA init (rc={_h151_rc})")
-        except Exception as _h151_e:  # the prefetch then stays off (mega logs it)
-            logger.warning(f"H151 early sanitizer subscription failed: {_h151_e!r}")
     # Load plugins so hooks can override Scheduler and its dependencies.
     load_plugins()
     # Foundry CUDA graph persistence (--cuda-graph-persistence) for this rank.

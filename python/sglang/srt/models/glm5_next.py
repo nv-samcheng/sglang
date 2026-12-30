@@ -353,11 +353,6 @@ class Glm5NextVisionModel(GlmOcrVisionModel):
         )
 
 
-_KDA_VERIFY_FUSED_ONORM = os.environ.get(
-    "SGLANG_OPT_KDA_VERIFY_FUSED_ONORM", "0"
-).strip() not in ("", "0")
-
-
 # SGLANG_OPT_DSA_ABSORB_UNDER_INDEXER=1: in captured target-verify (and decode) graphs, the DSA
 # layers run q_b_proj, the absorbed w_kc bmm and the (no-RoPE) KV write on alt_stream underneath the
 # indexer chain (DeepseekMLAForwardMixin.dsa_decode_absorb_under_indexer, as Kimi-K3.1 does), instead
@@ -749,16 +744,10 @@ class Glm5NextLinearAttention(nn.Module):
         # Offer the output-norm gate to the fused decode kernel (the same
         # attempt-and-verify handoff as Kimi-K3); an unconsumed stash means the
         # backend ran the unfused chain and o_norm is applied here.
-        # SGLANG_OPT_KDA_VERIFY_FUSED_ONORM=1 also offers the gate to the MTP verify kernel
-        # (fused_kda_decode_mtp_dspark already takes onorm_* and folds gated RMSNorm into the
-        # recurrence epilogue); unconsumed -> the unfused o_norm below, as for decode.
         fused_onorm = (
             forward_batch.forward_mode.is_decode()
-            or (
-                _KDA_VERIFY_FUSED_ONORM
-                and forward_batch.forward_mode.is_target_verify()
-            )
-        ) and mixed_qkv.shape[0] < self._kda_fused_decode_max_tokens
+            and mixed_qkv.shape[0] < self._kda_fused_decode_max_tokens
+        )
         if fused_onorm:
             self.attn._k3_onorm_gate = g_proj_states
             self.attn._k3_onorm_consumed = False

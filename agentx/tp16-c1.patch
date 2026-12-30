@@ -36,7 +36,7 @@ index 172e81a23cde8f9631c610b55286b235a6618042..494ac8793cf554c3254f0d82a826a606
 -constexpr int DownGroups = 1;
 +constexpr int DownGroups = I == 128 ? 2 : 1;
 diff --git a/python/sglang/kernels/ops/gemm/h147_dense_mlp.py b/python/sglang/kernels/ops/gemm/h147_dense_mlp.py
-index 05473e4856dfa454b38e8b415593578c13df260b..0a4c470d484f9208d65015a6168e1e97a7b99df3 100644
+index 6eff6a0c5fb9113fe1a003fae57da4759869a94f..b71d5c804345028e98d0c6475189249326f1cae1 100644
 --- a/python/sglang/kernels/ops/gemm/h147_dense_mlp.py
 +++ b/python/sglang/kernels/ops/gemm/h147_dense_mlp.py
 @@ -2 +2 @@
@@ -60,57 +60,57 @@ index 05473e4856dfa454b38e8b415593578c13df260b..0a4c470d484f9208d65015a6168e1e97
 @@ -49 +54 @@ typedef unsigned int u32; typedef unsigned long long u64; typedef unsigned short
 -#define OFF_XB (OFF_DN + 8 * DN_CH)          // +30720
 +#define OFF_XB (OFF_DN + DN_PAIRS * DN_CH)
-@@ -222 +227 @@ static __device__ __forceinline__ void quant16(const float* v, float gs, u32& lo
+@@ -190 +195 @@ static __device__ __forceinline__ void quant16(const float* v, float gs, u32& lo
 -#define V3_OFF_XB (OFF_DN + 8 * DN_CH)       // 112640: x B fragments [256 s][24 lanes] u64; h B fragments alias it
 +#define V3_OFF_XB (OFF_DN + DN_PAIRS * DN_CH)  // x B fragments [256 s][24 lanes] u64, h B fragments alias it
-@@ -256 +261 @@ extern "C" __global__ void __launch_bounds__(512, 1) h147_dense_mlp(const __grid
+@@ -223 +228 @@ extern "C" __global__ void __launch_bounds__(512, 1) h147_dense_mlp(const __grid
 -    for (int w = 0; w < 8; ++w) {
 +    for (int w = 0; w < DN_PAIRS; ++w) {
-@@ -258 +263 @@ extern "C" __global__ void __launch_bounds__(512, 1) h147_dense_mlp(const __grid
+@@ -225 +230 @@ extern "C" __global__ void __launch_bounds__(512, 1) h147_dense_mlp(const __grid
 -      bulk(base + OFF_DN + w * DN_CH, p.wdn + ((u64)b * 8 + w) * DN_CH, DN_CH, sa(&bars[8 + w]));
 +      bulk(base + OFF_DN + w * DN_CH, p.wdn + ((u64)b * DN_PAIRS + w) * DN_CH, DN_CH, sa(&bars[8 + w]));
-@@ -395 +400 @@ extern "C" __global__ void __launch_bounds__(512, 1) h147_dense_mlp(const __grid
+@@ -362 +367 @@ extern "C" __global__ void __launch_bounds__(512, 1) h147_dense_mlp(const __grid
 -  // ---------------- gather h: counter hint (1 thread), then lamport reads of the 96 x M entries
 +  // ---------------- gather h: counter hint (1 thread), then lamport reads of the NGU x M entries
-@@ -426,3 +431,3 @@ extern "C" __global__ void __launch_bounds__(512, 1) h147_dense_mlp(const __grid
+@@ -393,3 +398,3 @@ extern "C" __global__ void __launch_bounds__(512, 1) h147_dense_mlp(const __grid
 -  mbar_wait(sa(&bars[8 + kw]), 0);
 -  TS(11);
 -  {
 +  if (kw < DN_PAIRS) {
 +    mbar_wait(sa(&bars[8 + kw]), 0);
 +    TS(11);
-@@ -459 +464 @@ extern "C" __global__ void __launch_bounds__(512, 1) h147_dense_mlp(const __grid
+@@ -426 +431 @@ extern "C" __global__ void __launch_bounds__(512, 1) h147_dense_mlp(const __grid
 -      for (int w = 1; w < 8; ++w) sum += ldsf(base + V3_OFF_RED + ((w * 2 + t) * 32 + l) * 16 + i * 4);
 +      for (int w = 1; w < DN_PAIRS; ++w) sum += ldsf(base + V3_OFF_RED + ((w * 2 + t) * 32 + l) * 16 + i * 4);
-@@ -472 +477 @@ GU_CH, DN_CH = 10240, 3840
+@@ -439 +444 @@ GU_CH, DN_CH = 10240, 3840
 -def _kernel(defs: tuple):
 +def _kernel(defs: tuple, width: int = 1536):
-@@ -475,0 +481,4 @@ def _kernel(defs: tuple):
+@@ -442,0 +448,4 @@ def _kernel(defs: tuple):
 +    if width not in (768, 1536) or "H147_TP16" in dict(defs):
 +        raise ValueError("invalid H147 width or reserved build option")
 +    if width == 768:
 +        defs += (("H147_TP16", 1),)
-@@ -479 +488,2 @@ def _kernel(defs: tuple):
+@@ -446 +455,2 @@ def _kernel(defs: tuple):
 -    return jit.load(cubin, "h147_dense_mlp", (THREADS, 1, 1), SMEM_BYTES)
 +    smem = SMEM_BYTES - (8 - width // 192) * DN_CH
 +    return jit.load(cubin, "h147_dense_mlp", (THREADS, 1, 1), smem)
-@@ -506 +516 @@ def prepare_weights(wg, wu, sg, su, wd, sd):
+@@ -473 +483 @@ def prepare_weights(wg, wu, sg, su, wd, sd):
 -    wg, wu [I, H/2], sg, su [I, H/16]; wd [H, I/2], sd [H, I/16]. Returns (wgu [96*8*GU_CH], wdn [128*8*DN_CH])."""
 +    wg, wu [I, H/2], sg, su [I, H/16]; wd [H, I/2], sd [H, I/16]. Returns packed gate/up and down chunks."""
-@@ -508 +518,2 @@ def prepare_weights(wg, wu, sg, su, wd, sd):
+@@ -475 +485,2 @@ def prepare_weights(wg, wu, sg, su, wd, sd):
 -    assert (Iw, Hh) == (1536, 4096) and tuple(wd.shape) == (4096, 768)
 +    assert Iw in (1536, 768) and Hh == 4096 and tuple(wd.shape) == (4096, Iw // 2)
 +    assert wg.shape == wu.shape and sg.shape == su.shape == (Iw, 256) and sd.shape == (4096, Iw // 16)
-@@ -517 +528 @@ def prepare_weights(wg, wu, sg, su, wd, sd):
+@@ -484 +495 @@ def prepare_weights(wg, wu, sg, su, wd, sd):
 -    dn = torch.stack([_frag_words(Rd[c], Sd[c], 8, 3) for c in range(128)])
 +    dn = torch.stack([_frag_words(Rd[c], Sd[c], Iw // 192, 3) for c in range(128)])
-@@ -545,2 +556,3 @@ _STATES: dict = {}
+@@ -512,2 +523,3 @@ _STATES: dict = {}
 -def state(device) -> _State:
 -    k = torch.device(device).index
 +def state(device, width: int = 1536) -> _State:
 +    # Each launch increments the shared publication counter by width / 16.
 +    k = (torch.device(device).index, width)
-@@ -561 +573,9 @@ class H147DenseMlp:
+@@ -528 +540,9 @@ class H147DenseMlp:
 -        self.st = state(wgu.device)
 +        width = wgu.numel() // (8 * GU_CH) * 16
 +        if (
@@ -121,16 +121,16 @@ index 05473e4856dfa454b38e8b415593578c13df260b..0a4c470d484f9208d65015a6168e1e97
 +        ):
 +            raise ValueError("invalid H147 packed weights")
 +        self.st = state(wgu.device, width)
-@@ -563 +583 @@ class H147DenseMlp:
+@@ -530 +550 @@ class H147DenseMlp:
 -        self.kernel = _kernel(self.defs)
 +        self.kernel = _kernel(self.defs, width)
 diff --git a/python/sglang/kernels/ops/speculative/draft_hop.py b/python/sglang/kernels/ops/speculative/draft_hop.py
-index 669678370f1f14712c1be99e4d8d711dd598d826..046f2e91946a99df7e83cf79a403352fcc079f3b 100644
+index 4d1ea2a6ba096e957e17d9feb749a56b8d96caa5..c67822d1550cb983ce3d0155e7d3f1cf5477fa1b 100644
 --- a/python/sglang/kernels/ops/speculative/draft_hop.py
 +++ b/python/sglang/kernels/ops/speculative/draft_hop.py
-@@ -527 +526,0 @@ class HopState:
+@@ -523 +522,0 @@ class HopState:
 -        self.table8 = None
-@@ -542,8 +540,0 @@ class HopState:
+@@ -538,8 +536,0 @@ class HopState:
 -    def prepare_table8(self, weight, emb, enorm, eps, vocab):
 -        from sglang.kernels.ops.speculative.h98_table8 import ProjectedEmbeddings
 -
@@ -139,7 +139,7 @@ index 669678370f1f14712c1be99e4d8d711dd598d826..046f2e91946a99df7e83cf79a403352f
 -            SOURCE, weight, emb, enorm, eps, vocab, self.rank, _H143_HOP_TRIG,
 -        )
 -
-@@ -604,8 +595,7 @@ def draft_hop(
+@@ -600,8 +591,7 @@ def draft_hop(
 -    if (
 -        state.table8 is not None and rows == 1 and ts is None
 -        and (logits is None or (
@@ -832,28 +832,28 @@ index 117049792c603d5d1f155c8724b40f2e0e003e19..00000000000000000000000000000000
 -        params.emb = self.table.data_ptr()
 -        jit.launch(self.kernels[trig], (139, 1, 1), [params], torch.cuda.current_stream().cuda_stream)
 diff --git a/python/sglang/srt/distributed/device_communicators/triton_symm_mem_ag.py b/python/sglang/srt/distributed/device_communicators/triton_symm_mem_ag.py
-index 8e6f78126d07b852bd87b7e1f61611d630b6c56c..3cad854be0ca346eb168f3de1d1a56cd3364e219 100644
+index 7d7c5e95498e145fe565068474f2880d6b707608..e678fac9ab662e38aa034715e8360a71dc1c403c 100644
 --- a/python/sglang/srt/distributed/device_communicators/triton_symm_mem_ag.py
 +++ b/python/sglang/srt/distributed/device_communicators/triton_symm_mem_ag.py
-@@ -41,2 +40,0 @@ _MAX_BLOCKS = 32
+@@ -35,2 +34,0 @@ _MAX_BLOCKS = 32
 -_tp8_verify = __import__("os").environ.get("SGLANG_OPT_TP8_VERIFY_GATHER_BLOCKS", "")
 -_TP8_VERIFY_BLOCKS = int(_tp8_verify) if _tp8_verify in ("8", "12", "16", "24") else 0
-@@ -552,2 +549,0 @@ def all_gather_inner(
+@@ -546,2 +543,0 @@ def all_gather_inner(
 -    *,
 -    tp8_verify: bool = False,
-@@ -591,5 +587 @@ def all_gather_inner(
+@@ -585,5 +581 @@ def all_gather_inner(
 -    if tp8_verify and _TP8_VERIFY_BLOCKS:
 -        num_blocks = _TP8_VERIFY_BLOCKS
 -    if state.push_epoch is not None and skip_entry_sync and (
 -        not _TP8_VERIFY_BLOCKS or tp8_verify
 -    ):
 +    if state.push_epoch is not None and skip_entry_sync:
-@@ -734,3 +726 @@ class MultimemAllGatherer:
+@@ -728,3 +720 @@ class MultimemAllGatherer:
 -    def __call__(
 -        self, x: torch.Tensor, *, target_verify: bool = False
 -    ) -> torch.Tensor:
 +    def __call__(self, x: torch.Tensor) -> torch.Tensor:
-@@ -758,8 +747,0 @@ class MultimemAllGatherer:
+@@ -752,8 +741,0 @@ class MultimemAllGatherer:
 -                tp8_verify=bool(
 -                    _TP8_VERIFY_BLOCKS
 -                    and target_verify
@@ -922,37 +922,37 @@ index e3568da9827df573653ebc0b3e295866b903a3c7..3a5cb5a8a5cf69e0b37deda90786079b
 +            "GLM TP%d draft prepared. Packing warps %d, L2 budget %d MiB.",
 +            tp,
 diff --git a/python/sglang/srt/layers/attention/dsa/h67_smla.cuh b/python/sglang/srt/layers/attention/dsa/h67_smla.cuh
-index d5c99a7900f69be757845d6beaf952da476749aa..315a46b9aa38a512a1761e5ec0c544caefa85fc3 100644
+index 2f18036a809dcc722f6ac1b9a26674a9e6b83c43..a36e4f8e4bbf010998807cbc7661aa4286416b46 100644
 --- a/python/sglang/srt/layers/attention/dsa/h67_smla.cuh
 +++ b/python/sglang/srt/layers/attention/dsa/h67_smla.cuh
-@@ -192 +192,2 @@ __device__ __forceinline__ float q_e4m3(float x) {
+@@ -160 +160,2 @@ __device__ __forceinline__ float q_e4m3(float x) {
 -template <int T, int W, int MB = 1, int NH = 16, bool CM = false, bool Direct = false, bool Reg = false, bool TP8 = false>
 +template <int T, int W, int MB = 1, int NH = 16, bool CM = false, bool Direct = false, bool Reg = false,
 +          int Pitch = (Direct && NH == 8) ? 16 : NH>
-@@ -208 +209 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
+@@ -176 +177 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
 -  static_assert(!Direct || ((NH == 16 || NH == 8) && W == 8 && (T == 128 || (TP8 && T == 256 && Reg)) && !CM));
 +  static_assert(!Direct || ((NH == 16 || NH == 8) && W == 8 && T == 128 && !CM));
-@@ -210,2 +211,4 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
+@@ -178,2 +179,4 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
 -  static_assert(!TP8 || (Direct && NH == 8));
 -  constexpr bool Split = Direct && NH == 8 && !TP8;
 +  // NH is the tensor-core tile height. Pitch is the number of physical heads
 +  // per split. TP4 can populate a 16-head pitch with two independent 8-head CTAs.
 +  static_assert(Pitch == NH || (Direct && NH == 8 && (Pitch == 4 || Pitch == 16)));
 +  constexpr bool Split = Pitch > NH;
-@@ -223,2 +226,2 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
+@@ -191,2 +194,2 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
 -    if (lane == 0 || (kMt == 2 && lane == 16)) {
 -      mbar_init(&s.bar[warp * kMt + (lane / 16)], 1);
 +    if (lane == 0) {
 +      mbar_init(&s.bar[warp], 1);
-@@ -255 +258 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
+@@ -223 +226 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
 -    // The same warp reads 16 or 32 slots, validates them, and issues their bulk
 +    // The same warp reads 16 slots, validates them, and issues their bulk
-@@ -257,2 +260,2 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
+@@ -225,2 +228,2 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
 -    const int j = warp * kTw + lane, col = split * T + j;
 -    const int raw = (lane < kTw && col < p.cols) ? ld_coherent(sel + j) : -1;
 +    const int j = warp * 16 + lane, col = split * T + j;
 +    const int raw = (lane < 16 && col < p.cols) ? ld_coherent(sel + j) : -1;
-@@ -261,2 +264,5 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
+@@ -229,2 +232,5 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
 -    for (int c = tid; c < NH * (kDim / 16); c += kThreads)
 -      cp_async16(&s.q[c / (kDim / 16)][(c % (kDim / 16)) * 16], q + c * 16);
 +    for (int c = tid; c < NH * (kDim / 16); c += kThreads) {
@@ -960,7 +960,7 @@ index d5c99a7900f69be757845d6beaf952da476749aa..315a46b9aa38a512a1761e5ec0c544ca
 +      if (Pitch >= NH || c < Pitch * (kDim / 16)) cp_async16(dst, q + c * 16);
 +      else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
 +    }
-@@ -286,21 +292 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
+@@ -254,21 +260 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
 -  if constexpr (Direct && T == 256) {
 -    // One slot per lane. Two 16-row barriers allow QK on the first half
 -    // to overlap outstanding copies on the second half.
@@ -983,77 +983,77 @@ index d5c99a7900f69be757845d6beaf952da476749aa..315a46b9aa38a512a1761e5ec0c544ca
 -    }
 -  } else if (f_bulk) {
 +  if (f_bulk) {
-@@ -402,2 +388,2 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
+@@ -370,2 +356,2 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
 -    const bool v0 = Reg ? ((reg_mask >> (16 * mt + g)) & 1u) : s.slot[r] >= 0;
 -    const bool v1 = Reg ? ((reg_mask >> (16 * mt + g + 8)) & 1u) : s.slot[r + 8] >= 0;
 +    const bool v0 = Reg ? ((reg_mask >> g) & 1u) : s.slot[r] >= 0;
 +    const bool v1 = Reg ? ((reg_mask >> (g + 8)) & 1u) : s.slot[r + 8] >= 0;
-@@ -471,3 +457 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
+@@ -439,3 +425 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
 -      // The optimized single-tile conversion only covers 16 KV entries.
 -      // For 32-entry warps retain the original ordered softmax accumulation.
 -      if constexpr (Direct && kMt == 1) {
 +      if constexpr (Direct) {
-@@ -563,2 +547,2 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
+@@ -531,2 +515,2 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
 -  // Keep the same [row, split, 16, 512] partial and [row, split, 16, 2] stats layouts.
 -  const int64_t base = (static_cast<int64_t>(row) * p.splits + split) * (Split ? 16 : NH) + head0;
 +  // Keep [row, split, Pitch, 512] partial and [row, split, Pitch, 2] stats layouts.
 +  const int64_t base = (static_cast<int64_t>(row) * p.splits + split) * Pitch + head0;
-@@ -569,0 +554 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
+@@ -537,0 +522 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
 +      if (Pitch < NH && h >= Pitch) continue;
-@@ -1148 +1133 @@ __device__ __forceinline__ float tp4_fold(const MuvParams& p, int base, int d, f
+@@ -969 +954 @@ __device__ __forceinline__ float tp4_fold(const MuvParams& p, int base, int d, f
 -template<int R, int VS, int Merge, int NH = 16, int S = 17>
 +template<int R, int VS, int Merge, int NH = 16>
-@@ -1153 +1137,0 @@ h67_reg_muv(const __grid_constant__ MuvParams p) {
+@@ -974 +958,0 @@ h67_reg_muv(const __grid_constant__ MuvParams p) {
 -  static_assert((NH == 8 || NH == 16) && (S == 17 || (S == 9 && Merge == 1)));
-@@ -1175 +1159 @@ h67_reg_muv(const __grid_constant__ MuvParams p) {
+@@ -996 +980 @@ h67_reg_muv(const __grid_constant__ MuvParams p) {
 -    const int base = (r + row) * S * NH + h;
 +    const int base = (r + row) * 17 * NH + h;
-@@ -1178,2 +1162,2 @@ h67_reg_muv(const __grid_constant__ MuvParams p) {
+@@ -999,2 +983,2 @@ h67_reg_muv(const __grid_constant__ MuvParams p) {
 -    else if constexpr (Merge == 1) den = tp4_fold<S, NH>(p, base, 4 * x, v);
 -    else den = merge_vals<4,S>(p.partial, p.stats, base, S, 4 * x, true, false, p.scale_log2, v, NH);
 +    else if constexpr (Merge == 1) den = tp4_fold<17, NH>(p, base, 4 * x, v);
 +    else den = merge_vals<4,17>(p.partial, p.stats, base, 17, 4 * x, true, false, p.scale_log2, v, NH);
-@@ -1342,0 +1327,4 @@ struct Binding {
+@@ -1163,0 +1148,4 @@ struct Binding {
 +    if (flags == (609 | 4194304)) {
 +      RuntimeCheck(heads == 4 && tokens == 128 && warps == 8, "TP16 direct: invalid launch");
 +      return f(h67_smla_kernel<128, 8, 1, 8, false, true, true, 4>, sizeof(Smem<128, 8, 8>), 8);
 +    }
-@@ -1344,4 +1331,0 @@ struct Binding {
+@@ -1165,4 +1152,0 @@ struct Binding {
 -    if (heads == 8 && flags == (609 | 4194304) && tokens == 256 && warps == 8)
 -      return f(h67_smla_kernel<256, 8, 1, 8, false, true, true, true>, sizeof(Smem<256, 8, 8>), 8);
 -    if (heads == 8 && flags == (609 | 4194304) && tokens == 128 && warps == 8)
 -      return f(h67_smla_kernel<128, 8, 1, 8, false, true, true, true>, sizeof(Smem<128, 8, 8>), 8);
-@@ -1524 +1508,2 @@ struct Binding {
+@@ -1274 +1258,2 @@ struct Binding {
 -    RuntimeCheck(heads == 8 || heads == 16, "w_uv: 8 or 16 heads");
 +    RuntimeCheck((heads == 4 && (rows == 1 || rows == 6) && splits == 17 && (flags & ~4194304) == 609) ||
 +                 heads == 8 || heads == 16, "muv: 4, 8 or 16 heads");
-@@ -1536,0 +1522 @@ struct Binding {
+@@ -1286,0 +1272 @@ struct Binding {
 +    RuntimeCheck(heads != 4 || wt, "TP16 MUV requires transposed weights");
-@@ -1538,3 +1524,3 @@ struct Binding {
+@@ -1288,3 +1274,3 @@ struct Binding {
 -      RuntimeCheck(flags == (609 | 4194304) && wt && heads == 8 &&
 -                   ((splits == 17 && rows == 1 && vs == 64) || (splits == 9 && rows == 6 && vs == 32)),
 -                   "TP8 packed MUV requires 1 row / 17 splits or 6 rows / 9 splits");
 +      RuntimeCheck(flags == (609 | 4194304) && wt && heads == 4 && splits == 17 &&
 +                   ((rows == 1 && vs == 64) || (rows == 6 && vs == 64)),
 +                   "TP16 MUV requires one or six rows and 17 splits");
-@@ -1542 +1528 @@ struct Binding {
+@@ -1292 +1278 @@ struct Binding {
 -                   "TP8 MUV workspace too small");
 +                   "TP16 MUV workspace too small");
-@@ -1544,2 +1530,2 @@ struct Binding {
+@@ -1294,2 +1280,2 @@ struct Binding {
 -        LaunchKernel(dim3(4, 8, 1), 256, out.device(), 0)
 -            .config({.use_pdl = true})(h67_reg_muv<1, 64, 0, 8>, p);
 +        LaunchKernel(dim3(4, 4, 1), 256, out.device(), 0)
 +            .config({.use_pdl = true})(h67_reg_muv<1, 64, 0, 4>, p);
-@@ -1547,2 +1533,2 @@ struct Binding {
+@@ -1297,2 +1283,2 @@ struct Binding {
 -        LaunchKernel(dim3(8, 8, 2), 384, out.device(), 0)
 -            .config({.use_pdl = true})(h67_reg_muv<3, 32, 1, 8, 9>, p);
 +        LaunchKernel(dim3(4, 4, 2), 384, out.device(), 0)
 +            .config({.use_pdl = true})(h67_reg_muv<3, 64, 1, 4>, p);
 diff --git a/python/sglang/srt/layers/attention/dsa/h67_smla.py b/python/sglang/srt/layers/attention/dsa/h67_smla.py
-index ad328cc2f2342bc0d022da60e16e806293ab73a8..d72007c5f20ff2390cbd3cb4cd40790034b8ca17 100644
+index 04d3f03da6ac1f52902f1872ab2b0bda21ae2d6e..1e7d8dffc14c714027c80816317283418cf812e5 100644
 --- a/python/sglang/srt/layers/attention/dsa/h67_smla.py
 +++ b/python/sglang/srt/layers/attention/dsa/h67_smla.py
-@@ -117,0 +118,14 @@ def _buffers(device, cols):
+@@ -103,0 +104,14 @@ def _buffers(device, cols):
 +_TP16_MUV = (
 +    os.environ.get("SGLANG_OPT_DSA_TP16_PACKED_MUV", "0") == "1"
 +    and FLAGS == 609 and MUV_VS == 64 and WARPS == 8
@@ -1068,14 +1068,14 @@ index ad328cc2f2342bc0d022da60e16e806293ab73a8..d72007c5f20ff2390cbd3cb4cd407900
 +    )
 +
 +
-@@ -121 +134,0 @@ def eligible(q, kv_cache, page_table, lens, kv_cache_dim, num_heads, kernel_head
+@@ -107 +120,0 @@ def eligible(q, kv_cache, page_table, lens, kv_cache_dim, num_heads, kernel_head
 -        and num_heads in _HEADS_OK
-@@ -135,0 +149,4 @@ def eligible(q, kv_cache, page_table, lens, kv_cache_dim, num_heads, kernel_head
+@@ -121,0 +135,4 @@ def eligible(q, kv_cache, page_table, lens, kv_cache_dim, num_heads, kernel_head
 +        and (
 +            num_heads in _HEADS_OK or
 +            (num_heads == 4 and _tp16_call(q, q.shape[0], page_table.shape[1], num_heads))
 +        )
-@@ -177,12 +194 @@ def forward(q, kv_cache, page_table, lens, bmm1_scale, bmm2_scale=1.0):
+@@ -143,12 +160 @@ def forward(q, kv_cache, page_table, lens, bmm1_scale, bmm2_scale=1.0):
 -    if (
 -        _TP8_DIRECT_R6 and nh == 8 and rows == 6 and tok == 256 and splits == 9
 -        and torch.cuda.get_device_capability(q.device) == (10, 3)
@@ -1089,16 +1089,16 @@ index ad328cc2f2342bc0d022da60e16e806293ab73a8..d72007c5f20ff2390cbd3cb4cd407900
 -        and torch.cuda.get_device_capability(q.device) == (10, 3)
 -    ):
 +    if _tp16_call(q, rows, cols, nh):
-@@ -240,5 +245,0 @@ _PACKED_MUV = (
+@@ -200,5 +205,0 @@ _PACKED_MUV = (
 -_TP8_PACKED_MUV = (
 -    os.environ.get("SGLANG_OPT_DSA_TP8_PACKED_MUV", "0") == "1"
 -    and FLAGS == 609 and MUV_VS == 64 and WARPS == 8
 -)
 -_TP8_DIRECT_R6 = _TP8_PACKED_MUV and os.environ.get("SGLANG_OPT_DSA_TP8_DIRECT_R6", "0") == "1"
-@@ -253 +254 @@ def pack_muv_weight(w):
+@@ -213 +214 @@ def pack_muv_weight(w):
 -        or not ((_PACKED_MUV and w.shape[0] == 16) or (_TP8_PACKED_MUV and w.shape[0] == 8))
 +        or not ((_PACKED_MUV and w.shape[0] == 16) or (_TP16_MUV and w.shape[0] == 4))
-@@ -311,4 +312,3 @@ def consume(attn_output, w_vc, out, packed_w_vc=None):
+@@ -264,4 +265,3 @@ def consume(attn_output, w_vc, out, packed_w_vc=None):
 -            _TP8_PACKED_MUV and packed_w_vc is not None
 -            and ((rows == 1 and splits == 17) or (rows == 6 and splits == 9))
 -            and w_vc.shape == packed_w_vc.shape == (8, 512, 256)
@@ -1106,22 +1106,22 @@ index ad328cc2f2342bc0d022da60e16e806293ab73a8..d72007c5f20ff2390cbd3cb4cd407900
 +            _TP16_MUV and packed_w_vc is not None and rows in (1, 6) and splits == 17
 +            and w_vc.shape[0] == 4 and w_vc.shape == packed_w_vc.shape
 +            and w_vc.shape[1:] == (512, 256) and packed_w_vc.device == w_vc.device == out.device
-@@ -319 +319 @@ def consume(attn_output, w_vc, out, packed_w_vc=None):
+@@ -272 +272 @@ def consume(attn_output, w_vc, out, packed_w_vc=None):
 -            vs = 64 if rows == 1 else 32
 +            vs = 64
-@@ -321,3 +321,3 @@ def consume(attn_output, w_vc, out, packed_w_vc=None):
+@@ -274,3 +274,3 @@ def consume(attn_output, w_vc, out, packed_w_vc=None):
 -            if (rows, splits) not in _PACKED_LOGGED:
 -                _PACKED_LOGGED.add((rows, splits))
 -                logger.info("H67 TP8 packed MUV rows=%d splits=%d slice=%d", rows, splits, vs)
 +            if (rows, w_vc.shape[0]) not in _PACKED_LOGGED:
 +                _PACKED_LOGGED.add((rows, w_vc.shape[0]))
 +                logger.info("H67 TP16 packed MUV heads=%d rows=%d slice=%d", w_vc.shape[0], rows, vs)
-@@ -333 +333,3 @@ def mvc_eligible(w_vc, num_local_heads, v_head_dim, kv_lora_rank):
+@@ -286 +286,3 @@ def mvc_eligible(w_vc, num_local_heads, v_head_dim, kv_lora_rank):
 -    if num_local_heads not in _HEADS_OK or v_head_dim != VDIM or kv_lora_rank != DIM or w_vc.dim() != 3:
 +    if num_local_heads not in _HEADS_OK and not (_TP16_MUV and num_local_heads == 4):
 +        return False
 +    if v_head_dim != VDIM or kv_lora_rank != DIM or w_vc.dim() != 3:
-@@ -336,0 +339,2 @@ def mvc_eligible(w_vc, num_local_heads, v_head_dim, kv_lora_rank):
+@@ -289,0 +292,2 @@ def mvc_eligible(w_vc, num_local_heads, v_head_dim, kv_lora_rank):
 +    if num_local_heads == 4 and w_vc.stride() != (131072, 1, 512):
 +        return False
 diff --git a/python/sglang/srt/layers/logits_processor.py b/python/sglang/srt/layers/logits_processor.py
@@ -1193,7 +1193,7 @@ index fce0e2f40b5ac02bff25ddd6379772ab0554ce00..b4d6da9fbdc9dbed2b9fcb4756519521
 -                )
 -                return None
 diff --git a/python/sglang/srt/layers/quantization/unquant.py b/python/sglang/srt/layers/quantization/unquant.py
-index 5115f95d262777c5d8d5dd958177ee5ed75bdc60..847951c14ce36927a2950f19d1ee3c1e2b74d09e 100644
+index 0d5def3efa0d54aeec8664cf3607bd48ea69d42c..6f4709138b7f2085ee4523be878054ffd55e2994 100644
 --- a/python/sglang/srt/layers/quantization/unquant.py
 +++ b/python/sglang/srt/layers/quantization/unquant.py
 @@ -806,73 +805,0 @@ def _bf16_low_m_autotune(
@@ -1270,12 +1270,12 @@ index 5115f95d262777c5d8d5dd958177ee5ed75bdc60..847951c14ce36927a2950f19d1ee3c1e
 -    return run(x, out, k)
 -
 -
-@@ -1442,4 +1368,0 @@ class UnquantizedLinearMethod(LinearMethodBase):
+@@ -1382,4 +1308,0 @@ class UnquantizedLinearMethod(LinearMethodBase):
 -            if getattr(layer, "_glm_tp8_shared_down", False):
 -                result = _glm_tp8_shared_down(layer, x, bias)
 -                if result is not None:
 -                    return result
-@@ -1484,4 +1406,0 @@ class UnquantizedLinearMethod(LinearMethodBase):
+@@ -1424,4 +1346,0 @@ class UnquantizedLinearMethod(LinearMethodBase):
 -        if getattr(layer, "_glm_tp8_shared_down", False):
 -            result = _glm_tp8_shared_down(layer, x, bias, output)
 -            if result is not None:
@@ -1360,7 +1360,7 @@ index 3b5724cbbcaa03a84afaefb22df33c7fcf2593ab..0a10a8f02c9c1d63d499dabd6d24d3e5
 -            and get_parallel().tp_group.world_size == 4
 +            and tp_size in (4, 16)
 diff --git a/python/sglang/srt/speculative/h98_hop.py b/python/sglang/srt/speculative/h98_hop.py
-index 19201af4bc24e8e1ae4422f917070832cbaea331..ddb05505f2702a5e80a046f76a3ac0b3fe67ba77 100644
+index d58d00b8559a8f229f43d48708ab67cca9a2f3b1..b3c6111005fff216fc6a3b81926c6a510beb7cc1 100644
 --- a/python/sglang/srt/speculative/h98_hop.py
 +++ b/python/sglang/srt/speculative/h98_hop.py
 @@ -98,0 +99 @@ def state_for(model) -> Optional[object]:
@@ -1402,6 +1402,6 @@ index 19201af4bc24e8e1ae4422f917070832cbaea331..ddb05505f2702a5e80a046f76a3ac0b3
 +        or (st.world == 16 and (
 +            rows != 1 or logits.shape[1] != 9680 or logits.data_ptr() % 16
 +        ))
-@@ -272,0 +280,2 @@ def take(model, input_ids: Optional[torch.Tensor], forward_batch) -> Optional[to
+@@ -264,0 +272,2 @@ def take(model, input_ids: Optional[torch.Tensor], forward_batch) -> Optional[to
 +    if st.world == 16 and (rows != 1 or not mode.is_decode()):
 +        return None

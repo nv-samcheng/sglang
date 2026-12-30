@@ -3,10 +3,6 @@
 SGLANG_OPT_DSA_KPOOL_WRITE_ONE_LAUNCH=1  the k-pool tail write + compress (Triton _kpool_write_tail_and_maybe_compress_par_kernel) as one
                          CUDA launch with PDL behind the k LayerNorm (h130_kpool.cu). Bit-identical to the Triton kernel:
                          a self-check against it runs at the first eager call; on any mismatch the Triton kernel stays.
-SGLANG_OPT_DSA_TOPK_METADATA_ONCE_PER_FORWARD=1   the q-independent top-k / paged-MQA metadata (_h26_topk_meta) is built once per forward (first DSA
-                         layer) and reused by the later layers: its inputs are the forward's shared metadata only.
-SGLANG_OPT_DSA_INDEXER_K_CHAIN_AFTER_FUSED_A=1 the prelaunched k chain (H89 KG GEMM -> k LayerNorm -> k-pool write) is forked after fused_a and
-                         captured after the IQ kernel, so its 256-CTA GEMM no longer shares the SMs with fused_a.
 """
 
 import logging
@@ -22,12 +18,6 @@ def _on(name: str) -> bool:
 
 
 KPOOL = _on("SGLANG_OPT_DSA_KPOOL_WRITE_ONE_LAUNCH")
-META = _on("SGLANG_OPT_DSA_TOPK_METADATA_ONCE_PER_FORWARD")
-KAFTER = _on("SGLANG_OPT_DSA_INDEXER_K_CHAIN_AFTER_FUSED_A")
-# KAFTER=2: the KG GEMM after fused_a runs on FlashInfer warp split-K with KG_STAGES ring stages (16 CTAs, small SMEM)
-# so it co-runs with the IQ kernel instead of waiting for its SMs (accumulation order differs from the direct GEMM: Q2)
-KAFTER_MODE = int(os.environ.get("SGLANG_OPT_DSA_INDEXER_K_CHAIN_AFTER_FUSED_A", "0") or 0) if KAFTER else 0
-KG_STAGES = int(os.environ.get("SGLANG_OPT_DSA_INDEXER_FUSED_K_GATE_GEMM_STAGES", "3") or 3)
 _PDL = os.environ.get("SGLANG_OPT_DSA_KPOOL_WRITE_ONE_LAUNCH_PDL", "1").strip() not in ("", "0")
 _EXT = {}
 _STATE = {"checked": None}
@@ -153,87 +143,3 @@ def kpool_run(triton_fn, a) -> bool:
         return False
     _launch(_EXT[_STATE["checked"]], a, pdl=_PDL)
     return True
-
-
-# ---- META: per-forward cache of the q-independent top-k / MQA metadata ----
-# Keyed on the forward's shared attention metadata object (DSAIndexerMetadata is rebuilt per layer, its attn_metadata
-# is the backend's forward_metadata) and the forward batch; an entry is reused only by a later (higher) layer id, so
-# the first DSA layer of every forward / capture rebuilds it.
-# H143 XMETA (SGLANG_OPT_DSA_DRAFT_EXTEND_EARLY_TOPK_METADATA=1): the draft model's forward builds this metadata on the meta stream at its
-# start (before eh_proj and the attention front) in draft extend; the indexer takes it in place of building it at the
-# indexer start. Same calls, same inputs (the forward's shared metadata): bitwise; only the schedule moves.
-XMETA = _on("SGLANG_OPT_DSA_DRAFT_EXTEND_EARLY_TOPK_METADATA")
-XMETA_MODE = int(os.environ.get("SGLANG_OPT_DSA_DRAFT_EXTEND_EARLY_TOPK_METADATA", "0") or 0) if XMETA else 0
-
-
-def xmeta_record_stream(x, stream) -> None:
-    """Eager steps: keep the early-built tensors (allocated on the fork stream) alive for the consumer stream."""
-    if isinstance(x, torch.Tensor):
-        x.record_stream(stream)
-    elif isinstance(x, dict):
-        for v in x.values():
-            xmeta_record_stream(v, stream)
-    elif isinstance(x, (list, tuple)):
-        for v in x:
-            xmeta_record_stream(v, stream)
-
-
-XMETA_CHECK = _on("SGLANG_OPT_DSA_DRAFT_EXTEND_EARLY_TOPK_METADATA_CHECK")
-_XCHK = {"n": 0, "bad": 0}
-
-
-def _same(a, b) -> bool:
-    if isinstance(a, torch.Tensor) or isinstance(b, torch.Tensor):
-        return isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor) and a.shape == b.shape and \
-            a.dtype == b.dtype and bool(torch.equal(a, b))
-    if isinstance(a, dict) and isinstance(b, dict):
-        return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
-    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
-        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))
-    return a == b if not hasattr(a, "__dict__") else type(a) is type(b)
-
-
-def xmeta_check(early: dict, inline: dict) -> None:
-    """Eager-call self-check: the early-built metadata equals the indexer-start build, tensor for tensor."""
-    _XCHK["n"] += 1
-    if not _same(early, inline):
-        _XCHK["bad"] += 1
-        logger.warning("H143 XMETA check MISMATCH (%d of %d)", _XCHK["bad"], _XCHK["n"])
-    if _XCHK["n"] in (1, 10, 50, 200) or (_XCHK["bad"] and _XCHK["bad"] < 3):
-        logger.info("H143 XMETA check: %d equal of %d eager calls", _XCHK["n"] - _XCHK["bad"], _XCHK["n"])
-
-
-def xmeta_put(metadata, forward_batch, pre: dict, ev) -> None:
-    am = getattr(metadata, "attn_metadata", None)
-    if am is not None:
-        object.__setattr__(am, "_h143x_meta", (id(forward_batch), pre, ev))
-
-
-def xmeta_take(metadata, forward_batch):
-    """(pre, event) posted by xmeta_put for this forward, consumed once; else None."""
-    am = getattr(metadata, "attn_metadata", None)
-    c = am.__dict__.get("_h143x_meta") if am is not None and hasattr(am, "__dict__") else None
-    if c is None or c[0] != id(forward_batch):
-        return None
-    object.__setattr__(am, "_h143x_meta", None)
-    return c[1], c[2]
-
-
-def meta_get(metadata, forward_batch, layer_id: int):
-    if not META:
-        return None
-    am = getattr(metadata, "attn_metadata", None)
-    c = am.__dict__.get("_h130_meta") if am is not None and hasattr(am, "__dict__") else None
-    if c is None or c[0] >= layer_id or c[1] != id(forward_batch):
-        return None
-    return c[2], c[3]
-
-
-def meta_put(metadata, forward_batch, layer_id: int, pre: dict, ev) -> None:
-    if not META:
-        return
-    am = getattr(metadata, "attn_metadata", None)
-    if am is None:
-        return
-    # attn_metadata is a frozen dataclass (as dsa_indexer_hip's _fp4_logits_plans cache does)
-    object.__setattr__(am, "_h130_meta", (layer_id, id(forward_batch), pre, ev))

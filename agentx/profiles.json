@@ -3,51 +3,67 @@
     "c61": {
       "base": null,
       "sglang": {
-        "commit": "3fc9acb2bb8844721a4ee6452c67ac1a8fadb515",
-        "tree": "01bfad506336d28a3234819f273da22e46546d35"
+        "commit": "c682e959dc6bb750037b72fb27a61dc65d0cb66e",
+        "tree": "638b4780f7481e93526894a62e349ea2dfb5a498",
+        "baseline_commit": "3fc9acb2bb8844721a4ee6452c67ac1a8fadb515",
+        "baseline_tree": "01bfad506336d28a3234819f273da22e46546d35"
       },
       "sgl-nvidia-mega": {
-        "commit": "5d62345c7c1164dc00f499c6e24c230ed8ba43e6",
-        "tree": "3f8ac41f8d35e45b06067c90dc67cd4f6664740c"
+        "commit": "57d1dd2dd4f967ef11a48843b4786c4c35bbf278",
+        "tree": "98046c321aa0b2ee083f19879d99b8ece7f4895e",
+        "baseline_commit": "5d62345c7c1164dc00f499c6e24c230ed8ba43e6",
+        "baseline_tree": "3f8ac41f8d35e45b06067c90dc67cd4f6664740c"
       }
     },
     "tp4-c1": {
       "base": "c61",
       "sglang": {
-        "commit": "9e8f53e80f5839daed00867bcbddaccf78771f31",
-        "tree": "e24fd5ef3d1e6ae20895130168295f8e8287fbe1",
-        "patch_sha256": "15d5a7e98aa73829ddacc9f6eefcffb59c4e4cd766bd674e336d4ce0f11a1521"
+        "commit": "8b32997ece4cf5df1ac903e95033b946a10081b1",
+        "tree": "c6c1bf74e54b84dbaabf606283c9112bdeda9b08",
+        "baseline_commit": "9e8f53e80f5839daed00867bcbddaccf78771f31",
+        "baseline_tree": "e24fd5ef3d1e6ae20895130168295f8e8287fbe1",
+        "patch_sha256": "eefb764d107d43c480c4ea573a82be37f3bdc902c6938ecc8d4730189368718c"
       },
       "sgl-nvidia-mega": {
-        "commit": "085ee58900c9d896865956cd617ad36776643fc5",
-        "tree": "2a2a2d96051c057a26e3f69ee6c5ecb5d0cb626e",
-        "patch_sha256": "5060c165500263ef8868dfcfb444f151f1032228525bed478f44d49b2e93b227"
+        "commit": "f10e03f9677606a030e299cdbc2cadb67dbae9e9",
+        "tree": "b0f7ba6ebe9f3ff5360806a7cbe318ef523a359b",
+        "baseline_commit": "085ee58900c9d896865956cd617ad36776643fc5",
+        "baseline_tree": "2a2a2d96051c057a26e3f69ee6c5ecb5d0cb626e",
+        "patch_sha256": "0fd7a79d3859abf6f91b250c1b9a05a549fdd9cd5721827a21dd11647e34ed29"
       }
     },
     "tp8-c1": {
       "base": "tp4-c1",
       "sglang": {
-        "commit": "e13eae60cf0577fd3c17305ec03152d81473ce8d",
-        "tree": "9c9967141ab3be148a07fd107a425b719542f31b",
-        "patch_sha256": "e0afd826d0291b1c2295a16771e132eb8fa8a912aae3b8e88098b301c056ca45"
+        "commit": "aa0756f8afd72a6f931d703402655623d1e41693",
+        "tree": "f6cdbab9e45378c113e815c554bcd1ae1ad45104",
+        "baseline_commit": "e13eae60cf0577fd3c17305ec03152d81473ce8d",
+        "baseline_tree": "9c9967141ab3be148a07fd107a425b719542f31b",
+        "patch_sha256": "263df96f556179ab9f6cedde77b7df7efbf78b89a8dbd360bb2858cd598c394c"
       },
       "sgl-nvidia-mega": {
-        "commit": "28981b94e36ed7ad014802b2710109fabe5913ae",
-        "tree": "ac9265faa6fee39efdd5f0b8aab651a3a8de51c4",
-        "patch_sha256": "c2afc56cd763d852cd31163f70f5960e98886ad80195574691e7c8013aba9297"
+        "commit": "71f2e7dbb0638b20925fe4a37b814eb3401c2c3e",
+        "tree": "e7b18909f97c24a6ae1f1c7d242c6b4085d76196",
+        "baseline_commit": "28981b94e36ed7ad014802b2710109fabe5913ae",
+        "baseline_tree": "ac9265faa6fee39efdd5f0b8aab651a3a8de51c4",
+        "patch_sha256": "5c654bb0a0aee4d593b1b254ea395e397ec929a662981369db2575f55482f08a"
       }
     },
     "tp16-c1": {
       "base": "tp8-c1",
       "sglang": {
-        "commit": "f41d7cc74d1b6fa6e0434aae294ea54ed92f3b54",
-        "tree": "cb7352659f944164365e2afc29dfeada9703c8b7",
-        "patch_sha256": "9470cccf2c47bae3bd2950b8f1d726d8f167b89b4123e8721296832e4cfccbef"
+        "commit": "f6599d14c1261552f8715a275913395431417585",
+        "tree": "55f6c06ac60ef8647a536b48a36ced6e4e56b058",
+        "baseline_commit": "f41d7cc74d1b6fa6e0434aae294ea54ed92f3b54",
+        "baseline_tree": "cb7352659f944164365e2afc29dfeada9703c8b7",
+        "patch_sha256": "3963a2a8ad26711708d90baeedb4c9ac94bc6e60b63ca079fa6e8aed21dc3aca"
       },
       "sgl-nvidia-mega": {
-        "commit": "0759118690ff415783302afdf2a514b0aaef45b2",
-        "tree": "7fef90cf94727df233320843da047cca0a8a09de",
-        "patch_sha256": "7945fa662ad825e7c03fc14a6712d3f4692f9d5b335471f07d798b84957f023d"
+        "commit": "a552e0939b0c5137b1827fab88f37349d71dd014",
+        "tree": "16d5647d206464a1df4f3e5ade2c8418d12308a7",
+        "baseline_commit": "0759118690ff415783302afdf2a514b0aaef45b2",
+        "baseline_tree": "7fef90cf94727df233320843da047cca0a8a09de",
+        "patch_sha256": "945630095fee72e0c03d520175d15dcbeed7272dcc625d37cf3cf20b49099cdb"
       }
     }
   },

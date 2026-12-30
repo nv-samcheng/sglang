@@ -209,14 +209,6 @@ def _flush(pending) -> None:
     sink.topk_index.copy_(ti_)
 
 
-def flush_pending() -> None:
-    p = _PENDING[0]
-    if p is not None:
-        _PENDING[0] = None
-        _log_once("flush", "a parked step was flushed through the served finalize")
-        _flush(p)
-
-
 def take(model, input_ids: Optional[torch.Tensor], forward_batch) -> Optional[torch.Tensor]:
     """At the top of the NextN forward: the eh_proj output from the hop kernel, or None (the served front)."""
     if not ENABLED:

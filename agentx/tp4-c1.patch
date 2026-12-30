@@ -574,23 +574,23 @@ index c6584674ec6456bf059942a70a899163e75d7d36..87414f6865224e3cb8dda3fa1c0d4592
 -        if opt in ("1", "2") and torch.cuda.get_device_capability() == (10, 3):
 +        if opt in ("1", "2", "3", "4", "5") and torch.cuda.get_device_capability() == (10, 3):
 diff --git a/python/sglang/kernels/ops/attention/linear/kda_replayssm_spec_decode.py b/python/sglang/kernels/ops/attention/linear/kda_replayssm_spec_decode.py
-index c43053b11138a22c191119f8c2cc54c1334c591e..4b097490c746e9428fdee71d29a8ac29ce26e1ba 100644
+index 132474c9fa46e799f925855a33110fbdbebb2e69..d3070b615825c6c58c57e6bbf8238cc7357e5362 100644
 --- a/python/sglang/kernels/ops/attention/linear/kda_replayssm_spec_decode.py
 +++ b/python/sglang/kernels/ops/attention/linear/kda_replayssm_spec_decode.py
-@@ -57 +57 @@ def _copy_kda_conv_tile(
+@@ -56 +56 @@ def _copy_kda_conv_tile(
 -    # Match the scatter's int32 index conversions and bounds checks.
 +    # B=1. Match the scatter's int32 index conversions and bounds checks.
-@@ -114 +113,0 @@ def kda_replayssm_exact_fold_kernel(
+@@ -113 +112,0 @@ def kda_replayssm_exact_fold_kernel(
 -    stride_conv_src_row: tl.constexpr = 0,
-@@ -116 +114,0 @@ def kda_replayssm_exact_fold_kernel(
+@@ -115 +113,0 @@ def kda_replayssm_exact_fold_kernel(
 -    stride_conv_last: tl.constexpr = 0,
-@@ -137,3 +135,2 @@ def kda_replayssm_exact_fold_kernel(
+@@ -130,3 +128,2 @@ def kda_replayssm_exact_fold_kernel(
 -        # One extra CTA per head. Scratch is indexed by the batch position,
 -        # independently of the state slot and request ring. Keep conv rollback
 -        # independent of the SSM fold's early exits, even on padding rows.
 +        # One extra CTA per head. Conv rollback uses positional scratch row 0,
 +        # independent of both the request ring and the SSM fold's early exits.
-@@ -142,6 +139 @@ def kda_replayssm_exact_fold_kernel(
+@@ -135,6 +132 @@ def kda_replayssm_exact_fold_kernel(
 -            src = (
 -                conv_src
 -                + i_layer * stride_conv_src_layer
@@ -598,31 +598,31 @@ index c43053b11138a22c191119f8c2cc54c1334c591e..4b097490c746e9428fdee71d29a8ac29
 -                + i_hv * 1152
 -            )
 +            src = conv_src + i_layer * stride_conv_src_layer + i_hv * 1152
-@@ -151,2 +143,2 @@ def kda_replayssm_exact_fold_kernel(
+@@ -144,2 +136,2 @@ def kda_replayssm_exact_fold_kernel(
 -                ssm_state_indices + i_n * stride_indices,
 -                conv_last_steps + i_n * stride_conv_last,
 +                ssm_state_indices,
 +                conv_last_steps,
-@@ -163,2 +155,2 @@ def kda_replayssm_exact_fold_kernel(
+@@ -156,2 +148,2 @@ def kda_replayssm_exact_fold_kernel(
 -                    mamba_track_indices + i_n * stride_track,
 -                    mamba_steps_to_track + i_n * stride_steps,
 +                    mamba_track_indices,
 +                    mamba_steps_to_track,
-@@ -426 +417,0 @@ def commit_kda_replayssm_spec_all_layers(
+@@ -418 +409,0 @@ def commit_kda_replayssm_spec_all_layers(
 -            stride_conv_src_row=src.stride(1) if B > 1 else 0,
-@@ -428 +418,0 @@ def commit_kda_replayssm_spec_all_layers(
+@@ -420 +410,0 @@ def commit_kda_replayssm_spec_all_layers(
 -            stride_conv_last=last_steps.stride(0) if B > 1 else 0,
-@@ -491 +481 @@ def _tp4_conv_commit(
+@@ -482 +472 @@ def _tp4_conv_commit(
 -    """Dense positional KDA scratch. Preserve the optional CUDA fold."""
 +    """Dense single-request KDA scratch. Preserve the optional CUDA fold."""
-@@ -497,2 +487 @@ def _tp4_conv_commit(
+@@ -488,2 +478 @@ def _tp4_conv_commit(
 -        or slots.ndim != 1
 -        or not 1 <= slots.numel() <= envs.SGLANG_OPT_KDA_CONV_COMMIT_MAX_BATCH.get()
 +        or slots.shape != (1,)
-@@ -515 +504 @@ def _tp4_conv_commit(
+@@ -506 +495 @@ def _tp4_conv_commit(
 -        and src.shape[1] >= slots.numel()
 +        and src.shape[1] > 0
-@@ -522 +511 @@ def _tp4_conv_commit(
+@@ -513 +502 @@ def _tp4_conv_commit(
 -            index.shape != slots.shape
 +            index.shape != (1,)
 diff --git a/python/sglang/kernels/ops/moe/nextn_bf16.py b/python/sglang/kernels/ops/moe/nextn_bf16.py
@@ -655,12 +655,12 @@ index 9ad05c9412d5a792d433d8fd24437ac4a13a16d4..8654b600957458e2bead173b57ee0b6a
 -        return out[: 8 * m], weights, ids[m:].view(-1), out[8 * m :]
 +        return out[:8], weights, ids[1], out[8:]
 diff --git a/python/sglang/kernels/ops/speculative/draft_hop.py b/python/sglang/kernels/ops/speculative/draft_hop.py
-index 9960394d75f3e586d619f50f791e9abe4eb40a02..a1e73ff97889d72797d29bc3fc30c4766dd35485 100644
+index 1dcba5d26215745a90daed10d103e8486372bf1b..09f853adb7f996b52ce7f50aee8b7246069a962c 100644
 --- a/python/sglang/kernels/ops/speculative/draft_hop.py
 +++ b/python/sglang/kernels/ops/speculative/draft_hop.py
-@@ -526,0 +527 @@ class HopState:
+@@ -522,0 +523 @@ class HopState:
 +        self.table = None
-@@ -531,0 +533,8 @@ class HopState:
+@@ -527,0 +529,8 @@ class HopState:
 +    def prepare_table(self, weight, emb, enorm, eps, vocab):
 +        from sglang.kernels.ops.speculative.h98_table import ProjectedEmbeddings
 +
@@ -669,7 +669,7 @@ index 9960394d75f3e586d619f50f791e9abe4eb40a02..a1e73ff97889d72797d29bc3fc30c476
 +            SOURCE, weight, emb, enorm, eps, vocab, self.rank, _H143_HOP_TRIG,
 +        )
 +
-@@ -588,0 +598,6 @@ def draft_hop(
+@@ -584,0 +594,6 @@ def draft_hop(
 +    if (
 +        mask == 7 and state.table is not None and ts is None
 +        and (logits is None or vocab_size == state.table.vocab)
@@ -1103,10 +1103,12 @@ index b620edfa67c49c4ac598fb3ab406416e103fcce6..2139d1a5a2ad0a048b841d292a3ddf37
 -        indices.view(bs, width),
 +        indices.view(1, n),
 diff --git a/python/sglang/srt/disaggregation/decode.py b/python/sglang/srt/disaggregation/decode.py
-index f2a4dd70ab28dc3b80bfcfb3c40261689fcbfe9a..c51521ca3dde62e901f33cb213f75b6ce6958692 100644
+index f30052808cafabccf27905aaf7e780cc45fc43cc..1acae35ef6f679239184c56b06cf2b4b29a5678a 100644
 --- a/python/sglang/srt/disaggregation/decode.py
 +++ b/python/sglang/srt/disaggregation/decode.py
-@@ -4088,28 +4087,0 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -26 +25,0 @@ import logging
+-import os
+@@ -4087,28 +4085,0 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 -# Optional FIFO policy for disaggregated speculative decode. Count scheduler
 -# decisions locally on each tensor-parallel rank. Independent host clocks
 -# could disagree about the number of slots.
@@ -1135,13 +1137,13 @@ index f2a4dd70ab28dc3b80bfcfb3c40261689fcbfe9a..c51521ca3dde62e901f33cb213f75b6c
 -    return slots, 0 if total <= slots else deferred_steps + 1
 -
 -
-@@ -4117,2 +4088,0 @@ class SchedulerDisaggregationDecodeMixin:
+@@ -4116,2 +4086,0 @@ class SchedulerDisaggregationDecodeMixin:
 -    _pd_deferred_steps = 0
 -
-@@ -4457,2 +4426,0 @@ class SchedulerDisaggregationDecodeMixin:
+@@ -4449,2 +4417,0 @@ class SchedulerDisaggregationDecodeMixin:
 -            if _PD_LIMIT_ENABLED:
 -                self._pd_deferred_steps = 0
-@@ -4475,12 +4442,0 @@ class SchedulerDisaggregationDecodeMixin:
+@@ -4467,12 +4433,0 @@ class SchedulerDisaggregationDecodeMixin:
 -        if (
 -            _PD_LIMIT_ENABLED
 -            and not host_restore
@@ -1221,7 +1223,7 @@ index 36f874c4aac3211588a21b5ae0c772956acdc99e..a1b86efd4e3cba3acf66de2dd0696ef2
 +            self._logged_release = True
 +        if ok and not release and not self._logged:
 diff --git a/python/sglang/srt/layers/attention/dsa/dsa_indexer_kpool.py b/python/sglang/srt/layers/attention/dsa/dsa_indexer_kpool.py
-index d43f3dafa69bf0749c11ebecb56304ad4413c859..aa49b6ec8a236caa1ddb79b54600bb1f745706d4 100644
+index 96110a4c1de2be903e9db9c43ef893c4cbedd97a..9f474c72c408b69b3179d217850afe4ac5919aaf 100644
 --- a/python/sglang/srt/layers/attention/dsa/dsa_indexer_kpool.py
 +++ b/python/sglang/srt/layers/attention/dsa/dsa_indexer_kpool.py
 @@ -102 +101,0 @@ _HEAD_GATE_SIDE = os.environ.get("SGLANG_OPT_INDEXER_HEAD_GATE_SIDE", "0").strip
@@ -1265,7 +1267,7 @@ index d43f3dafa69bf0749c11ebecb56304ad4413c859..aa49b6ec8a236caa1ddb79b54600bb1f
 -                and metadata.attn_metadata.kpool_write_plan.req.numel() * 6 == seqlens_32.shape[0]
 -                and metadata.attn_metadata.kpool_write_plan.pool_seqlens_per_q is not None
 -            ),
-@@ -1581,19 +1558,0 @@ class IndexerKPool(MultiPlatformOp):
+@@ -1532,19 +1509,0 @@ class IndexerKPool(MultiPlatformOp):
 -        if pre.get("batch_verify") and n_real == num_q_padded and q_fp8.is_contiguous():
 -            module, opts = self._glm_batch
 -            batch = n_real // 6
@@ -1285,23 +1287,23 @@ index d43f3dafa69bf0749c11ebecb56304ad4413c859..aa49b6ec8a236caa1ddb79b54600bb1f
 -            if logits is not None and batch not in self._glm_batch_logged and torch.cuda.is_current_stream_capturing():
 -                logger.info("GLM TP4 paged MQA captured with %d requests, six rows each", batch)
 -                self._glm_batch_logged.add(batch)
-@@ -2315,0 +2275,3 @@ class IndexerKPool(MultiPlatformOp):
+@@ -2266,0 +2226,3 @@ class IndexerKPool(MultiPlatformOp):
 +                # Keep the head-gate event upstream of normalization. Only the
 +                # KPool writer consumes key, and it runs on this same stream.
 +                defer = _TP4_GATE_NORM_WRITE and _H26_LAYER_NORM_WRITE and not _h130.KPOOL
-@@ -2321 +2283,2 @@ class IndexerKPool(MultiPlatformOp):
+@@ -2272 +2234,2 @@ class IndexerKPool(MultiPlatformOp):
 -                    key = self.k_norm(key)
 +                    if not defer:
 +                        key = self.k_norm(key)
-@@ -2331,0 +2295 @@ class IndexerKPool(MultiPlatformOp):
+@@ -2282,0 +2246 @@ class IndexerKPool(MultiPlatformOp):
 +                    "deferred_k_norm": self.k_norm if defer else None,
-@@ -2365,4 +2329 @@ class IndexerKPool(MultiPlatformOp):
+@@ -2313,4 +2277 @@ class IndexerKPool(MultiPlatformOp):
 -                if not _h130.KPOOL and (
 -                    (_H26_LAYER_NORM_WRITE and key.shape == (6, 128))
 -                    or (_TP4_BATCH_LN and key.shape == (12, 128))
 -                ):
 +                if _H26_LAYER_NORM_WRITE and not _h130.KPOOL and key.shape == (6, 128):
-@@ -2518,11 +2479 @@ class IndexerKPool(MultiPlatformOp):
+@@ -2446,11 +2407 @@ class IndexerKPool(MultiPlatformOp):
 -                delayed = None
 -                if (
 -                    _TP4_BATCH_LN
@@ -1314,9 +1316,9 @@ index d43f3dafa69bf0749c11ebecb56304ad4413c859..aa49b6ec8a236caa1ddb79b54600bb1f
 -                else:
 -                    key = self.k_norm(key)
 +                key = self.k_norm(key)
-@@ -2531 +2481,0 @@ class IndexerKPool(MultiPlatformOp):
+@@ -2459 +2409,0 @@ class IndexerKPool(MultiPlatformOp):
 -                delayed = pre_x.get("deferred_k_norm")
-@@ -2551 +2501,5 @@ class IndexerKPool(MultiPlatformOp):
+@@ -2479 +2429,5 @@ class IndexerKPool(MultiPlatformOp):
 -                deferred_k_norm=delayed,
 +                deferred_k_norm=(
 +                    pre_x.get("deferred_k_norm")
@@ -1324,10 +1326,10 @@ index d43f3dafa69bf0749c11ebecb56304ad4413c859..aa49b6ec8a236caa1ddb79b54600bb1f
 +                    else None
 +                ),
 diff --git a/python/sglang/srt/layers/attention/dsa/h67_smla.cuh b/python/sglang/srt/layers/attention/dsa/h67_smla.cuh
-index 5b31b90fb1ee7c79f79f458151a78af63763d9e8..0e2b12f60a7b1b76f2736b1a4fd9cabfb196fa02 100644
+index 2ba38a3dbf026997c16136f7fb55e380b7ece474..497fc7a5560f8d22d7bbd680881d776d6185945b 100644
 --- a/python/sglang/srt/layers/attention/dsa/h67_smla.cuh
 +++ b/python/sglang/srt/layers/attention/dsa/h67_smla.cuh
-@@ -1076,0 +1077,110 @@ __device__ __forceinline__ float merge17(const MuvParams& p, int base, int d, fl
+@@ -897,0 +898,110 @@ __device__ __forceinline__ float merge17(const MuvParams& p, int base, int d, fl
 +// Exact split order, fixed physical pitches for GLM Flash TP4.
 +// Tail and all-masked splits produce a finite zero numerator.
 +template<int S>
@@ -1438,7 +1440,7 @@ index 5b31b90fb1ee7c79f79f458151a78af63763d9e8..0e2b12f60a7b1b76f2736b1a4fd9cabf
 +  }
 +}
 +
-@@ -1395,0 +1506,14 @@ struct Binding {
+@@ -1145,0 +1256,14 @@ struct Binding {
 +    // W_UV arrives in BF16 B-fragment order. Never dispatch a regular
 +    // projection on this buffer, even for malformed direct FFI calls.
 +    if (flags & 2097152) {
@@ -1454,10 +1456,10 @@ index 5b31b90fb1ee7c79f79f458151a78af63763d9e8..0e2b12f60a7b1b76f2736b1a4fd9cabf
 +      return;
 +    }
 diff --git a/python/sglang/srt/layers/attention/dsa/h67_smla.py b/python/sglang/srt/layers/attention/dsa/h67_smla.py
-index c85d217522eee86fe66dd293bcaab7a324fe6f8d..84174c0057cb595ec9db20cceea02827e14b70d3 100644
+index d20658d904ef98ee73fcbb44d30409bf5c835f58..4c91b21aaa6f4eccf5fbf0b25cff8eb1356617ff 100644
 --- a/python/sglang/srt/layers/attention/dsa/h67_smla.py
 +++ b/python/sglang/srt/layers/attention/dsa/h67_smla.py
-@@ -223 +223,23 @@ def forward(q, kv_cache, page_table, lens, bmm1_scale, bmm2_scale=1.0):
+@@ -183 +183,23 @@ def forward(q, kv_cache, page_table, lens, bmm1_scale, bmm2_scale=1.0):
 -def consume(attn_output, w_vc, out):
 +_PACKED_MUV = (
 +    os.environ.get("SGLANG_OPT_DSA_TP4_PACKED_MUV", "0") == "1"
@@ -1482,7 +1484,7 @@ index c85d217522eee86fe66dd293bcaab7a324fe6f8d..84174c0057cb595ec9db20cceea02827
 +
 +
 +def consume(attn_output, w_vc, out, packed_w_vc=None):
-@@ -253,0 +276,13 @@ def consume(attn_output, w_vc, out):
+@@ -206,0 +229,13 @@ def consume(attn_output, w_vc, out):
 +        if (
 +            _PACKED_MUV and packed_w_vc is not None and rows in (1, 6) and splits == 17
 +            and packed_w_vc.device == w_vc.device == out.device
@@ -2361,14 +2363,14 @@ index d8f5e113942a537901c52bd40d1c41b4496fe93f..6002f23bd8631035260710347cad67ad
 -        logger.info("H146 ABS6 active on layer %s (M=%d, %d heads)", getattr(attn, "layer_id", "?"), m, st.nh)
 +        logger.info("H146 ABS6 active on layer %s (M=%d, %d heads) draft=%s", getattr(attn, "layer_id", "?"), m, st.nh, draft)
 diff --git a/python/sglang/srt/models/deepseek_common/h146_abs6_kernels.py b/python/sglang/srt/models/deepseek_common/h146_abs6_kernels.py
-index 95f6f6b7ee9b02ad330f51a62ebe7bf3ec819b94..673d0c983c5c1a6fc69c58f52c584e3a309c2957 100644
+index 44b89ec8300727f7b2442b303e8e3be9c49cb835..e2f443501fe8dbc3b67a693943a39b9a97a8aebc 100644
 --- a/python/sglang/srt/models/deepseek_common/h146_abs6_kernels.py
 +++ b/python/sglang/srt/models/deepseek_common/h146_abs6_kernels.py
 @@ -20,0 +21 @@ import functools
 +import os
 @@ -24,0 +26 @@ QA, KVA, DN = 1536, 512, 256
 +PAIR_CAST = os.environ.get("SGLANG_OPT_DSA_ABSORB_PAIR_CAST", "0") == "1"
-@@ -131,0 +134,10 @@ static __device__ __forceinline__ u32 f2e4m3(float f) {
+@@ -128,0 +131,10 @@ static __device__ __forceinline__ u32 f2e4m3(float f) {
 +#if PAIR_CAST
 +// PTX packs the first operand high and the second operand low. Both
 +// epilogues receive rounded BF16 values, including in the absorbed Q path.
@@ -2379,13 +2381,13 @@ index 95f6f6b7ee9b02ad330f51a62ebe7bf3ec819b94..673d0c983c5c1a6fc69c58f52c584e3a
 +}
 +#endif
 +
-@@ -140,0 +153,3 @@ static __device__ __forceinline__ void kv_rows(const PX& p, int M, int l) {
+@@ -137,0 +150,3 @@ static __device__ __forceinline__ void kv_rows(const PX& p, int M, int l) {
 +#if PAIR_CAST
 +      e[j] = pack_fp8(o[2*j], o[2*j] >> 16) | (pack_fp8(o[2*j+1], o[2*j+1] >> 16) << 16);
 +#else
-@@ -142,0 +158 @@ static __device__ __forceinline__ void kv_rows(const PX& p, int M, int l) {
+@@ -139,0 +155 @@ static __device__ __forceinline__ void kv_rows(const PX& p, int M, int l) {
 +#endif
-@@ -377,0 +394,12 @@ extern "C" __global__ void __launch_bounds__(NT, 1) h146_abs6(const PX p) {
+@@ -374,0 +391,12 @@ extern "C" __global__ void __launch_bounds__(NT, 1) h146_abs6(const PX p) {
 +#if PAIR_CAST
 +      for (int i = 0; i < 2; ++i) {
 +        // One m16n8 fragment puts two columns of the same query in a lane.
@@ -2398,9 +2400,9 @@ index 95f6f6b7ee9b02ad330f51a62ebe7bf3ec819b94..673d0c983c5c1a6fc69c58f52c584e3a
 +        }
 +      }
 +#else
-@@ -381,0 +410 @@ extern "C" __global__ void __launch_bounds__(NT, 1) h146_abs6(const PX p) {
+@@ -378,0 +407 @@ extern "C" __global__ void __launch_bounds__(NT, 1) h146_abs6(const PX p) {
 +#endif
-@@ -413,0 +443,3 @@ def _kernels(cph: int, nst: int, evf: int = 1, wkreg: int = 0, qfirst: int = 1):
+@@ -400,0 +430,3 @@ def _kernels(cph: int, nst: int, evf: int = 1, wkreg: int = 0, qfirst: int = 1):
 +    if PAIR_CAST:
 +        name += "_pair"
 +        opts += ("-DPAIR_CAST=1",)
@@ -2728,17 +2730,17 @@ index 0067d629ebb11b560b9d13d9ba589316da6d9fd7..0dc9c46c081bd1704413ac5529bcc036
 +                from sglang.srt.models.deepseek_common import qa6
 +                return qa6.raw_tma(hidden_states, state[2], state[1])
 diff --git a/python/sglang/srt/models/glm5_next.py b/python/sglang/srt/models/glm5_next.py
-index fa1386a21e7ee609abf537cb634292924519afe6..7faa6712b000eb8f327e32519fea3adda2ddc7e1 100644
+index aa408304b26584d4c3846b65b36362de102f895d..90ad554bf026095b6376e9dbaa917b90ca304547 100644
 --- a/python/sglang/srt/models/glm5_next.py
 +++ b/python/sglang/srt/models/glm5_next.py
-@@ -2160,3 +2160,3 @@ class Glm5NextForConditionalGeneration(nn.Module):
+@@ -2149,3 +2149,3 @@ class Glm5NextForConditionalGeneration(nn.Module):
 -            if os.environ.get("SGLANG_OPT_DSA_TP4_BATCH_PAIR", "0") == "1":
 -                from sglang.srt.models.deepseek_common import glm_batch_norm
 -                glm_batch_norm.prepare_model(self)
 +            if mode := os.environ.get("SGLANG_OPT_DSA_TP4_QA6"):
 +                from sglang.srt.models.deepseek_common import qa6
 +                qa6.prepare_model(self, mode)
-@@ -2179,3 +2179,3 @@ class Glm5NextForConditionalGeneration(nn.Module):
+@@ -2168,3 +2168,3 @@ class Glm5NextForConditionalGeneration(nn.Module):
 -            if os.environ.get("SGLANG_OPT_DSA_TP4_BATCH_PAIR", "0") == "1":
 -                from sglang.srt.models.deepseek_common import glm_batch_norm
 -                glm_batch_norm.prepare_model(self)
@@ -2829,10 +2831,10 @@ index 44f165dd761113200fbc66aeb9652c2f241d4112..3b5724cbbcaa03a84afaefb22df33c7f
 +                # Captured extension or an unsupported layout used the stock output.
 +                dsa_seed_topk_indices = gather_seed()
 diff --git a/python/sglang/srt/speculative/h137_glue.py b/python/sglang/srt/speculative/h137_glue.py
-index 2132fe6cd364d3c54a51748e7eb4c1529ccb812d..3fb62705d71625e34ded01982e489cfe9f9e2c2e 100644
+index 14dfe55f2b523cb18adeca930e923cc1ae826700..a502f8f6e2738e4f72ed566a8eee03c17d3be074 100644
 --- a/python/sglang/srt/speculative/h137_glue.py
 +++ b/python/sglang/srt/speculative/h137_glue.py
-@@ -570,161 +569,0 @@ def check_prelude(fold_at, static_inputs) -> None:
+@@ -439,161 +438,0 @@ def check_prelude(fold_at, static_inputs) -> None:
 -
 -
 -@triton.jit
@@ -2995,26 +2997,26 @@ index 2132fe6cd364d3c54a51748e7eb4c1529ccb812d..3fb62705d71625e34ded01982e489cfe
 -
 -_pd_staged = set()
 diff --git a/python/sglang/srt/speculative/h53_glue.py b/python/sglang/srt/speculative/h53_glue.py
-index 3fdb1273745dc66f1ba47a54314304b1df7ccf39..b4441e421367aacfa1d8606201cb70f3bc29fd5f 100644
+index 2a7841c8e1aeb694c7fad5c90f6b8a1ffa0d7105..53df6edcf10cb9da9ed2fc2edd56ab4f8db488cb 100644
 --- a/python/sglang/srt/speculative/h53_glue.py
 +++ b/python/sglang/srt/speculative/h53_glue.py
-@@ -45 +44,0 @@ B1_STAGE = _on("SGLANG_OPT_DSA_B1_STAGE")
+@@ -42 +41,0 @@ B1_STAGE = _on("SGLANG_OPT_DSA_B1_STAGE")
 -BATCH_STAGE = _on("SGLANG_OPT_DSA_BATCH_STAGE")
-@@ -449 +448 @@ def _build(mode, backends, mds, bs, seq_lens, req_pool_indices, acc, add) -> Tup
+@@ -437 +436 @@ def _build(mode, backends, mds, bs, seq_lens, req_pool_indices, acc, add) -> Tup
 -        page_ctas=PAGE_CTAS, b1_stage=int(B1_STAGE) | (int(BATCH_STAGE) << 1),
 +        page_ctas=PAGE_CTAS, b1_stage=int(B1_STAGE),
 diff --git a/python/sglang/srt/speculative/h79_glue.py b/python/sglang/srt/speculative/h79_glue.py
-index 250fa0392bac4f0c272aec151b0897e72a84f372..1d2f4e467599841bac1336f47bd93aacd311de44 100644
+index 8e0489f05e83c484330832dd74fa3b2e02475013..401f7568f4396619de3c2ffcb368fdc14cd95ef4 100644
 --- a/python/sglang/srt/speculative/h79_glue.py
 +++ b/python/sglang/srt/speculative/h79_glue.py
-@@ -290 +290 @@ def prelude(dsts, srcs, int_dsts, int_values, pending: PendingGather, gather_dst
+@@ -289 +289 @@ def prelude(dsts, srcs, int_dsts, int_values, pending: PendingGather, gather_dst
 -def _h44_args(dsts, srcs, int_dsts, int_values, *, max_field=8192):
 +def _h44_args(dsts, srcs, int_dsts, int_values):
-@@ -312 +312 @@ def _h44_args(dsts, srcs, int_dsts, int_values, *, max_field=8192):
+@@ -311 +311 @@ def _h44_args(dsts, srcs, int_dsts, int_values, *, max_field=8192):
 -            or dst.numel() > max_field
 +            or dst.numel() > 8192
 diff --git a/python/sglang/srt/speculative/h98_hop.py b/python/sglang/srt/speculative/h98_hop.py
-index f9d0068af3ffb68ed70c40af55289ac1fb1a3677..a727821927917d57217dbe19c5a9ad53a78dc7cb 100644
+index bcfad6b4e10dae055d99d85d8174707f8ab4a0dd..5714889f094c8b471b945845706fe3feb5cc90d7 100644
 --- a/python/sglang/srt/speculative/h98_hop.py
 +++ b/python/sglang/srt/speculative/h98_hop.py
 @@ -114,0 +115,7 @@ def state_for(model) -> Optional[object]:

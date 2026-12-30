@@ -77,7 +77,6 @@ static __device__ __forceinline__ uint4 ldg_nc(const void* p) {
 static __device__ __forceinline__ uint4 ldv_v4(const u32* p) {
   uint4 v; asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory"); return v;
 }
-static __device__ __forceinline__ u32 ld_rlx32(const u32* p) { u32 v; asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
 static __device__ __forceinline__ void st_rlx32(u32* p, u32 v) { asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory"); }
 static __device__ __forceinline__ void mbar_init(u32 a, u32 n) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(a), "r"(n) : "memory"); }
 static __device__ __forceinline__ void mbar_expect(u32 a, u32 b) { asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(a), "r"(b) : "memory"); }
@@ -122,18 +121,6 @@ static __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
   return v;
-}
-// block-wide sum over NT threads; every thread gets the total (fixed order: warps 0..7)
-static __device__ __forceinline__ float block_sum(float v, float* red) {
-  v = warp_sum(v);
-  const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
-  __syncthreads();
-  if (l == 0) red[w] = v;
-  __syncthreads();
-  float t = 0.f;
-#pragma unroll
-  for (int i = 0; i < NT / 32; ++i) t += red[i];
-  return t;
 }
 
 // Served rmsnorm_kernel order (sglang jit rmsnorm.cuh, decode schedule, bf16, Blackwell): TPR threads per row,
@@ -415,7 +402,6 @@ extern "C" __global__ void __launch_bounds__(NT, 1) h143_qprep(const PB p) {
 // SMEM, all loaded before the PDL wait (sized to co-reside with FA: ~84 KB SMEM, ~110 regs). q_nope exchanged by DSMEM stores into every rank's qp[256] + one cluster barrier. Cluster nh,
 // rank 0: kv norm + E4M3 KV write (no cluster barriers in that cluster).
 static __device__ __forceinline__ u32 mapa(u32 a, u32 rank) { u32 r; asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(rank)); return r; }
-static __device__ __forceinline__ void st_cl64(u32 a, u32 x, u32 y) { asm volatile("st.shared::cluster.v2.u32 [%0], {%1, %2};" :: "r"(a), "r"(x), "r"(y) : "memory"); }
 static __device__ __forceinline__ void st_cl32(u32 a, u32 x) { asm volatile("st.shared::cluster.u32 [%0], %1;" :: "r"(a), "r"(x) : "memory"); }
 static __device__ __forceinline__ void cl_arrive_rlx() { asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory"); }
 static __device__ __forceinline__ void cl_arrive_rel() { asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory"); }
@@ -765,18 +751,6 @@ extern "C" __global__ void __launch_bounds__(NT + 32, 2) h143_qprep_k(const PB p
 #endif
   TS(p, 4);
 }
-
-// ------------------------------------------------------------------ bench predecessor (hop-shaped)
-extern "C" __global__ void h143_pred(u64* ts, unsigned ns, int trig_early, const uint4* src, uint4* dst, int n16) {
-  extern __shared__ __align__(128) unsigned char sm[];
-  if (trig_early) pdl_trigger();
-  pdl_wait();
-  u64 t0, t1;
-  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
-  do { asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t1)); sm[threadIdx.x] = (u8)t1; } while (t1 - t0 < ns);
-  if (dst && blockIdx.x == 0) for (int i = threadIdx.x; i < n16; i += blockDim.x) dst[i] = src[i];  // the hop's output
-  if (ts && threadIdx.x == 0) ts[blockIdx.x] = t1;
-}
 """
 
 
@@ -804,12 +778,11 @@ def _kernels(nh: int, ncta_a: int, g: int, trig_a_early: int, trig_b_early: int,
         kb = jit.load(cubin, "h143_qprep_k", (288, 1, 1), sm_c) if kvw else jit.load(cubin, "h143_qprep_c", (256, 1, 1), sm_c)
     else:
         kb = jit.load(cubin, "h143_qprep", (256, 1, 1), smem_b)
-    kp = jit.load(cubin, "h143_pred", (256, 1, 1), 78 * 1024)
     cu = jit.driver()
     A = cu.CUfunction_attribute
-    for k in (ka, kb, kp):  # max shared carveout, so FA / FB / the predecessor can co-reside on one SM
+    for k in (ka, kb):  # max shared carveout, so FA / FB can co-reside on one SM
         jit.check(cu.cuFuncSetAttribute(k.function, A.CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100), "carveout")
-    return ka, kb, kp
+    return ka, kb
 
 
 class _PA(ctypes.Structure):
@@ -859,7 +832,7 @@ class DFront:
     def front_a(self, x, stream=None, donorm=True):
         from sgl_nvidia_mega.common import jit
 
-        ka, _, _ = _kernels(*self.cfg)
+        ka, _ = _kernels(*self.cfg)
         s = torch.cuda.current_stream().cuda_stream if stream is None else stream
         assert x.dtype == torch.bfloat16 and x.numel() == HID and x.is_contiguous()
         A = _PA(x=_p(x), wn=_p(self.w_in_norm), w=_p(self.w_qkva), out=_p(self.lat), ts=_p(self.ts_a), eps=self.eps,
@@ -870,7 +843,7 @@ class DFront:
     def qprep(self, qout, kv, loc, kv_stride, *, qnope_out=None, kvn_out=None, stream=None):
         from sgl_nvidia_mega.common import jit
 
-        _, kb, _ = _kernels(*self.cfg)
+        _, kb = _kernels(*self.cfg)
         s = torch.cuda.current_stream().cuda_stream if stream is None else stream
         assert qout.dtype == torch.uint8 and qout.numel() == self.nh * 512 and kv.dtype == torch.uint8
         B = _PB(lat=_p(self.lat), wqn=_p(self.w_qn), wkvn=_p(self.w_kvn), wqb=_p(self.w_qb), wkc=_p(self.w_kc_t),
@@ -886,25 +859,3 @@ class DFront:
         lat = self.front_a(x, stream)
         self.qprep(qout, kv, loc, kv_stride, qnope_out=qnope_out, kvn_out=kvn_out, stream=stream)
         return lat
-
-
-def pred(ns: int, trig_early: int, ts=None, ctas: int = 129, cfg=(8, 128, 16, 1, 1, 0, 0), src=None, dst=None):
-    from sgl_nvidia_mega.common import jit
-
-    _, _, kp = _kernels(*cfg)
-    s = torch.cuda.current_stream().cuda_stream
-    n16 = 0 if dst is None else dst.numel() * dst.element_size() // 16
-    jit.launch(kp, (ctas, 1, 1), [ctypes.c_void_p(_p(ts)), ctypes.c_uint(ns), ctypes.c_int(trig_early),
-                                  ctypes.c_void_p(_p(src)), ctypes.c_void_p(_p(dst)), ctypes.c_int(n16)], s)
-
-
-def regs(k):
-    from sgl_nvidia_mega.common import jit
-
-    cu = jit.driver()
-    A = cu.CUfunction_attribute
-    out = []
-    for at in (A.CU_FUNC_ATTRIBUTE_NUM_REGS, A.CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES):
-        r = cu.cuFuncGetAttribute(at, k.function)
-        out.append(int(r[1]) if isinstance(r, tuple) else int(r))
-    return tuple(out)

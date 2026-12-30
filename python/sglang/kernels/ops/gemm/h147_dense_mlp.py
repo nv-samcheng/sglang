@@ -59,36 +59,11 @@ typedef unsigned int u32; typedef unsigned long long u64; typedef unsigned short
 #ifndef TRIG
 #define TRIG 1
 #endif
-#ifndef NTH
-#define NTH 256                    // 256: each warp both tiles of its K slice; 512: warp pairs split the two tiles
-#endif
-#define NW (NTH / 32)
-#ifndef CL
-#define CL 1                       // >1: clusters of CL CTAs; each quantizes 1/CL of x and writes the B fragments to all
-#endif
-#ifndef XL
-#define XL 1                       // debug: 0 = skip the x loads (timing only)
-#endif
-#ifndef NOCOPY
-#define NOCOPY 0                   // debug: 1 = no weight copies (timing only)
-#endif
-#ifndef CNT
-#define CNT 1                      // producers bump a relaxed counter after publishing; consumers wait on it (1 thread)
-#endif                             // before the lamport reads (a hint only: the tags still decide)
 #ifndef XMC
 #define XMC 0                      // 1: x rows by cluster multicast bulk copy; 0: each CTA bulk-copies all rows
 #endif
-#ifndef QW
-#define QW 0                       // 1: each warp (pair at NTH 512) quantizes only its own K slice of x, no CTA barrier
-#endif
-#ifndef COPYTS
-#define COPYTS 0                   // debug: thread 32 stamps when all weight chunks have landed (TS 14 gu, 15 dn)
-#endif
 #ifndef BACKOFF
 #define BACKOFF 16                 // ns between failed lamport poll rounds (0 = spin)
-#endif
-#ifndef DNSLEEP
-#define DNSLEEP 1                  // down-only CTAs sleep before their first poll round
 #endif
 
 struct Params {
@@ -99,7 +74,6 @@ struct Params {
   u8* d_xq; u8* d_xsf; u16* d_gu; u16* d_h; u8* d_hq; u8* d_hsf;
   int M;
 };
-#define TS2(k) do { if (p.ts) { u64 t_; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t_)); p.ts[blockIdx.x * 16 + (k)] = t_; } } while (0)
 #define TS(k) do { if (p.ts && threadIdx.x == 0) { u64 t_; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t_)); p.ts[blockIdx.x * 16 + (k)] = t_; } } while (0)
 
 static __device__ __forceinline__ u32 sa(const void* q) { u64 a; asm("cvta.to.shared.u64 %0, %1;" : "=l"(a) : "l"((u64)q)); return (u32)a; }
@@ -165,14 +139,8 @@ static __device__ __forceinline__ void sts64(u32 a, u32 x, u32 y) {
 static __device__ __forceinline__ void sts128(u32 a, u32 x, u32 y, u32 z, u32 w) {
   asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};" :: "r"(a), "r"(x), "r"(y), "r"(z), "r"(w) : "memory");
 }
-static __device__ __forceinline__ void stc128(u32 a, u32 x, u32 y, u32 z, u32 w) {
-  asm volatile("st.shared::cluster.v4.u32 [%0], {%1,%2,%3,%4};" :: "r"(a), "r"(x), "r"(y), "r"(z), "r"(w) : "memory");
-}
 static __device__ __forceinline__ u32 mapa(u32 a, u32 r) { u32 d; asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(r)); return d; }
 static __device__ __forceinline__ u32 crank() { u32 r; asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(r)); return r; }
-static __device__ __forceinline__ void cluster_sync() {
-  asm volatile("barrier.cluster.arrive.release.aligned; barrier.cluster.wait.acquire.aligned;" ::: "memory");
-}
 static __device__ __forceinline__ void sts128f(u32 a, float x, float y, float z, float w) {
   asm volatile("st.shared.v4.f32 [%0], {%1,%2,%3,%4};" :: "r"(a), "f"(x), "f"(y), "f"(z), "f"(w) : "memory");
 }
@@ -222,7 +190,6 @@ static __device__ __forceinline__ void quant16(const float* v, float gs, u32& lo
 #define V3_OFF_XB (OFF_DN + 8 * DN_CH)       // 112640: x B fragments [256 s][24 lanes] u64; h B fragments alias it
 #define V3_OFF_XR (V3_OFF_XB + GU_KS * SLOTS * 32)   // 161792: raw x [6][XR_STRIDE]
 #define V3_OFF_RED (V3_OFF_XR + SLOTS * XR_STRIDE)    // 211136
-#define V3_SMEM (V3_OFF_RED + 8 * 2 * 32 * 16)        // 219328
 static __device__ __forceinline__ void bulk_mc(u32 dst, const void* src, u32 bytes, u32 bar, u16 mask) {
   asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster [%0], [%1], %2, [%3], %4;"
                :: "r"(dst), "l"(src), "r"(bytes), "r"(bar), "h"(mask) : "memory");

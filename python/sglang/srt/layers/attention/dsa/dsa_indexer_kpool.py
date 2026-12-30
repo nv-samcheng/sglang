@@ -1325,55 +1325,6 @@ class IndexerKPool(MultiPlatformOp):
         md2 = deep_gemm.get_paged_mqa_logits_metadata(cl2.clamp(min=1), 64, self.sm_count)
         return (next_n, cl2, bt2, md2)
 
-    def h143_xmeta_pre(self, forward_batch: ForwardBatch, layer_id: int) -> bool:
-        """SGLANG_OPT_DSA_DRAFT_EXTEND_EARLY_TOPK_METADATA: post _h26_topk_meta for a draft-extend forward from the start of the draft model's
-        forward (meta stream, forked from the current stream). The indexer's H26 branch takes it (xmeta_take);
-        h143_xmeta_join joins it if the branch was not taken. Returns whether it was posted."""
-        if not (
-            _h130.XMETA
-            and forward_batch.forward_mode.is_draft_extend_v2()
-            and self.h26_meta_stream is not None
-            and self.h26_side_stream is not None
-            and self.compress_gate_stream is not None
-            and self.head_dim == 128
-            and self.block_size == 128
-            and _indexer_qpath.enabled()
-            and not _indexer_qpath.BROKEN
-            and self._h26_meta_ok(torch.device("cuda", torch.cuda.current_device()))
-        ):
-            return False
-        metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
-        if metadata is None or getattr(metadata.attn_metadata, "kpool_write_plan", None) is None:
-            return False
-        cur = torch.cuda.current_stream()
-        ms = self.h26_meta_stream
-        if _h130.XMETA_MODE == 2:
-            # XMETA=2: a stream of its own (not the indexer's meta stream), created outside capture
-            ms = getattr(self, "_h143x_stream", None)
-            if ms is None:
-                if torch.cuda.is_current_stream_capturing():
-                    return False
-                ms = self._h143x_stream = torch.cuda.Stream()
-        ms.wait_stream(cur)
-        with torch.cuda.stream(ms):
-            pre = self._h26_topk_meta(forward_batch, metadata)
-            ev = torch.cuda.Event()
-            ev.record(ms)
-        _h130.xmeta_put(metadata, forward_batch, pre, ev)
-        self._h143x_md = metadata
-        if not getattr(self, "_h143x_logged", False):
-            self._h143x_logged = True
-            logger.info("H143 XMETA: draft-extend indexer metadata forked at the draft forward start (layer %s)", layer_id)
-        return True
-
-    def h143_xmeta_join(self, forward_batch: ForwardBatch) -> None:
-        md, self._h143x_md = getattr(self, "_h143x_md", None), None
-        if md is None:
-            return
-        left = _h130.xmeta_take(md, forward_batch)
-        if left is not None:  # not consumed by the indexer: join the meta stream (graph capture needs it)
-            torch.cuda.current_stream().wait_event(left[1])
-
     def _h26_meta_ok(self, device: torch.device) -> bool:
         # same predicate as _get_topk_paged's deep_gemm branch (tilelang only on arch 9 off 32/64 heads)
         if self.paged_mqa_logits_backend.is_aiter() or not is_cuda():
@@ -2348,10 +2299,7 @@ class IndexerKPool(MultiPlatformOp):
                 pre["gate_score"] = F.linear(x, self.index_kpool_compress_gate)
         if wkg is not None:
             pre["h130_kg_on_k"] = True
-        if wkg is not None and _h130.KAFTER:
-            # H130 KAFTER: the k chain is forked after fused_a, in _forward_cuda_target_verify_h26
-            pre["h130_wkg"] = wkg
-        elif self.h26_k_stream is not None:
+        if self.h26_k_stream is not None:
             ks = self.h26_k_stream
             ks.wait_stream(cur)
             with torch.cuda.stream(ks):
@@ -2439,16 +2387,12 @@ class IndexerKPool(MultiPlatformOp):
             side.wait_stream(cur)
             gate.wait_stream(cur)
         kstream = alt
-        if pre_x is not None and ("key" in pre_x or "h130_wkg" in pre_x):
+        if pre_x is not None and "key" in pre_x:
             kstream = self.h26_k_stream
         else:
             alt.wait_stream(cur)
         meta_s.wait_stream(cur)
 
-        h130_ev_fa = None
-        if pre_x is not None and "h130_wkg" in pre_x:
-            h130_ev_fa = torch.cuda.Event()
-            h130_ev_fa.record(cur)
         # wq_b heads the critical q chain: captured first, it keeps the main lane in the graph
         use_iq = _h89_iq.usable(self, x, q_lora) and (pre_x is None or pre_x["head_weights"] is None)
         if use_iq and h89_st is not None and _h89_iq.usable(self, x, h89_st[0]):
@@ -2465,22 +2409,6 @@ class IndexerKPool(MultiPlatformOp):
             with deep_gemm_wrapper.configure_deep_gemm_num_sms(self.half_device_sm_count):
                 query, _ = self.wq_b(q_lora)
                 query = rearrange(query, "l (h d) -> l h d", d=self.head_dim)
-        if pre_x is not None and "h130_wkg" in pre_x:
-            # H130 KAFTER: the KG GEMM -> k LayerNorm chain, ordered after fused_a (ev_fa) and captured after the IQ
-            # launch, so the IQ kernel is placed first and the GEMM does not share the SMs with fused_a.
-            ks = self.h26_k_stream
-            ks.wait_event(h130_ev_fa)
-            with torch.cuda.stream(ks):
-                y = None
-                if _h130.KAFTER_MODE == 2:
-                    from sglang.srt.layers.quantization import unquant as _uq
-
-                    y = _uq.h130_splitk(x, pre_x["h130_wkg"], _h130.KG_STAGES)
-                if y is None:
-                    y = _h89_kg_linear(x, pre_x["h130_wkg"])
-                pre_x["key"] = self.k_norm(y[:, : self.head_dim])
-                pre_x["gate_score"] = y[:, self.head_dim :]
-            kstream = ks
         if _H26_ABSORB_AFTER_WQB and kstream is not alt:
             # alt (free of the k chain when it is prelaunched) carries the absorb chain captured after the
             # indexer: hold it until wq_b is done, so q_b does not share the SMs with wq_b
@@ -2552,25 +2480,8 @@ class IndexerKPool(MultiPlatformOp):
                 effective_n_per_batch=plan.effective_n_per_batch,
             )
 
-        h130_meta = _h130.xmeta_take(metadata, forward_batch) if _h130.XMETA else None
-        if h130_meta is not None and _h130.XMETA_MODE == 2 and not torch.cuda.is_current_stream_capturing():
-            _h130.xmeta_record_stream(h130_meta[0], cur)
-        if h130_meta is not None and _h130.XMETA_CHECK and not torch.cuda.is_current_stream_capturing():
-            cur.wait_event(h130_meta[1])
-            _h130.xmeta_check(h130_meta[0], self._h26_topk_meta(forward_batch, metadata))
-        if h130_meta is None:
-            h130_meta = _h130.meta_get(metadata, forward_batch, layer_id)
-        if h130_meta is not None:
-            # H130 META: built by an earlier DSA layer of this forward (layer-independent inputs)
-            pre, h130_meta_ev = h130_meta
-        else:
-            h130_meta_ev = None
-            with torch.cuda.stream(meta_s):
-                pre = self._h26_topk_meta(forward_batch, metadata)
-                if _h130.META:
-                    ev = torch.cuda.Event()
-                    ev.record(meta_s)
-                    _h130.meta_put(metadata, forward_batch, layer_id, pre, ev)
+        with torch.cuda.stream(meta_s):
+            pre = self._h26_topk_meta(forward_batch, metadata)
 
         if not use_iq:
             cur.wait_event(ev_hg)
@@ -2583,10 +2494,7 @@ class IndexerKPool(MultiPlatformOp):
         cur.wait_stream(kstream)
         cur.wait_stream(side)
         cur.wait_stream(gate)
-        if h130_meta_ev is not None:
-            cur.wait_event(h130_meta_ev)
-        else:
-            cur.wait_stream(meta_s)
+        cur.wait_stream(meta_s)
         return self._get_topk_paged(
             forward_batch, layer_id, q_fp8, weights, metadata, pre=pre
         )
