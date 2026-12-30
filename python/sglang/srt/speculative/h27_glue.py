@@ -9,8 +9,6 @@ write the same bytes to the same places:
 * ``SGLANG_OPT_SPEC_HOST_INTS_AS_KERNEL_ARGS``: host-list uploads on the decode prelude (the KV-length pair of
   ``eagle_prepare_for_decode``, the mamba track positions) travel as kernel arguments instead of
   copy-engine H2D transfers; the mamba slot gather is one kernel.
-* ``SGLANG_OPT_SPEC_DRAFT_GLUE_CHECK``: on eager (non-captured) calls, run the original path too and compare every
-  destination byte (diagnostic; slow).
 """
 
 from __future__ import annotations
@@ -32,20 +30,14 @@ def _on(name: str) -> bool:
 
 SIBLING_COPY = _on("SGLANG_OPT_DSA_DRAFT_SIBLING_METADATA_FUSED_COPY")
 HOST_INTS = _on("SGLANG_OPT_SPEC_HOST_INTS_AS_KERNEL_ARGS")
-CHECK = _on("SGLANG_OPT_SPEC_DRAFT_GLUE_CHECK")
 
 _logged = set()
-_check_stats = {"checked": 0, "mismatch": 0}
 
 
 def _log_once(key: str, msg: str, *args) -> None:
     if key not in _logged:
         _logged.add(key)
         logger.info("H27 glue: " + msg, *args)
-
-
-def _capturing() -> bool:
-    return torch.cuda.is_current_stream_capturing()
 
 
 # --------------------------------------------------------------------------------------------
@@ -108,14 +100,6 @@ def _base_dsts(metadata, precomputed):
     )
 
 
-def _all_dst_tensors(metadatas, pairs, precomputed):
-    out = []
-    for md in metadatas:
-        out += [t for t in _base_dsts(md, precomputed) if t is not None]
-    out += [d for d, _ in pairs]
-    return out
-
-
 def fused_sibling_copy(first, siblings: Sequence, bs: int, precomputed, forward_mode) -> bool:
     """Replay metadata of ``siblings`` from ``first`` (already refreshed for this replay) in two
     launches. Returns False (nothing done) when any precondition of the original fast path or of
@@ -146,10 +130,6 @@ def fused_sibling_copy(first, siblings: Sequence, bs: int, precomputed, forward_
             return False
         if len({md.real_page_table.stride(0) for md in mds}) != 1:
             return False
-
-    check = CHECK and not _capturing()
-    if check:
-        before = [t.clone() for t in _all_dst_tensors(mds, [], precomputed)]
 
     from sglang.kernels.ops.attention.dsa.fused_metadata_copy import (
         fused_metadata_copy_multi_cuda,
@@ -196,28 +176,7 @@ def fused_sibling_copy(first, siblings: Sequence, bs: int, precomputed, forward_
     for b, md in zip(siblings, mds):
         b.forward_metadata = md
 
-    if check:
-        fused_out = [t.clone() for t in _all_dst_tensors(mds, pairs, precomputed)]
-        # Restore and run the original path, then compare every destination byte.
-        for t, v in zip(_all_dst_tensors(mds, [], precomputed), before):
-            t.copy_(v)
-        for b in siblings:
-            b._copy_replay_metadata_from_sibling(
-                src_backend=first, bs=bs, precomputed=precomputed, forward_mode=forward_mode
-            )
-        orig_out = _all_dst_tensors(mds, pairs, precomputed)
-        _compare("sibling", fused_out, orig_out)
     return True
-
-
-def _compare(tag: str, got: List[torch.Tensor], ref: List[torch.Tensor]) -> None:
-    bad = [i for i, (g, r) in enumerate(zip(got, ref)) if g.shape != r.shape or not torch.equal(g, r)]
-    _check_stats["checked"] += 1
-    if bad:
-        _check_stats["mismatch"] += 1
-        logger.warning("H27 CHECK %s: MISMATCH in %d/%d tensors (idx %s)", tag, len(bad), len(got), bad[:8])
-    if _check_stats["checked"] in (1, 10, 100, 1000) or bad:
-        logger.info("H27 CHECK %s: %d checked, %d mismatched", tag, _check_stats["checked"], _check_stats["mismatch"])
 
 
 # --------------------------------------------------------------------------------------------
@@ -342,6 +301,4 @@ def argmax_rows_keepdim(logits: torch.Tensor) -> Optional[torch.Tensor]:
     out = torch.empty((bs, 1), dtype=torch.int64, device=dev)
     _argmax_stage1[(bs, nblk)](logits, logits.stride(0), n, pval, pidx, pnan, nblk, BLOCK=_ARGMAX_BLOCK, num_warps=8)
     _argmax_stage2[(bs,)](pval, pidx, pnan, out, nblk, NB=triton.next_power_of_2(nblk), num_warps=1)
-    if CHECK and not _capturing():
-        _compare("argmax", [out], [torch.argmax(logits, dim=-1, keepdim=True)])
     return out
