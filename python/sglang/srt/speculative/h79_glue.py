@@ -101,8 +101,7 @@ def poll_ab() -> Optional[bool]:
         return None
     first = _ab_state["value"] is None
     _ab_state["value"] = value
-    # H88: SGLANG_OPT_SPEC_AB_SWITCH_ENVS (comma list) replaces the flipped set, e.g. to A/B the H88
-    # items on top of an H79 bundle that stays on in both arms.
+    # SGLANG_OPT_SPEC_AB_SWITCH_ENVS restricts the A/B toggle to a custom list.
     names = [n.strip() for n in os.environ.get("SGLANG_OPT_SPEC_AB_SWITCH_ENVS", "").split(",") if n.strip()]
     for name in names or AB_ENVS:
         os.environ[name] = "1" if value else "0"
