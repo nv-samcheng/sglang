@@ -39,6 +39,7 @@ from sglang.kernels.ops.sampling.softcap_row_argmax import (
     softcap_row_argmax,
 )
 from sglang.kernels.ops.speculative.topk1 import (
+    DraftTopk1Sink,
     draft_topk1_shard_partials,
     draft_topk1_shard_partials_width,
 )
@@ -631,6 +632,9 @@ class LogitsProcessor(nn.Module):
         )
         # Opted in only on speculative draft processors; see _draft_argmax_requested.
         self.draft_argmax_exchange = False
+        self._tp4_draft_top1 = None
+        self._tp4_draft_policy = None
+        self._tp4_draft_packed = None
         # (group name, rows, partials width) -> all-reduce method or None.
         self._argmax_exchange_methods: Dict[Tuple[str, int, int], Optional[str]] = {}
         self._argmax_exchange_logged: Set[str] = set()
@@ -746,6 +750,15 @@ class LogitsProcessor(nn.Module):
         self.draft_argmax_exchange = (
             self.can_exchange_argmax or self.can_exchange_argmax_dp
         )
+        splits = envs.SGLANG_OPT_TP4_DRAFT_TOP1.get()
+        if splits and self.can_exchange_argmax:
+            from sglang.srt.kernel_plugins.nvidia.glm5_next_binding import (
+                build_tp4_draft_top1,
+            )
+
+            self._tp4_draft_top1 = build_tp4_draft_top1(
+                self.config, get_parallel().tp_group, splits
+            )
         return self.draft_argmax_exchange
 
     def _draft_argmax_requested(self) -> bool:
@@ -863,12 +876,18 @@ class LogitsProcessor(nn.Module):
 
         if not logits_metadata.extend_return_logprob:
             if self._draft_argmax_requested():
+                sink = get_forward().draft_topk1_sink if sample_indices is None else None
                 partials = (
                     self._get_argmax_partials_dp(
                         pruned_states, lm_head, logits_metadata
                     )
                     if self.can_exchange_argmax_dp
-                    else self._get_argmax_partials(pruned_states, lm_head)
+                    else self._get_argmax_partials(
+                        pruned_states,
+                        lm_head,
+                        sink,
+                        extend=logits_metadata.forward_mode.is_draft_extend_v2(),
+                    )
                 )
                 if _H98_HOP and partials is not None and not isinstance(partials, torch.Tensor):
                     # H98: this step's top-1 runs in the next step's hop kernel (the sink is filled).
@@ -878,7 +897,7 @@ class LogitsProcessor(nn.Module):
                         last_hidden_states=last_hidden_states_to_store,
                         mm_input_embeds=logits_metadata.mm_input_embeds,
                     )
-                if partials is not None:
+                if partials is not None or (sink is not None and sink.filled):
                     return LogitsProcessorOutput(
                         next_token_logits=None,
                         next_token_argmax_partials=(
@@ -1529,11 +1548,17 @@ class LogitsProcessor(nn.Module):
         return gathered_softcap_logits(gathered, self.final_logit_softcapping, output)
 
     def _get_argmax_partials(
-        self, hidden_states: torch.Tensor, lm_head: VocabParallelEmbedding
+        self,
+        hidden_states: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        sink: Optional[DraftTopk1Sink] = None,
+        *,
+        extend: bool = False,
     ) -> Optional[torch.Tensor]:
         """All-reduced draft_topk1_shard_partials of this rank's LM-head shard.
 
-        None when the exchange does not apply; the caller then gathers logits.
+        None when the TP4 kernel filled the sink or the exchange does not
+        apply. Only the latter needs to gather logits.
         Every check is rank-invariant (group state, config, tensor metadata).
         """
         group = get_parallel().tp_group
@@ -1584,8 +1609,27 @@ class LogitsProcessor(nn.Module):
                 shape, dtype=torch.float32, device=hidden_states.device
             )
 
-        with get_forward().scoped(lora_batch_layout=LoRABatchLayout.DP_LOCAL):
-            logits = self._compute_lm_head(hidden_states, lm_head)
+        packed = self._tp4_draft_packed
+        cache = self._tp4_draft_policy
+        eligible = (
+            (packed is not None or cache is not None)
+            and 1 <= num_rows <= (packed.max_rows if packed is not None else 1)
+            and hidden_states.shape == (num_rows, 4096)
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and hidden_states.data_ptr() % 4 == 0
+            and hidden_states.device == lm_head.weight.device
+        )
+        if eligible and packed is not None:
+            if self._tp4_draft_weight_ptr != lm_head.weight.data_ptr():
+                raise RuntimeError("The static TP4 draft LM head changed")
+            logits = packed(hidden_states)
+        else:
+            with get_forward().scoped(lora_batch_layout=LoRABatchLayout.DP_LOCAL):
+                logits = self._compute_lm_head(hidden_states, lm_head)
+        if eligible and cache is not None and torch.cuda.is_current_stream_capturing():
+            weight = packed.weight if packed is not None else lm_head.weight
+            cache.attach(torch.cuda.current_stream(weight.device).cuda_stream, weight)
         if self.logit_scale is not None:
             logits.mul_(self.logit_scale)
         assert logits.shape == (num_rows, local_width), logits.shape
@@ -1594,6 +1638,48 @@ class LogitsProcessor(nn.Module):
 
             if h98_hop.try_park(logits):
                 return h98_hop.DEFERRED
+        if (
+            extend
+            and self._tp4_draft_top1 is not None
+            and sink is None
+            and 1 <= num_rows <= self._tp4_draft_top1.max_rows
+            and logits.shape == (num_rows, 38720)
+            and logits.dtype == torch.bfloat16
+            and logits.is_contiguous()
+        ):
+            # The extend kernel emits packed [rows, 4] candidates.
+            candidate = partials.view(-1)[: 4 * num_rows].view(num_rows, 4)
+            self._tp4_draft_top1.run_extend(logits, candidate)
+            self._log_argmax_exchange_once(
+                group=group, outcome="fused TP4 draft-extend argmax"
+            )
+            return candidate
+        if (
+            self._tp4_draft_top1 is not None
+            and sink is not None
+            and 1 <= num_rows <= self._tp4_draft_top1.max_rows
+            and logits.shape == (num_rows, 38720)
+            and logits.dtype == torch.bfloat16
+            and logits.is_contiguous()
+            and sink.positions.dtype == torch.int64
+            and sink.draft_tokens.dtype == torch.int64
+            and sink.draft_tokens.stride(1) == 1
+            and sink.positions.is_contiguous()
+        ):
+            self._tp4_draft_top1.run(
+                logits,
+                sink.topk_p,
+                sink.topk_index,
+                sink.positions,
+                sink.draft_tokens,
+                sink.column,
+            )
+            sink.filled = True
+            self._log_argmax_exchange_once(
+                group=group,
+                outcome=f"fused TP4 top-1 sink ({self._tp4_draft_top1.splits} CTAs)",
+            )
+            return None
         draft_topk1_shard_partials(
             logits,
             tp_rank=group.rank_in_group,

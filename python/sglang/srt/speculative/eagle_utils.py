@@ -34,6 +34,7 @@ from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
 from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.speculative.chain_topp_sampling import (
+    ChainCommit,
     chain_topp_applies,
     chain_topp_sample,
 )
@@ -809,6 +810,7 @@ def eagle_sample(
     simulated_acc_len_rng: Optional[torch.Generator] = None,
     sparse_bonus_argmax: bool = False,
     local_keys: Optional[LocalKeysFn] = None,
+    chain_commit: Optional[ChainCommit] = None,
 ):
     """
     Verify and find accepted tokens: the tree accept over `logits` and
@@ -853,6 +855,7 @@ def eagle_sample(
         simulated_acc_len_rng=simulated_acc_len_rng,
         sparse_bonus_argmax=sparse_bonus_argmax,
         local_keys=local_keys,
+        chain_commit=chain_commit,
         has_grammar=(
             bool(getattr(batch, "has_grammar", False))
             or getattr(verify_input, "grammar_mask", None) is not None
@@ -876,6 +879,7 @@ def _tree_accept(
     sparse_bonus_argmax: bool,
     local_keys: Optional[LocalKeysFn],
     has_grammar: bool = False,
+    chain_commit: Optional[ChainCommit] = None,
 ):
     """A gather it still needs is published to ``logits_output``."""
     from sglang.srt.layers.dp_attention import (
@@ -955,6 +959,18 @@ def _tree_accept(
             or SIMULATE_ACC_TOKEN_MODE == "real-draft-token",
         )
     ):
+        if chain_commit is not None:
+            finished = chain_commit.try_finish(
+                logits=next_token_logits,
+                temperatures=sampling_info.temperatures,
+                top_ps=sampling_info.top_ps if sampling_info.facts.need_top_p else None,
+                candidates=candidates,
+                verify_input=verify_input,
+                seq_lens=batch.seq_lens,
+                simulated_acc_len=simulated_acc_len if SIMULATE_ACC_LEN > 0 else None,
+            )
+            if finished is not None:
+                return finished
         topp_samples = chain_topp_sample(
             logits=next_token_logits,
             temperatures=sampling_info.temperatures,
@@ -1391,6 +1407,18 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
     for r in batch.reqs:
         r.decode_batch_idx += 1
 
+    from sglang.srt.speculative import h137_glue
+
+    if num_new_tokens == 0 and allocated_lens and h137_glue.lazy_kvlens():
+        # decode_alloc_targets never shrinks a row. Zero total growth means
+        # every target equals its reservation. Preserve the row-width guard
+        # and the host length bound without building two CPU tensors.
+        max_allocated = max(allocated_lens)
+        if max_allocated <= batch.req_to_token_pool.row_width:
+            if batch.seq_lens_cpu is None:
+                batch.max_seq_len_host = max_allocated
+            return
+
     cur_kv_lens_cpu = torch.tensor(allocated_lens, dtype=torch.int32, device="cpu")
     nxt_kv_lens_cpu = torch.tensor(target_lens, dtype=torch.int32, device="cpu")
 
@@ -1404,8 +1432,6 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
     # non_blocking H2D: a blocking .to() syncs the schedule stream, which the WAR
     # barrier has chained to the prev forward -> host stalls a full forward.
     from sglang.srt.speculative import h27_glue
-
-    from sglang.srt.speculative import h137_glue
 
     if num_new_tokens == 0 and h137_glue.lazy_kvlens():
         # H137: alloc_for_spec_decode reads the device pair only when it allocates
