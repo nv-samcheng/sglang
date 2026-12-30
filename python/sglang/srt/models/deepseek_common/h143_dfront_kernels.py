@@ -77,7 +77,6 @@ static __device__ __forceinline__ uint4 ldg_nc(const void* p) {
 static __device__ __forceinline__ uint4 ldv_v4(const u32* p) {
   uint4 v; asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory"); return v;
 }
-static __device__ __forceinline__ u32 ld_rlx32(const u32* p) { u32 v; asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
 static __device__ __forceinline__ void st_rlx32(u32* p, u32 v) { asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory"); }
 static __device__ __forceinline__ void mbar_init(u32 a, u32 n) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(a), "r"(n) : "memory"); }
 static __device__ __forceinline__ void mbar_expect(u32 a, u32 b) { asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(a), "r"(b) : "memory"); }
@@ -122,18 +121,6 @@ static __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
   return v;
-}
-// block-wide sum over NT threads; every thread gets the total (fixed order: warps 0..7)
-static __device__ __forceinline__ float block_sum(float v, float* red) {
-  v = warp_sum(v);
-  const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
-  __syncthreads();
-  if (l == 0) red[w] = v;
-  __syncthreads();
-  float t = 0.f;
-#pragma unroll
-  for (int i = 0; i < NT / 32; ++i) t += red[i];
-  return t;
 }
 
 // Served rmsnorm_kernel order (sglang jit rmsnorm.cuh, decode schedule, bf16, Blackwell): TPR threads per row,
@@ -415,7 +402,6 @@ extern "C" __global__ void __launch_bounds__(NT, 1) h143_qprep(const PB p) {
 // SMEM, all loaded before the PDL wait (sized to co-reside with FA: ~84 KB SMEM, ~110 regs). q_nope exchanged by DSMEM stores into every rank's qp[256] + one cluster barrier. Cluster nh,
 // rank 0: kv norm + E4M3 KV write (no cluster barriers in that cluster).
 static __device__ __forceinline__ u32 mapa(u32 a, u32 rank) { u32 r; asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(rank)); return r; }
-static __device__ __forceinline__ void st_cl64(u32 a, u32 x, u32 y) { asm volatile("st.shared::cluster.v2.u32 [%0], {%1, %2};" :: "r"(a), "r"(x), "r"(y) : "memory"); }
 static __device__ __forceinline__ void st_cl32(u32 a, u32 x) { asm volatile("st.shared::cluster.u32 [%0], %1;" :: "r"(a), "r"(x) : "memory"); }
 static __device__ __forceinline__ void cl_arrive_rlx() { asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory"); }
 static __device__ __forceinline__ void cl_arrive_rel() { asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory"); }
