@@ -3,10 +3,6 @@
 SGLANG_OPT_DSA_KPOOL_WRITE_ONE_LAUNCH=1  the k-pool tail write + compress (Triton _kpool_write_tail_and_maybe_compress_par_kernel) as one
                          CUDA launch with PDL behind the k LayerNorm (h130_kpool.cu). Bit-identical to the Triton kernel:
                          a self-check against it runs at the first eager call; on any mismatch the Triton kernel stays.
-SGLANG_OPT_DSA_TOPK_METADATA_ONCE_PER_FORWARD=1   the q-independent top-k / paged-MQA metadata (_h26_topk_meta) is built once per forward (first DSA
-                         layer) and reused by the later layers: its inputs are the forward's shared metadata only.
-SGLANG_OPT_DSA_INDEXER_K_CHAIN_AFTER_FUSED_A=1 the prelaunched k chain (H89 KG GEMM -> k LayerNorm -> k-pool write) is forked after fused_a and
-                         captured after the IQ kernel, so its 256-CTA GEMM no longer shares the SMs with fused_a.
 """
 
 import logging
@@ -22,12 +18,6 @@ def _on(name: str) -> bool:
 
 
 KPOOL = _on("SGLANG_OPT_DSA_KPOOL_WRITE_ONE_LAUNCH")
-META = _on("SGLANG_OPT_DSA_TOPK_METADATA_ONCE_PER_FORWARD")
-KAFTER = _on("SGLANG_OPT_DSA_INDEXER_K_CHAIN_AFTER_FUSED_A")
-# KAFTER=2: the KG GEMM after fused_a runs on FlashInfer warp split-K with KG_STAGES ring stages (16 CTAs, small SMEM)
-# so it co-runs with the IQ kernel instead of waiting for its SMs (accumulation order differs from the direct GEMM: Q2)
-KAFTER_MODE = int(os.environ.get("SGLANG_OPT_DSA_INDEXER_K_CHAIN_AFTER_FUSED_A", "0") or 0) if KAFTER else 0
-KG_STAGES = int(os.environ.get("SGLANG_OPT_DSA_INDEXER_FUSED_K_GATE_GEMM_STAGES", "3") or 3)
 _PDL = os.environ.get("SGLANG_OPT_DSA_KPOOL_WRITE_ONE_LAUNCH_PDL", "1").strip() not in ("", "0")
 _EXT = {}
 _STATE = {"checked": None}
@@ -153,27 +143,3 @@ def kpool_run(triton_fn, a) -> bool:
         return False
     _launch(_EXT[_STATE["checked"]], a, pdl=_PDL)
     return True
-
-
-# ---- META: per-forward cache of the q-independent top-k / MQA metadata ----
-# Keyed on the forward's shared attention metadata object (DSAIndexerMetadata is rebuilt per layer, its attn_metadata
-# is the backend's forward_metadata) and the forward batch; an entry is reused only by a later (higher) layer id, so
-# the first DSA layer of every forward / capture rebuilds it.
-def meta_get(metadata, forward_batch, layer_id: int):
-    if not META:
-        return None
-    am = getattr(metadata, "attn_metadata", None)
-    c = am.__dict__.get("_h130_meta") if am is not None and hasattr(am, "__dict__") else None
-    if c is None or c[0] >= layer_id or c[1] != id(forward_batch):
-        return None
-    return c[2], c[3]
-
-
-def meta_put(metadata, forward_batch, layer_id: int, pre: dict, ev) -> None:
-    if not META:
-        return
-    am = getattr(metadata, "attn_metadata", None)
-    if am is None:
-        return
-    # attn_metadata is a frozen dataclass (as dsa_indexer_hip's _fp4_logits_plans cache does)
-    object.__setattr__(am, "_h130_meta", (layer_id, id(forward_batch), pre, ev))
