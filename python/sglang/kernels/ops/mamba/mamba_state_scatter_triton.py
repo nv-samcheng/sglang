@@ -12,6 +12,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.memory.small_copy import h88_pdl_kwargs
+
 from sglang.kernels.ops.memory.ptr_table import make_ptr_table
 from sglang.srt.utils.device import get_device_core_count
 
@@ -221,6 +223,35 @@ def track_mamba_states_if_needed(
         (0, ssm_states.stride(0)),
         conv_states[0].numel(),
         ssm_states[0].numel(),
+        check_freed_slots,
+    )
+
+
+def track_ssm_states_all_layers(
+    ssm_states_pool: torch.Tensor,
+    cache_indices: torch.Tensor,
+    mamba_track_mask: torch.Tensor,
+    mamba_track_indices: torch.Tensor,
+    batch_size: int,
+    check_freed_slots: bool = False,
+):
+    """`track_mamba_states_all_layers` for the SSM pool only.
+
+    Zero conv numel per row gives the kernel no conv chunks, so only SSM work
+    items run. `ssm_states_pool` also stands in for the unused conv pointer.
+    """
+    _launch_track_mamba_states(
+        ssm_states_pool,
+        ssm_states_pool,
+        cache_indices,
+        mamba_track_mask,
+        mamba_track_indices,
+        batch_size,
+        ssm_states_pool.shape[0],
+        (0, 0),
+        (ssm_states_pool.stride(0), ssm_states_pool.stride(1)),
+        0,
+        ssm_states_pool[0, 0].numel(),
         check_freed_slots,
     )
 
@@ -587,7 +618,13 @@ def _fused_conv_window_scatter_multi_kernel(
     META_COLS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     CONTIGUOUS: tl.constexpr = False,
+    H88_PDL: tl.constexpr = False,
 ):
+    if H88_PDL:
+        # H88 PDL: wait first (every global access below follows the predecessor grid), then let
+        # the successor launch and run its prologue under this kernel.
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
     pid_req = tl.program_id(0)
     pid_layer = tl.program_id(1).to(tl.int64)
     pid_block = tl.program_id(2).to(tl.int64)
@@ -785,6 +822,7 @@ def fused_conv_window_scatter_multi(
         META_COLS=_CONV_MULTI_META_COLS,
         BLOCK_SIZE=BLOCK_SIZE,
         CONTIGUOUS=contiguous,
+        **h88_pdl_kwargs(),
     )
 
 

@@ -1,5 +1,6 @@
 import logging
 import math
+import os
 from array import array
 from contextlib import nullcontext
 from typing import Iterable, List, Optional, Tuple, Union
@@ -350,6 +351,20 @@ class Glm5NextVisionModel(GlmOcrVisionModel):
         self.post_layernorm = GlmOcrRMSNorm(
             vision_config.hidden_size, eps=vision_config.rms_norm_eps
         )
+
+
+_KDA_VERIFY_FUSED_ONORM = os.environ.get(
+    "SGLANG_OPT_KDA_VERIFY_FUSED_ONORM", "0"
+).strip() not in ("", "0")
+
+
+# SGLANG_OPT_DSA_ABSORB_UNDER_INDEXER=1: in captured target-verify (and decode) graphs, the DSA
+# layers run q_b_proj, the absorbed w_kc bmm and the (no-RoPE) KV write on alt_stream underneath the
+# indexer chain (DeepseekMLAForwardMixin.dsa_decode_absorb_under_indexer, as Kimi-K3.1 does), instead
+# of q_b before the indexer and the rest after its top-k. Same ops and dtypes: bit-exact.
+_DSA_ABSORB_UNDER_INDEXER = os.environ.get(
+    "SGLANG_OPT_DSA_ABSORB_UNDER_INDEXER", "0"
+).strip() not in ("", "0")
 
 
 class Glm5NextLinearAttention(nn.Module):
@@ -734,10 +749,16 @@ class Glm5NextLinearAttention(nn.Module):
         # Offer the output-norm gate to the fused decode kernel (the same
         # attempt-and-verify handoff as Kimi-K3); an unconsumed stash means the
         # backend ran the unfused chain and o_norm is applied here.
+        # SGLANG_OPT_KDA_VERIFY_FUSED_ONORM=1 also offers the gate to the MTP verify kernel
+        # (fused_kda_decode_mtp_dspark already takes onorm_* and folds gated RMSNorm into the
+        # recurrence epilogue); unconsumed -> the unfused o_norm below, as for decode.
         fused_onorm = (
             forward_batch.forward_mode.is_decode()
-            and mixed_qkv.shape[0] < self._kda_fused_decode_max_tokens
-        )
+            or (
+                _KDA_VERIFY_FUSED_ONORM
+                and forward_batch.forward_mode.is_target_verify()
+            )
+        ) and mixed_qkv.shape[0] < self._kda_fused_decode_max_tokens
         if fused_onorm:
             self.attn._k3_onorm_gate = g_proj_states
             self.attn._k3_onorm_consumed = False
@@ -817,6 +838,8 @@ class Glm5NextDecoderLayer(nn.Module):
                 is_nextn=is_nextn,
                 skip_rope=True,
             )
+            if _DSA_ABSORB_UNDER_INDEXER and not is_nextn:
+                self.self_attn.dsa_decode_absorb_under_indexer = True
 
         if config.q_lora_rank is None and envs.SGLANG_USE_AG_AFTER_QLORA.get():
             raise ValueError(
@@ -877,8 +900,9 @@ class Glm5NextDecoderLayer(nn.Module):
 
         terminal = layer_id == (1 if is_nextn else config.num_hidden_layers) - 1
         mhc = None
+        self._h145_mhc = None
         if self.config.mhc:
-            mhc = MHCState(
+            mhc = self._h145_mhc = MHCState(
                 hc_mult=config.hc_mult,
                 hc_attn_pre=self.hc_attn_pre,
                 hc_ffn_pre=self.hc_ffn_pre,
@@ -889,7 +913,8 @@ class Glm5NextDecoderLayer(nn.Module):
                     else None
                 ),
                 is_last_layer=terminal,
-            ).residual_ops()
+            )
+            mhc = mhc.residual_ops()
         attn, ffn = self.stage_facts(config, layer_id, is_nextn=is_nextn, mhc=mhc)
         self.attn_boundary, self.ffn_boundary = append_stages(
             (
@@ -1211,6 +1236,14 @@ class Glm5NextModel(nn.Module):
         )
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            # H145 SGLANG_OPT_MHC_TERMINAL_FUSED_NORM: the terminal layer's FFN update may fuse post + contract + this norm
+            from sglang.srt.layers.layer_boundary.residual import h145_term
+
+            if h145_term.ENABLED and self.end_layer > self.start_layer:
+                _last = self.layers[self.end_layer - 1]
+                _st = getattr(_last, "_h145_mhc", None)
+                if _st is not None and _st.is_last_layer:
+                    _st.h145_norm = self.norm
         else:
             self.norm = PPMissingLayer(return_tuple=True)
 
@@ -1376,6 +1409,9 @@ class Glm5NextModel(nn.Module):
                 zero_allocator=zero_allocator,
             )
 
+        from sglang.srt.layers.moe import k1_moe_a2a as _k1_a2a
+
+        _k1_a2a.join_pending()
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)
         else:
@@ -2102,6 +2138,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         # Weight-loading unit tests run this unbound on a stand-in with no decoder stack.
         if not is_nextn and isinstance(self, Glm5NextForConditionalGeneration):
             self._prepare_fused_decode_layers()
+            self._prewarm_mhc_prefill_buckets()
 
         if getattr(self, "encoder_only", False):
             run_post = False
@@ -2114,6 +2151,12 @@ class Glm5NextForConditionalGeneration(nn.Module):
             DeepseekV2WeightLoaderMixin.post_load_weights(
                 self, is_nextn=is_nextn, weight_names=weight_names
             )
+        # SGLANG_OPT_DSA_VERIFY_ABSORB_ONE_LAUNCH: the normal load path ends here (w_kc is set by the mixin above)
+        if not is_nextn and isinstance(self, Glm5NextForConditionalGeneration):
+            from sglang.srt.models.deepseek_common import h146_abs6 as _h146
+
+            if _h146.ENABLED:
+                _h146.prepare_model(self)
 
     def post_load_weights(self, is_nextn: bool = False, weight_names=None):
         if self.encoder_only:
@@ -2125,6 +2168,109 @@ class Glm5NextForConditionalGeneration(nn.Module):
         # call only this.
         if not is_nextn:
             self._prepare_fused_decode_layers()
+            # SGLANG_OPT_DSA_VERIFY_ABSORB_ONE_LAUNCH: per-layer A-fragment weight blobs + compiled kernel, before graph capture
+            from sglang.srt.models.deepseek_common import h146_abs6 as _h146
+
+            if _h146.ENABLED:
+                _h146.prepare_model(self)
+
+    def _prewarm_mhc_prefill_buckets(self) -> None:
+        """Compile the mHC pre-norm kernels for every token-count bucket at load.
+
+        With the DeepGEMM pre-norm GEMM, ``mhc_pre`` picks its split-K count
+        (``n_splits``) from the token count, and both the DeepGEMM GEMM and the
+        TileLang big-fuse kernel are specialized on it: about 25 buckets over
+        [1, chunked_prefill_size], each a ~13 s nvcc build on first use. Without
+        this, a prefill whose new-token count lands in an unseen bucket blocks
+        the scheduler for that build (H34: 4% of AgentX prefills on a cold cache).
+
+        Runs the layer's own hc_attn_pre / hc_ffn_pre (same weights, eps and norm
+        as serving) on zero inputs for one token count per grid size, so every
+        bucket is built before the memory pool and before serving. The builds are
+        sharded over the node-local TP ranks (each builds its share, a barrier,
+        then every rank loads all of them from the shared on-disk JIT caches).
+        A plain startup warmup: nothing persists beyond what the engines' own
+        compile caches already keep. Switch: SGLANG_ENABLE_MHC_PREFILL_PREWARM (default:
+        on when SGLANG_ENABLE_SERVING_WARMUP is on)."""
+        flag = os.environ.get("SGLANG_ENABLE_MHC_PREFILL_PREWARM", "").strip().lower()
+        if flag == "":
+            flag = os.environ.get("SGLANG_ENABLE_SERVING_WARMUP", "").strip().lower()
+        if flag in ("", "0", "false", "no", "off"):
+            return
+        if getattr(self, "_mhc_prefill_prewarmed", False):
+            return
+        self._mhc_prefill_prewarmed = True
+        if self.model is None or not getattr(self.config, "mhc", False):
+            return
+        if is_npu() or not torch.cuda.is_available():
+            return
+        import time
+
+        from sglang.kernels.ops.layernorm import mhc as mhc_ops
+        from sglang.srt.runtime_context import get_schedule
+
+        if not mhc_ops._use_tilelang_mhc_pre():
+            return
+        layer = next(
+            (
+                m
+                for m in self.model.layers
+                if isinstance(m, Glm5NextDecoderLayer)
+                and getattr(m, "hc_attn_fn", None) is not None
+            ),
+            None,
+        )
+        if layer is None:
+            return
+        schedule = get_schedule()
+        max_tokens = max(
+            int(schedule.chunked_prefill_size or 0),
+            int(schedule.max_prefill_tokens or 0),
+            2048,
+        )
+        hc_mult = self.config.hc_mult
+        hidden = self.config.hidden_size
+        hc_hidden = hc_mult * hidden
+        # One token count per 64-token grid size (the split-K count is a function
+        # of the grid), plus the small counts below one grid.
+        counts = sorted(
+            set(range(64, max_tokens + 1, 64)) | {max_tokens} | {1, 2, 4, 8, 16, 17, 32}
+        )
+        buckets = {}
+        for n in counts:
+            buckets.setdefault(mhc_ops._compute_num_split_for_mhc_pre(n, hc_hidden), n)
+        reps = sorted(buckets.values())
+        tp_group = get_parallel().tp_group
+        rank = tp_group.rank_in_group
+        shards = max(1, min(tp_group.world_size, torch.cuda.device_count()))
+        device = layer.hc_attn_fn.device
+        attn_norm = layer.input_layernorm
+        ffn_norm = layer.post_attention_layernorm
+
+        def run(n):
+            x = torch.zeros((n, hc_hidden), dtype=torch.bfloat16, device=device)
+            layer.hc_attn_pre(x, attn_norm.weight.data, attn_norm.variance_epsilon)
+            layer.hc_ffn_pre(x, ffn_norm.weight.data, ffn_norm.variance_epsilon)
+
+        tic = time.perf_counter()
+        with torch.inference_mode():
+            for i, n in enumerate(reps):
+                if i % shards == rank % shards:
+                    run(n)
+            torch.cuda.synchronize()
+            t_own = time.perf_counter() - tic
+            tp_group.barrier()
+            t_sync = time.perf_counter() - tic
+            for n in counts:
+                run(n)
+            torch.cuda.synchronize()
+        tp_group.barrier()
+        torch.cuda.empty_cache()
+        logger.info(
+            "GLM mHC prefill prewarm: %d split-K buckets over %d token counts (max %d), "
+            "own share %.1f s, all ranks %.1f s, total %.1f s",
+            len(reps), len(counts), max_tokens, t_own, t_sync, time.perf_counter() - tic,
+        )
 
     def _prepare_fused_decode_layers(self) -> None:
         if self.model is None:

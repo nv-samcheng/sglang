@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import contextmanager, nullcontext
 from functools import cached_property
 from typing import (
@@ -174,7 +175,12 @@ from sglang.srt.model_executor.cuda_graph_config import (
     Phase,
     check_cuda_graph_backend,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+from sglang.srt.model_executor.forward_batch_info import (
+    CaptureHiddenMode,
+    ForwardBatch,
+    PPProxyTensors,
+)
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
@@ -188,6 +194,7 @@ from sglang.srt.models.deepseek_common.attention_backend_handler import (
     AttentionBackendRegistry,
     resolve_rocm_forward_method,
 )
+from sglang.srt.models.deepseek_common import h143_dfront as _h143_dfront
 from sglang.srt.models.deepseek_common.attention_forward_methods import (
     AttnForwardMethod,
     DeepseekMHAForwardMixin,
@@ -290,6 +297,64 @@ _enable_pcg_dsv2_dual_stream = (
 )
 
 
+_H147_DENSE = os.environ.get("SGLANG_OPT_NVFP4_DENSE_MLP_ONE_LAUNCH", "0") == "1"
+
+
+def _h147_get(mlp, x):
+    """SGLANG_OPT_NVFP4_DENSE_MLP_ONE_LAUNCH=1: the NVFP4 dense MLP (TP shard I = 1536, H = 4096, swiglu_limit 10) at M <= 6 as one
+    launch (sglang.kernels.ops.gemm.h147_dense_mlp). Built on the first eager call (never under capture); None ->
+    the stock path (prefill, other shapes, other quantizations)."""
+    st = getattr(mlp, "_h147", False)
+    if st is None:
+        return None
+    if st is not False:
+        return st
+    if torch.cuda.is_current_stream_capturing() or torch.compiler.is_compiling():
+        return None
+    mlp._h147 = None
+    try:
+        from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4LinearMethod
+
+        gu, dn = mlp.gate_up_proj, mlp.down_proj
+        ok = (
+            _is_cuda
+            and not mlp.is_replicated
+            and mlp.swiglu_limit is not None
+            and float(mlp.swiglu_limit) == 10.0
+            and isinstance(getattr(gu, "quant_method", None), ModelOptFp4LinearMethod)
+            and isinstance(getattr(dn, "quant_method", None), ModelOptFp4LinearMethod)
+            and gu.quant_method.quant_mode == "w4a4"
+            and dn.quant_method.quant_mode == "w4a4"
+            and x.dtype == torch.bfloat16
+            and x.shape[1] == 4096
+            and gu.output_size_per_partition == 2 * 1536
+            and dn.output_size_per_partition == 4096
+            and tuple(gu.weight.shape) == (3072, 2048)
+            and tuple(dn.weight.shape) == (4096, 768)
+            and getattr(gu, "weights_padding_cols", 0) == 0
+            and getattr(dn, "weights_padding_cols", 0) == 0
+            and not getattr(gu, "_accepts_prequantized_fp4", False)
+            and not getattr(gu.quant_method.quant_config, "is_awq", False)
+        )
+        if not ok:
+            logger.info("H147: dense MLP not eligible (stock path)")
+            return None
+        from sglang.kernels.ops.gemm import h147_dense_mlp as hk
+
+        sgu = hk.unswizzle_scale(gu.weight_scale_interleaved, 3072, 256)
+        sdn = hk.unswizzle_scale(dn.weight_scale_interleaved, 4096, 96)
+        wgu = gu.weight.view(torch.uint8)
+        pw = hk.prepare_weights(wgu[:1536], wgu[1536:], sgu[:1536], sgu[1536:], dn.weight.view(torch.uint8), sdn)
+        mlp._h147 = hk.H147DenseMlp(
+            pw[0], pw[1], gu.alpha, dn.alpha, gu.input_scale_inv, dn.input_scale_inv, defs=hk.defs_from_env()
+        )
+        logger.info("H147: fused NVFP4 dense MLP at M <= 6 enabled")
+    except Exception:
+        logger.exception("H147: build failed (stock path)")
+        mlp._h147 = None
+    return mlp._h147
+
+
 class DeepseekV2MLP(nn.Module):
     def __init__(
         self,
@@ -355,6 +420,16 @@ class DeepseekV2MLP(nn.Module):
     ):
         if self.is_replicated and x.shape[0] == 0:
             return x
+
+        if (
+            _H147_DENSE
+            and gateup_pre_quant is None
+            and isinstance(x, torch.Tensor)
+            and 1 <= x.shape[0] <= 6
+        ):
+            fused = _h147_get(self, x)
+            if fused is not None:
+                return fused(x)
 
         if (
             getattr(self, "_enable_nvfp4_gemm_swiglu_fusion", False)
@@ -611,6 +686,45 @@ class MoEGate(nn.Module):
             logits = linear_bf16_fp32(hidden_states, self.weight)
 
         return logits
+
+
+def _h117_skip_gate(moe, hidden_states) -> bool:
+    """SGLANG_OPT_NEXTN_DRAFT_MOE_ONE_LAUNCH (router fused): skip the gate GEMM of the BF16 draft MoE (TP8 shard) at M = 1."""
+    from sglang.srt.layers.moe.moe_runner import flashinfer_trtllm as _fi
+
+    if hidden_states.shape[0] != 1 or not _fi.h117_router_fused():
+        return False
+    ok = getattr(moe, "_h117_ok", None)
+    if ok is None:
+        from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+
+        experts = moe.experts
+        qm = getattr(experts, "quant_method", None)
+        cfg = getattr(experts, "moe_runner_config", None)
+        w = moe.gate.weight
+        ok = bool(
+            isinstance(qm, UnquantizedFusedMoEMethod)
+            and qm.use_flashinfer_trtllm_moe
+            and cfg is not None
+            and cfg.intermediate_size_per_partition == 256
+            and cfg.num_local_experts == 288
+            and w.dtype == torch.bfloat16
+            and tuple(w.shape) == (288, 4096)
+            and w.is_contiguous()
+            and hidden_states.dtype == torch.bfloat16
+        )
+        if ok:
+            if _fi.H117_GATE_WEIGHT.get("w") is not None and _fi.H117_GATE_WEIGHT["w"] is not w:
+                raise RuntimeError("H117: two BF16 draft MoE gates in one process")
+            _fi.H117_GATE_WEIGHT["w"] = w
+            logger.info("H117: draft MoE router fused into the M=1 kernel (gate GEMM skipped)")
+        moe._h117_ok = ok
+    if not ok:
+        return False
+    from sglang.kernels.ops.moe.draft_moe_c16 import get_draft_moe_c16
+
+    # built (and compiled) on the first eager M = 1 call; under capture without a state the gate runs as served
+    return get_draft_moe_c16(hidden_states.device) is not None
 
 
 class MoEOutput(NamedTuple):
@@ -1256,6 +1370,10 @@ class DeepseekV2MoE(nn.Module):
                 gemm_output_zero_allocator,
                 fused_gate=not use_flashinfer_trtllm_bypass and not use_vision_topk,
             )
+        elif use_flashinfer_trtllm_bypass and _h117_skip_gate(self, hidden_states):
+            # H117: the draft MoE kernel computes the router logits itself at M = 1
+            router_logits = None
+            router_logits_partials = None
         else:
             router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
             router_logits_partials = None
@@ -1650,6 +1768,34 @@ class DeepseekV2MoE(nn.Module):
                         shared_output = self._forward_shared_experts(hidden_states)
                         shared_output.record_stream(self.alt_stream)
                         shared_event = self.alt_stream.record_event()
+                        from sglang.srt.layers.moe import k1_moe_a2a as _k1_a2a
+
+                        if (
+                            _k1_a2a.overlap_fp4_quant_enabled()
+                            and hidden_states.dtype == torch.bfloat16
+                            and hasattr(self.experts, "dispatcher")
+                            and getattr(self.experts.dispatcher, "quant_config", None)
+                            and self.experts.dispatcher.quant_config.get("input_global_scale") is not None
+                        ):
+                            from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
+                                FlashinferA2ADispatchType,
+                                FlashinferDispatcher,
+                                fp4_quantize,
+                            )
+
+                            _disp = self.experts.dispatcher
+                            if (
+                                isinstance(_disp, FlashinferDispatcher)
+                                and _disp._effective_dispatch_type() == FlashinferA2ADispatchType.NVFP4
+                            ):
+                                _gs = _disp.quant_config["input_global_scale"]
+                                _q, _qsf = fp4_quantize(
+                                    hidden_states, _gs, is_sf_swizzled_layout=False
+                                )
+                                _q.record_stream(self.alt_stream)
+                                _qsf.record_stream(self.alt_stream)
+                                _qev = self.alt_stream.record_event()
+                                _k1_a2a.stash_fp4_quant(hidden_states, _q, _qsf, _qev)
                     if is_in_breakable_cuda_graph():
                         # The MoE call below is an eager break, so record
                         # and wait must share one capture; joining here means
@@ -1819,10 +1965,33 @@ class DeepseekV2MoE(nn.Module):
                 self.experts.dispatcher.register_post_combine_hook(_post_combine_hook)
             )
 
+        from sglang.srt.layers.moe import k1_moe_a2a as _k1_a2a
+
+        _k1_can_fold = (
+            _k1_a2a.fold_shared_enabled()
+            and hidden_states.shape[0] > 0
+            and not sbo_enabled_flag
+            and self.num_fused_shared_experts == 0
+            and shared_output is not None
+            and (self.routed_scaling_factor_fused_in_topk or self.routed_scaling_factor == 1.0)
+        )
+        if _k1_can_fold:
+            _k1_sh_ev = (
+                shared_event
+                if (self.alt_stream is not None and not is_in_breakable_cuda_graph())
+                else None
+            )
+            _k1_a2a.set_shared_context(shared_output, _k1_sh_ev)
+        else:
+            _k1_a2a.set_shared_context(None, None)
+
         final_hidden_states = self.experts(
             hidden_states=hidden_states,
             topk_output=topk_output,
         )
+
+        if _k1_a2a.consume_shared_folded():
+            return final_hidden_states
 
         if (
             hidden_states.shape[0] > 0
@@ -2672,6 +2841,8 @@ class DeepseekV2AttentionMLA(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ):
         assert self.q_lora_rank is not None
+        if getattr(self, "_h143_on", False):
+            return _h143_dfront.front_a(self, hidden_states)
         if hasattr(self, "q_a_proj"):
             return torch.cat(
                 (
@@ -2734,8 +2905,59 @@ class DeepseekV2AttentionMLA(
             return quant_config
 
 
+def _use_h86_draft_ar_fusion() -> bool:
+    """SGLANG_OPT_NEXTN_DRAFT_AR_FUSION=1: the NextN draft layer's TP boundaries on the push-plane fusion
+    (plain TP, no attention DP/CP, no A2A MoE, no FlashInfer fusion backend selected)."""
+    import os
+
+    if os.environ.get("SGLANG_OPT_NEXTN_DRAFT_AR_FUSION", "0") != "1" or not _is_cuda:
+        return False
+    parallel = get_parallel()
+    return bool(
+        parallel.tp_size > 1
+        and parallel.attn_tp_size == parallel.tp_size
+        and parallel.attn_cp_size == 1
+        and parallel.pp_size == 1
+        and not is_dp_attention_enabled()
+        and get_moe_a2a_backend().is_none()
+        and get_exec().comm.flashinfer_allreduce_fusion_backend is None
+    )
+
+
 def _use_mnnvl_cutedsl_fusion() -> bool:
     return _is_cuda and uses_cutedsl_ar_fusion()
+
+
+def _compute_draft_extend_select_index(
+    forward_batch: ForwardBatch,
+) -> Optional[torch.Tensor]:
+    """Return per-sequence last-token row indices for NextN draft_extend pruning.
+
+    In single-layer EAGLE/NextN draft_extend, self-attention reads all K
+    accepted tokens per sequence to write KV cache, while the subsequent
+    MoE/FFN + LM-head block is token-independent and logits_processor only
+    consumes the last accepted token of each sequence. Pruning rows right
+    after self_attn is bit-exact and avoids running MoE/FFN on discarded
+    positions.
+    """
+    if is_dp_attention_enabled() or get_forward().sp_active:
+        return None
+    if get_attn_tp_context().input_scattered:
+        return None
+    if forward_batch.capture_hidden_mode != CaptureHiddenMode.LAST:
+        return None
+    if getattr(forward_batch, "return_logprob", False):
+        return None
+
+    fm = forward_batch.forward_mode
+    if not fm.is_draft_extend_v2():
+        return None
+
+    spec_info = forward_batch.spec_info
+    sel = getattr(spec_info, "select_index", None) if spec_info is not None else None
+    if sel is None and forward_batch.extend_seq_lens is not None:
+        sel = torch.cumsum(forward_batch.extend_seq_lens, dim=0) - 1
+    return sel
 
 
 class DeepseekV2DecoderLayer(nn.Module):
@@ -2897,6 +3119,13 @@ class DeepseekV2DecoderLayer(nn.Module):
             from sglang.srt.layers.layer_boundary.fusions.cutedsl import CuteDSLFusion
 
             fusions = CuteDSLFusion()
+        elif self.is_nextn and _use_h86_draft_ar_fusion():
+            # H86: push-plane AR + residual + RMSNorm (and MoE finalize at the final norm) on the draft layer.
+            from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
+                DraftAllReduceFusion,
+            )
+
+            fusions = DraftAllReduceFusion(hidden_size=self.config.hidden_size)
         attn, ffn = self.stage_facts(
             self.config, self.layer_id, is_nextn=self.is_nextn, **modules
         )
@@ -2972,6 +3201,15 @@ class DeepseekV2DecoderLayer(nn.Module):
         next_full_attention_layer_id: Optional[int] = None,
     ) -> torch.Tensor:
         hidden_states_orig = residual_access.buffer(hidden_states)
+        h143_on = (
+            _h143_dfront.ENABLED
+            and self.is_nextn
+            and isinstance(hidden_states, torch.Tensor)
+            and captured_last_layer_outputs is None
+            and _h143_dfront.decide(
+                self, hidden_states, forward_batch, prev_topk_indices
+            )
+        )
         hidden_states = self.attn_boundary.prepare(
             hidden_states,
             forward_batch,
@@ -2994,6 +3232,8 @@ class DeepseekV2DecoderLayer(nn.Module):
                 input_on_attn_tp_slices=(self.attn_boundary.input_on_attn_tp_slices),
                 prev_topk_indices=prev_topk_indices,
             )
+        if h143_on:
+            self.self_attn._h143_on = False
         if isinstance(hidden_states, tuple):
             hidden_states, topk_indices = hidden_states
         else:
@@ -3003,6 +3243,36 @@ class DeepseekV2DecoderLayer(nn.Module):
         maybe_prefetch_next_full_attention_kv(
             forward_batch, next_full_attention_layer_id
         )
+
+        if self.is_nextn and envs.SGLANG_OPT_DRAFT_EXTEND_ROW_SELECT.get():
+            sel = _compute_draft_extend_select_index(forward_batch)
+            if sel is not None and sel.numel() > 0:
+                did_prune = False
+                if (
+                    isinstance(hidden_states, torch.Tensor)
+                    and sel.numel() < hidden_states.shape[0]
+                ):
+                    hidden_states = hidden_states[sel]
+                    did_prune = True
+                elif (
+                    hasattr(hidden_states, "partial")
+                    and isinstance(hidden_states.partial, torch.Tensor)
+                    and sel.numel() < hidden_states.partial.shape[0]
+                ):
+                    import dataclasses
+
+                    hidden_states = dataclasses.replace(
+                        hidden_states, partial=hidden_states.partial[sel]
+                    )
+                    did_prune = True
+                if did_prune:
+                    rs = forward_batch.residual_stream
+                    if (
+                        rs is not None
+                        and rs.residual is not None
+                        and rs.residual.shape[0] > sel.numel()
+                    ):
+                        rs.residual = rs.residual[sel]
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
@@ -3016,6 +3286,7 @@ class DeepseekV2DecoderLayer(nn.Module):
             and not torch.compiler.is_compiling()
             # A deferred MoE finalize handoff from the previous layer is no buffer.
             and isinstance(hidden_states_orig, torch.Tensor)
+            and hidden_states_orig.shape[0] == hidden_states.shape[0]
         ):
             from sglang.srt.layers.moe.moe_runner.base import moe_output_buffer_ctx
 
@@ -3439,6 +3710,9 @@ class DeepseekV2Model(nn.Module):
                     hidden_states, forward_batch, self.norm
                 )
 
+        from sglang.srt.layers.moe import k1_moe_a2a as _k1_a2a
+
+        _k1_a2a.join_pending()
         if len(aux_hidden_states) == 0:
             return hidden_states
         return hidden_states, aux_hidden_states.finalize()

@@ -36,6 +36,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.memory.small_copy import h88_pdl_kwargs
+
 # Measured on GB300 (K=V=128); any BV keeps the fold bit-identical, re-tune freely.
 KDA_FOLD_BLOCK_V = 8
 
@@ -78,7 +80,13 @@ def kda_replayssm_exact_fold_kernel(
     ring_indices,
     stride_ring: tl.constexpr,
     SEPARATE_RING_INDEX: tl.constexpr,
+    H88_PDL: tl.constexpr = False,
 ):
+    if H88_PDL:
+        # H88 PDL: wait first (every global access below follows the predecessor grid), then let
+        # the successor launch and run its prologue under this kernel.
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
     i_v = tl.program_id(0)
     i_n = tl.program_id(1)
     # program_id(2) packs (layer, v-head): layer-major so a single launch folds
@@ -258,6 +266,7 @@ def commit_kda_replayssm_spec(
         SEPARATE_RING_INDEX=ring_indices is not None,
         num_warps=1,
         num_stages=3,
+        **h88_pdl_kwargs(),
     )
 
 
@@ -286,6 +295,38 @@ def commit_kda_replayssm_spec_all_layers(
     the same per-slot recurrent replay. ssm_state_indices / accept_lens / track
     are per-request and shared across layers.
     """
+    from sglang.kernels.ops.attention.linear.kda_replayssm_fold_sm103 import (
+        commit_kda_replayssm_spec_all_layers_sm103,
+        is_kda_fold_sm103_enabled,
+        kda_fold_sm103_supported,
+    )
+
+    if is_kda_fold_sm103_enabled() and kda_fold_sm103_supported(
+        checkpoint_state=checkpoint_state,
+        rawv_cache=rawv_cache,
+        rawk_cache=rawk_cache,
+        gk_cache=gk_cache,
+        beta_cache=beta_cache,
+        max_cache_len=max_cache_len,
+    ):
+        commit_kda_replayssm_spec_all_layers_sm103(
+            checkpoint_state=checkpoint_state,
+            rawv_cache=rawv_cache,
+            rawk_cache=rawk_cache,
+            gk_cache=gk_cache,
+            beta_cache=beta_cache,
+            ssm_state_indices=ssm_state_indices,
+            accept_lens=accept_lens,
+            max_cache_len=max_cache_len,
+            num_k_heads=num_k_heads,
+            mamba_track_indices=mamba_track_indices,
+            mamba_steps_to_track=mamba_steps_to_track,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            null_block_id=null_block_id,
+            ring_indices=ring_indices,
+        )
+        return
+
     num_layers, num_slots, HV, V, K = checkpoint_state.shape
     B = ssm_state_indices.shape[0]
     BK = triton.next_power_of_2(K)
@@ -341,7 +382,22 @@ def commit_kda_replayssm_spec_all_layers(
         SEPARATE_RING_INDEX=ring_indices is not None,
         num_warps=1,
         num_stages=3,
+        **h88_pdl_kwargs(),
     )
+
+
+def kda_replayssm_verify_commits_in_place(
+    *, draft_token_num: int, speculative_algorithm
+) -> bool:
+    """Whether the verify updates `temporal` in place instead of writing the ring.
+
+    A one-token chain verify always accepts its token, so it runs as a decode
+    step and the commit skips the fold. Only EAGLE-family workers commit through
+    ``commit_mamba_states_after_verify``, which honors this; other workers commit
+    through ``update_mamba_state_after_mtp_verify``, which always folds. The KDA
+    backend and the commit must both call this.
+    """
+    return draft_token_num == 1 and speculative_algorithm.is_eagle()
 
 
 def commit_kda_replayssm_after_verify(
@@ -355,8 +411,13 @@ def commit_kda_replayssm_after_verify(
     src_indices_raw: torch.Tensor | None = None,
     null_block_id: int = -1,
     ring_indices: torch.Tensor | None = None,
+    ssm_committed_in_verify: bool = False,
 ) -> None:
     """Fold each layer's accepted window into `temporal` and roll back conv.
+
+    ``ssm_committed_in_verify``: the verify already updated `temporal` in place
+    (see ``kda_replayssm_verify_commits_in_place``), so only the track snapshot
+    is still due.
 
     Single commit entry point shared by the generic spec_utils commit and the
     dspark/dflash direct `update_mamba_state_after_mtp_verify` path. The SSM state
@@ -366,28 +427,53 @@ def commit_kda_replayssm_after_verify(
     """
     from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
         fused_conv_window_scatter_with_mask,
+        track_ssm_states_all_layers,
     )
 
     L = spec_state.replayssm_rawv.shape[-2]
     num_k_heads = spec_state.replayssm_rawk.shape[2]
-    commit_kda_replayssm_spec_all_layers(
-        checkpoint_state=spec_state.temporal,
-        rawv_cache=spec_state.replayssm_rawv,
-        rawk_cache=spec_state.replayssm_rawk,
-        gk_cache=spec_state.replayssm_g,
-        beta_cache=spec_state.replayssm_beta,
-        ssm_state_indices=state_batch_indices,
-        accept_lens=accept_lens,
-        max_cache_len=L,
-        num_k_heads=num_k_heads,
-        mamba_track_indices=mamba_track_indices,
-        mamba_steps_to_track=mamba_steps_to_track,
-        null_block_id=null_block_id,
-        ring_indices=ring_indices,
-    )
+    if ssm_committed_in_verify:
+        if mamba_track_indices is not None and mamba_steps_to_track is not None:
+            # One-token verify: step 0 = snapshot, -1 = skip. Slots <= null_block_id
+            # (-1 padding) are skipped by check_freed_slots.
+            track_ssm_states_all_layers(
+                spec_state.temporal,
+                state_batch_indices,
+                mamba_steps_to_track == 0,
+                mamba_track_indices,
+                state_batch_indices.shape[0],
+                check_freed_slots=True,
+            )
+    else:
+        commit_kda_replayssm_spec_all_layers(
+            checkpoint_state=spec_state.temporal,
+            rawv_cache=spec_state.replayssm_rawv,
+            rawk_cache=spec_state.replayssm_rawk,
+            gk_cache=spec_state.replayssm_g,
+            beta_cache=spec_state.replayssm_beta,
+            ssm_state_indices=state_batch_indices,
+            accept_lens=accept_lens,
+            max_cache_len=L,
+            num_k_heads=num_k_heads,
+            mamba_track_indices=mamba_track_indices,
+            mamba_steps_to_track=mamba_steps_to_track,
+            null_block_id=null_block_id,
+            ring_indices=ring_indices,
+        )
     # Conv rollback + track-slot conv snapshot, per conv group (fold already did
     # the ssm side via HAS_TRACK). Loop mirrors the recurrent commit's zip; track
     # scatter is mask-gated (step -1 => skip).
+    from sglang.srt.speculative import h44_glue
+
+    if h44_glue.CONV_MULTI and h44_glue.kda_conv_commit_multi(
+        spec_state,
+        state_batch_indices,
+        last_correct_step_indices,
+        mamba_track_indices,
+        mamba_steps_to_track,
+        src_indices_raw,
+    ):
+        return
     for conv_states, interm_conv in zip(
         spec_state.conv, spec_state.intermediate_conv_window
     ):

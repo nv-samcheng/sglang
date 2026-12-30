@@ -790,7 +790,12 @@ def _dp_gather_via_all_gather(
                 group=torch.distributed.group.WORLD,
             )
         else:
-            get_parallel().tp_group.all_gather_into_tensor(global_tokens, local_tokens)
+            from sglang.srt.distributed.k4_dvp_runtime import (
+                try_dense_all_gather as _k4_dense_ag,
+            )
+
+            if not _k4_dense_ag(get_parallel().tp_group, global_tokens, local_tokens):
+                get_parallel().tp_group.all_gather_into_tensor(global_tokens, local_tokens)
         return
 
     if not is_partial:
@@ -809,9 +814,16 @@ def _dp_gather_via_all_gather(
             group=torch.distributed.group.WORLD,
         )
     else:
-        get_parallel().tp_group.all_gather_into_tensor(
-            global_tokens, scattered_local_tokens
+        from sglang.srt.distributed.k4_dvp_runtime import (
+            try_dense_all_gather as _k4_dense_ag,
         )
+
+        if not _k4_dense_ag(
+            get_parallel().tp_group, global_tokens, scattered_local_tokens
+        ):
+            get_parallel().tp_group.all_gather_into_tensor(
+                global_tokens, scattered_local_tokens
+            )
 
 
 # Variable-length DP-MoE gather (reference https://github.com/ROCm/ATOM/pull/930): instead of padding every
@@ -1306,12 +1318,22 @@ def dp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
             get_parallel().tp_group.reduce_scatterv(input, output=output, sizes=sizes)
             return
     if get_parallel().tp_size == get_parallel().attn_dp_size:
-        get_parallel().tp_group.reduce_scatter_tensor(output, input)
+        from sglang.srt.distributed.k4_dvp_runtime import (
+            try_dense_reduce_scatter as _k4_dense_rs,
+        )
+
+        if not _k4_dense_rs(get_parallel().tp_group, output, input):
+            get_parallel().tp_group.reduce_scatter_tensor(output, input)
     else:
         scattered_local_tokens = input.tensor_split(get_parallel().tp_size)[
             get_parallel().tp_rank
         ]
-        get_parallel().tp_group.reduce_scatter_tensor(scattered_local_tokens, input)
+        from sglang.srt.distributed.k4_dvp_runtime import (
+            try_dense_reduce_scatter as _k4_dense_rs,
+        )
+
+        if not _k4_dense_rs(get_parallel().tp_group, scattered_local_tokens, input):
+            get_parallel().tp_group.reduce_scatter_tensor(scattered_local_tokens, input)
         if parallel.attn_cp_size > 1:
             # TP reduce-scatter splits each DP slot over CP x attention TP.
             # Restore both axes: decode (and warmup) holds the full DP slot on
@@ -1474,9 +1496,12 @@ def attn_tp_all_gather(output_list: List[torch.Tensor], input: torch.Tensor):
     )
 
 
-def require_mlp_tp_gather(*, moe_a2a_backend=None):
+def require_mlp_tp_gather(*, moe_a2a_backend=None, speculative_draft=None):
     """
     Check if the input of MLP is obtained by all-gather rather than all-reduce. This only happens when each MLP TP group contains multiple attention DP groups.
+
+    speculative_draft: whether the answer is for the speculative draft; None reads it
+    from speculative_moe_a2a_backend_context.
     """
     from sglang.srt.layers.moe.utils import MoeA2ABackend, get_moe_a2a_backend
 
@@ -1531,6 +1556,12 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
             # the trim saves. With uniform buckets the per-tier fan-in is exact.
             # Scoped to the opt-in gate so the default path is untouched.
             return True
+        elif _is_speculative_draft(
+            speculative_draft
+        ) and _draft_lm_head_dp_shard_needs_dp_synced_rows():
+            # Same DP-sync bookkeeping, for the draft only: the DP-sharded draft LM
+            # head all-gathers rows, so every rank must replay the same bucket.
+            return True
         else:
             return (
                 get_parallel().moe_dense_tp_size
@@ -1538,6 +1569,20 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
             )
     else:
         return False
+
+
+def _is_speculative_draft(speculative_draft: Optional[bool]) -> bool:
+    if speculative_draft is None:
+        return get_flags().moe.speculative_context
+    return speculative_draft
+
+
+def _draft_lm_head_dp_shard_needs_dp_synced_rows() -> bool:
+    from sglang.srt.layers.logits_processor import (
+        draft_lm_head_dp_shard_needs_dp_synced_rows,
+    )
+
+    return draft_lm_head_dp_shard_needs_dp_synced_rows()
 
 
 def require_attn_tp_gather():

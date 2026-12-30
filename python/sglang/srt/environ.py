@@ -7,6 +7,12 @@ from contextlib import contextmanager
 from enum import IntEnum
 from typing import Any, Callable, Dict, Iterator, Optional
 
+from sglang.srt.presets.glm53_flash import apply_preset_from_env as _apply_glm53_flash_preset
+
+# SGLANG_GLM53_FLASH_PRESET: expand the preset's switches (os.environ.setdefault) before anything reads them; this is
+# the first sglang module every process imports, and children inherit the expanded environment.
+_apply_glm53_flash_preset()
+
 
 @functools.lru_cache(maxsize=1)
 def _default_hip() -> bool:
@@ -913,6 +919,14 @@ class Envs:
     # Under overlap, publish decode KV destinations one iteration later instead of
     # reading them back inline; False restores the inline publish.
     SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH = EnvBool(True)
+    # Capture an auxiliary seedless ("no_dsa_seed") EAGLE draft CUDA graph variant
+    # so disaggregated decode rounds with newly admitted requests (missing step-0
+    # DSA top-k seeds) replay a CUDA graph with refreshed step-0 indexer metadata
+    # instead of falling back to eager execution.
+    SGLANG_EAGLE_DRAFT_NOSEED_CUDA_GRAPH = EnvBool(False)
+    # Enable deferred decode pre-allocation and non-blocking admission under
+    # overlap scheduling independently of SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.
+    SGLANG_DISAGG_DECODE_NONBLOCKING_ADMIT = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime
@@ -1548,12 +1562,28 @@ class Envs:
     SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE = EnvInt(4096)
     SGLANG_FLASHINFER_DECODE_SPLIT_TILE_SIZE = EnvInt(2048)
     SGLANG_FLASHINFER_AUTOTUNE_CACHE = EnvBool(True)
+    # Use CUDA-graph capture for FlashInfer CuteDSL MoE SwapAB cold-L2
+    # autotuning so eager host-enqueue stalls cannot outrun delay_kernel and
+    # flatten per-tile timings. Set to 0 to keep FlashInfer's eager default.
+    SGLANG_FLASHINFER_SWAPAB_AUTOTUNE_CUDA_GRAPH = EnvBool(True)
     # Also autotune one EXTEND-shaped dummy at max_prefill_tokens during
     # warmup. Opt-in: the extra forward needs transient activation headroom
     # that small-VRAM or tightly-packed configs may not have.
     SGLANG_FLASHINFER_AUTOTUNE_EXTEND = EnvBool(False)
     # Opt-in BF16 GEMM dispatch for measured Cosmos3 GEN shapes on RTX PRO 6000.
     SGLANG_OPT_COSMOS3_SM120_GEMM = EnvBool(False)
+    # Opt-in SM103 CUDA KDA ReplaySSM exact fold kernel (default off).
+    SGLANG_OPT_KDA_FOLD_SM103 = EnvBool(False)
+    SGLANG_OPT_KDA_FOLD_SM103_VARIANT = EnvInt(4)
+    # Opt-in SM103 dual-half parallel fused EH RMSNorm (H=4096 BF16, PDL off).
+    SGLANG_OPT_EH_NORM_SM103 = EnvBool(False)
+    SGLANG_OPT_EH_NORM_SM103_HALF_WARPS = EnvInt(4)
+    # Opt-in bit-exact post-attention row pruning in NextN draft_extend before
+    # the token-independent FFN/MoE block (preserves BF16 draft precision).
+    SGLANG_OPT_DRAFT_EXTEND_ROW_SELECT = EnvBool(False)
+    # Opt-in SM103 H=4096 BF16 dense & LM-head CuTe DSL TGV dispatch rules
+    # (includes KDA qkvbfg, LM head, shared gate_up, and M>=17 cuBLAS fallback).
+    SGLANG_OPT_BF16_TGV_H4096_DISPATCH = EnvBool(False)
     SGLANG_ENABLE_FLUX3_PRIMS_TS_AUTOTUNE = EnvBool(False)
     SGLANG_OPT_FLUX3_PRIMS_TS_TUNING_BUCKETS = EnvTuple(tuple())
     SGLANG_USE_SAGE_ATTENTION_IMPL = EnvStr("")
@@ -1886,6 +1916,22 @@ class Envs:
     # Speculative decoding
     # ===================================================================
     SGLANG_ENABLE_OVERLAP_PLAN_STREAM = EnvBool(False)
+    # Opt-in speculative and MNNVL runtime flags (all default off):
+    SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING = EnvBool(False)
+    SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING_CHECK = EnvBool(False)
+    SGLANG_SPEC_DRAFT_ARGMAX_EXCHANGE = EnvBool(False)
+    SGLANG_OPT_SPEC_DRAFT_TP_LM_HEAD = EnvBool(False)
+    SGLANG_SPEC_DRAFT_TOPK1_SINK = EnvBool(False)
+    SGLANG_SPEC_DRAFT_INPUT_NO_COPY = EnvBool(False)
+    # H77 (port of #56648 + #53004 onto the base's argmax exchange): the draft-extend
+    # CUDA graph runs under draft_argmax_only (vocab-shard partials + one-shot AR
+    # instead of the full-logits all-gather), and the DSA seed rows are gathered
+    # with index_select.
+    SGLANG_OPT_DRAFT_EXTEND_GRAPH_TOP1_PROPOSAL = EnvBool(False)
+    SGLANG_OPT_DSA_SEED_ROWS_INDEX_SELECT = EnvBool(False)
+    # H77: DSA target backend owns a QLEN_ONLY (unread) verify mask -> build_chain_tree.
+    SGLANG_OPT_DSA_CHAIN_VERIFY_TREE = EnvBool(False)
+    SGLANG_OPT_MULTIMEM_AG_MNNVL = EnvBool(False)
     # Experimental: allow pipeline parallelism x speculative decoding
     # (EAGLE/MTP). Off by default; see the PP+spec RFC for constraints
     # (non-overlap schedule, no DP attention).

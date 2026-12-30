@@ -1,0 +1,489 @@
+"""H137: host seams of the B1 speculative decode cycle (opt-in; bitwise identical outputs).
+
+* ``SGLANG_OPT_SPEC_DECODE_TRACE=<n>`` (diagnostic, rank 0 only): for two consecutive decode iterations of
+  the PD-decode overlap loop, starting at the n-th decode batch, log every CUDA aten op, every
+  ``write_host_ints`` launch and every cross-stream wait/record with its stream and a short Python
+  stack. Used to attribute the eager launches in the inter-graph window. Adds host time to the
+  two traced iterations only.
+* ``SGLANG_OPT_SPEC_LAZY_KV_LENS_UPLOAD=1``: ``eagle_prepare_for_decode`` uploads the per-request KV-length
+  pair (H27 host ints) only when the step allocates new KV pages, the only case that reads them
+  (``alloc_for_spec_decode`` with ``num_needed_tokens > 0``). In the other steps the upload is a
+  dead write on the schedule stream, which sits behind the WAR fence of the previous step and
+  delays the next forward by its launch and a cross-stream hop.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import traceback
+
+import torch
+from typing import Optional
+
+logger = logging.getLogger(__name__)
+
+
+def _on(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def lazy_kvlens() -> bool:
+    return _on("SGLANG_OPT_SPEC_LAZY_KV_LENS_UPLOAD")
+
+
+# --------------------------------------------------------------------------------------------
+# Diagnostic trace
+# --------------------------------------------------------------------------------------------
+
+_TRACE_AT = int(os.environ.get("SGLANG_OPT_SPEC_DECODE_TRACE", "0") or 0)
+_state = {"n": 0, "active": False, "seq": 0, "done": False}
+
+
+def _stack(skip: int = 2, keep: int = 9) -> str:
+    frames = traceback.extract_stack()[:-skip]
+    out = []
+    for f in reversed(frames):
+        fn = f.filename
+        if "sglang" in fn or "sgl_nvidia_mega" in fn:
+            parts = fn.replace("\\", "/").split("/")
+            out.append(f"{'/'.join(parts[-2:])}:{f.lineno}:{f.name}")
+            if len(out) >= keep:
+                break
+    return " < ".join(out)
+
+
+def _cur_stream() -> int:
+    try:
+        return int(torch.cuda.current_stream().cuda_stream)
+    except Exception:
+        return -1
+
+
+def trace_active() -> bool:
+    return _state["active"]
+
+
+def trace_note(what: str) -> None:
+    if _state["active"]:
+        _state["seq"] += 1
+        logger.info("H137 TRACE #%d s=%x %s | %s", _state["seq"], _cur_stream(), what, _stack(3))
+
+
+_orig = {}
+
+
+def _install_patches() -> None:
+    if _orig:
+        return
+    _orig["wait_stream"] = torch.cuda.Stream.wait_stream
+    _orig["wait_event"] = torch.cuda.Stream.wait_event
+    _orig["record"] = torch.cuda.Event.record
+    _orig["ev_wait"] = torch.cuda.Event.wait
+
+    def wait_stream(self, other):
+        trace_note(f"Stream({int(self.cuda_stream):x}).wait_stream({int(other.cuda_stream):x})")
+        return _orig["wait_stream"](self, other)
+
+    def wait_event(self, ev):
+        trace_note(f"Stream({int(self.cuda_stream):x}).wait_event(ev{id(ev) & 0xffff:x})")
+        return _orig["wait_event"](self, ev)
+
+    def record(self, stream=None):
+        s = stream.cuda_stream if stream is not None else _cur_stream()
+        trace_note(f"Event(ev{id(self) & 0xffff:x}).record(on {int(s):x})")
+        return _orig["record"](self, stream) if stream is not None else _orig["record"](self)
+
+    def ev_wait(self, stream=None):
+        s = stream.cuda_stream if stream is not None else _cur_stream()
+        trace_note(f"Event(ev{id(self) & 0xffff:x}).wait(on {int(s):x})")
+        return _orig["ev_wait"](self, stream) if stream is not None else _orig["ev_wait"](self)
+
+    torch.cuda.Stream.wait_stream = wait_stream
+    torch.cuda.Stream.wait_event = wait_event
+    torch.cuda.Event.record = record
+    torch.cuda.Event.wait = ev_wait
+
+
+def _remove_patches() -> None:
+    if not _orig:
+        return
+    torch.cuda.Stream.wait_stream = _orig.pop("wait_stream")
+    torch.cuda.Stream.wait_event = _orig.pop("wait_event")
+    torch.cuda.Event.record = _orig.pop("record")
+    torch.cuda.Event.wait = _orig.pop("ev_wait")
+
+
+class _Mode(torch.utils._python_dispatch.TorchDispatchMode):
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        if _state["active"]:
+            cuda = False
+            for a in list(args) + list((kwargs or {}).values()):
+                if isinstance(a, torch.Tensor) and a.is_cuda:
+                    cuda = True
+                    break
+            if not cuda and isinstance(out, torch.Tensor) and out.is_cuda:
+                cuda = True
+            if cuda:
+                shp = tuple(out.shape) if isinstance(out, torch.Tensor) else ""
+                dt = str(out.dtype).replace("torch.", "") if isinstance(out, torch.Tensor) else ""
+                trace_note(f"aten {func} -> {dt}{shp}")
+        return out
+
+
+_mode = {"m": None}
+
+
+def trace_tick(is_decode: bool, rank0: bool) -> None:
+    """Called once per decode-loop iteration after the batch is chosen, before it is launched.
+    Tracing runs from the TRACE_AT-th decode batch's launch to just before the (TRACE_AT+2)-th."""
+    if _TRACE_AT <= 0 or _state["done"] or not rank0 or not is_decode:
+        return
+    _state["n"] += 1
+    n = _state["n"]
+    if n == _TRACE_AT:
+        logger.info("H137 TRACE begin at decode batch %d", n)
+        _install_patches()
+        _state["active"] = True
+        _mode["m"] = _Mode()
+        _mode["m"].__enter__()
+    elif n >= _TRACE_AT + 2 and _mode["m"] is not None:
+        _mode["m"].__exit__(None, None, None)
+        _mode["m"] = None
+        _state["active"] = False
+        _state["done"] = True
+        _remove_patches()
+        logger.info("H137 TRACE end at decode batch %d", n)
+
+
+# --------------------------------------------------------------------------------------------
+# SGLANG_OPT_SPEC_STEP_GRAPH_RING_PUBLISH: the step graph's output-ring commit and the FutureMap seq-lens
+# publish (h44_glue.publish_in_graph) in one launch at the end of the step graph
+# --------------------------------------------------------------------------------------------
+
+import triton
+import triton.language as tl
+
+
+def ring_publish_on() -> bool:
+    return _on("SGLANG_OPT_SPEC_STEP_GRAPH_RING_PUBLISH")
+
+
+@triton.jit
+def _ring_publish_kernel(ring_a, ring_b, slot_ptr, a, b, buf, idx, nsl, NA: tl.constexpr, NB: tl.constexpr,
+                         NI: tl.constexpr, SIZE: tl.constexpr, BLOCK: tl.constexpr, IBLOCK: tl.constexpr):
+    """h79_glue._ring_commit_kernel, then buf[idx[i]] = nsl[i] (cast to buf's dtype) for i < NI."""
+    slot = tl.load(slot_ptr)
+    offs = tl.arange(0, BLOCK)
+    va = tl.load(a + offs, mask=offs < NA)
+    tl.store(ring_a + slot * NA + offs, va, mask=offs < NA)
+    vb = tl.load(b + offs, mask=offs < NB)
+    tl.store(ring_b + slot * NB + offs, vb, mask=offs < NB)
+    io = tl.arange(0, IBLOCK)
+    rows = tl.load(idx + io, mask=io < NI, other=0).to(tl.int64)
+    vals = tl.load(nsl + io, mask=io < NI, other=0)
+    tl.store(buf + rows, vals.to(buf.dtype.element_ty), mask=io < NI)
+    tl.debug_barrier()
+    tl.store(slot_ptr, (slot + 1) % SIZE)
+
+
+def ring_commit_publish(ring_a, ring_b, slot, a, b, size, buf, static_indices, new_seq_lens) -> bool:
+    """``h79_glue.ring_commit(...)`` + ``h44_glue.publish_in_graph(fm, static_indices, new_seq_lens)``
+    (``buf`` = fm.new_seq_lens_buf) in one launch. False = not applicable (nothing launched)."""
+    if (
+        not (ring_a.is_contiguous() and ring_b.is_contiguous() and a.is_contiguous() and b.is_contiguous())
+        or ring_a.dtype != a.dtype
+        or ring_b.dtype != b.dtype
+        or ring_a.shape[1:] != a.shape
+        or ring_b.shape[1:] != b.shape
+        or ring_a.shape[0] != size
+        or ring_b.shape[0] != size
+        or slot.dtype != torch.int64
+        or slot.numel() != 1
+        or max(a.numel(), b.numel()) > 4096
+        or buf.dim() != 1
+        or not buf.is_contiguous()
+        or buf.dtype not in (torch.int32, torch.int64)
+        or new_seq_lens.dtype not in (torch.int32, torch.int64)
+        or static_indices.dtype not in (torch.int32, torch.int64)
+        or static_indices.dim() != 1
+        or not static_indices.is_contiguous()
+        or not new_seq_lens.is_contiguous()
+        or new_seq_lens.dim() != 1
+        or new_seq_lens.numel() != static_indices.numel()
+        or static_indices.numel() > 64
+        or static_indices.numel() == 0
+    ):
+        return False
+    block = max(16, triton.next_power_of_2(max(a.numel(), b.numel(), 1)))
+    ni = static_indices.numel()
+    _ring_publish_kernel[(1,)](ring_a, ring_b, slot, a, b, buf, static_indices, new_seq_lens, NA=a.numel(),
+                               NB=b.numel(), NI=ni, SIZE=size, BLOCK=block,
+                               IBLOCK=max(16, triton.next_power_of_2(ni)), num_warps=1)
+    if not _logged_rp:
+        _logged_rp.append(1)
+        logger.info("H137 ring commit + seq-lens publish: one launch (%d + %d elements, %d rows)",
+                    a.numel(), b.numel(), ni)
+    return True
+
+
+_logged_rp = []
+
+
+# --------------------------------------------------------------------------------------------
+# SGLANG_OPT_SPEC_STEP_GRAPH_PRELUDE_FOLD: the B1 step's two eager input ops (the FutureMap seq-lens gather
+# ``new_seq_lens_buf[future_indices]`` and the relayed bonus-token cast ``bonus_tokens.to(int64)``)
+# are deferred and done by the step graph's prelude launch (h79_glue.prelude + these fields),
+# which writes both the live tensor and the graph's static input. Any path that does not replay
+# runs them first as the stock ops into the live tensors (``flush_pending``), before anything
+# reads them. Values are identical (an indexed load and an integer widening).
+# --------------------------------------------------------------------------------------------
+
+
+class Fold:
+    __slots__ = ("out", "src", "idx")
+
+    def __init__(self, out, src, idx):
+        self.out = out  # live tensor (unwritten until the prelude or a flush)
+        self.src = src
+        self.idx = idx  # None = a dtype-converting copy of src
+
+
+_fold = {"ready": False, "pending": []}
+
+
+def set_fold_consumer(ready: bool) -> None:
+    """Called by the step-graph runner when it is enabled (it consumes the folds)."""
+    _fold["ready"] = bool(ready)
+
+
+def fold_on() -> bool:
+    return _fold["ready"] and _on("SGLANG_OPT_SPEC_STEP_GRAPH_PRELUDE_FOLD")
+
+
+def _fold_ok(t: torch.Tensor) -> bool:
+    return t.is_cuda and t.dim() == 1 and t.is_contiguous() and t.dtype in (torch.int32, torch.int64)
+
+
+def defer_gather(src: torch.Tensor, idx: torch.Tensor) -> Optional[torch.Tensor]:
+    """``src[idx]`` (1-D int gather) deferred to the prelude; None = not deferrable (caller runs stock)."""
+    if not (_fold_ok(src) and _fold_ok(idx) and 0 < idx.numel() <= 64) or len(_fold["pending"]) >= 4:
+        return None
+    out = torch.empty(idx.shape[0], dtype=src.dtype, device=src.device)
+    _fold["pending"].append(Fold(out, src, idx))
+    return out
+
+
+def defer_cast(src: torch.Tensor, dtype: torch.dtype) -> Optional[torch.Tensor]:
+    """``src.to(dtype)`` (int widening/narrowing of a small 1-D tensor) deferred to the prelude."""
+    if not (_fold_ok(src) and 0 < src.numel() <= 8192) or dtype not in (torch.int32, torch.int64) \
+            or len(_fold["pending"]) >= 4:
+        return None
+    out = torch.empty(src.shape[0], dtype=dtype, device=src.device)
+    _fold["pending"].append(Fold(out, src, None))
+    return out
+
+
+def take():
+    p, _fold["pending"] = _fold["pending"], []
+    return p
+
+
+def flush(folds) -> None:
+    """The stock ops, into the live tensors (same values as the eager path)."""
+    for f in folds or ():
+        if f.idx is None:
+            f.out.copy_(f.src)
+        else:
+            f.out.copy_(f.src[f.idx])
+
+
+def flush_pending() -> None:
+    flush(take())
+
+
+@triton.jit(
+    do_not_specialize=["sizes", "cols", "source_strides", "dest_strides", "g_stride0", "g_stride1"],
+    do_not_specialize_on_alignment=["sizes", "cols", "source_strides", "dest_strides", "g_stride0", "g_stride1"],
+)
+def _h137_prelude_kernel(
+    sources,
+    destinations,
+    sizes,
+    cols,
+    source_strides,
+    dest_strides,
+    int_destinations,
+    int_encoded,
+    g_mapping,
+    g_stride0,
+    g_stride1,
+    g_rpi,
+    g_out,
+    g_encoded_pos,
+    x_src,
+    x_idx,
+    x_dst_a,
+    x_dst_b,
+    X_N: tl.constexpr,
+    BIT_WIDTHS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """h79_glue._prelude_kernel (same code for its fields) plus 1-D gathers
+    ``x_dst_a[i] = x_dst_b[i] = x_src[x_idx[i]]`` in the host-int field."""
+    field = tl.program_id(0)
+    offsets = (tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
+    for i in tl.static_range(len(BIT_WIDTHS)):
+        if field == i:
+            src_offset = (
+                offsets // cols[i] * source_strides[i][0]
+                + offsets % cols[i] * source_strides[i][1]
+            )
+            dst_offset = (
+                offsets // cols[i] * dest_strides[i][0]
+                + offsets % cols[i] * dest_strides[i][1]
+            )
+            src = sources[i]
+            dst = destinations[i]
+            if BIT_WIDTHS[i] == 8:
+                src = src.to(tl.pointer_type(tl.uint8))
+                dst = dst.to(tl.pointer_type(tl.uint8))
+            elif BIT_WIDTHS[i] == 16:
+                src = src.to(tl.pointer_type(tl.uint16))
+                dst = dst.to(tl.pointer_type(tl.uint16))
+            elif BIT_WIDTHS[i] == 32:
+                src = src.to(tl.pointer_type(tl.uint32))
+                dst = dst.to(tl.pointer_type(tl.uint32))
+            elif BIT_WIDTHS[i] == 64:
+                src = src.to(tl.pointer_type(tl.uint64))
+                dst = dst.to(tl.pointer_type(tl.uint64))
+            values = tl.load(src + src_offset, offsets < sizes[i], other=0)
+            tl.store(dst + dst_offset, values, offsets < sizes[i])
+    if (field == len(BIT_WIDTHS)) & (tl.program_id(1) == 0):
+        for i in tl.static_range(len(int_encoded)):
+            for j in tl.static_range(len(int_encoded[i])):
+                tl.store(int_destinations[i] + j, int_encoded[i][j] >> 4)
+        for i in tl.static_range(len(g_encoded_pos)):
+            pos = g_encoded_pos[i] >> 4
+            row = tl.load(g_rpi + i).to(tl.int64)
+            v = tl.load(g_mapping + row * g_stride0 + tl.maximum(pos, 0).to(tl.int64) * g_stride1)
+            v = tl.where(pos >= 0, v, tl.zeros_like(v))
+            tl.store(g_out + i, v)
+        for k in tl.static_range(len(X_N)):
+            for i in tl.static_range(X_N[k]):
+                row = tl.load(x_idx[k] + i).to(tl.int64)
+                v = tl.load(x_src[k] + row)
+                da = x_dst_a[k]
+                tl.store(da + i, v.to(da.dtype.element_ty))
+                db = x_dst_b[k]
+                tl.store(db + i, v.to(db.dtype.element_ty))
+
+
+def _ranges(t):
+    a = t.data_ptr()
+    return a, a + t.numel() * t.element_size()
+
+
+def prelude(dsts, srcs, int_dsts, int_values, pending, gather_dst, gathers) -> bool:
+    """``h79_glue.prelude(dsts, srcs, int_dsts, int_values, pending, gather_dst)`` plus
+    ``gathers`` = [(src, idx, static_dst, live_dst)], each ``static_dst = live_dst = src[idx]``.
+    False = not applicable (nothing launched)."""
+    from sglang.srt.speculative import h79_glue
+
+    if (
+        gather_dst.dtype != pending.mapping.dtype
+        or gather_dst.ndim != 1
+        or not gather_dst.is_contiguous()
+        or gather_dst.numel() != len(pending.positions)
+        or pending.mapping.dim() != 2
+        or pending.req_pool_indices.dim() != 1
+        or pending.req_pool_indices.shape[0] != len(pending.positions)
+        or any(d.data_ptr() == gather_dst.data_ptr() for d in dsts)
+        or len(gathers) > 4
+    ):
+        return False
+    args = h79_glue._h44_args(dsts, srcs, int_dsts, int_values)
+    if args is None:
+        return False
+    sizes, cols, src_strides, dst_strides, bit_widths, encoded, largest = args
+    written = [_ranges(gather_dst)] + [_ranges(d) for d in dsts] + [_ranges(d) for d in int_dsts]
+    read = [_ranges(s) for s in srcs] + [_ranges(pending.mapping), _ranges(pending.req_pool_indices)]
+    for src, idx, da, db in gathers:
+        for t in (src, idx, da, db):
+            if not _fold_ok(t):
+                return False
+        if da.numel() != idx.numel() or db.numel() != idx.numel():
+            return False
+        read += [_ranges(src), _ranges(idx)]
+        for d in (da, db):
+            written.append(_ranges(d))
+    # every written range disjoint from every other written range and from every read range
+    for i, (a, b) in enumerate(written):
+        for j, (c, d) in enumerate(written):
+            if i != j and a < d and c < b:
+                return False
+        for c, d in read:
+            if a < d and c < b:
+                return False
+    g_enc = tuple(16 * int(p) + 3 for p in pending.positions)
+    _h137_prelude_kernel[(len(dsts) + 1, max(1, triton.cdiv(largest, 256)))](
+        tuple(srcs),
+        tuple(dsts),
+        tuple(sizes),
+        tuple(cols),
+        tuple(src_strides),
+        tuple(dst_strides),
+        tuple(int_dsts),
+        encoded,
+        pending.mapping,
+        pending.mapping.stride(0),
+        pending.mapping.stride(1),
+        pending.req_pool_indices,
+        gather_dst,
+        g_enc,
+        tuple(g[0] for g in gathers),
+        tuple(g[1] for g in gathers),
+        tuple(g[2] for g in gathers),
+        tuple(g[3] for g in gathers),
+        tuple(int(g[1].numel()) for g in gathers),
+        tuple(bit_widths),
+        BLOCK=256,
+    )
+    if not _logged_pf:
+        _logged_pf.append(1)
+        logger.info("H137 prelude fold: %d input copies + %d host-int rows + mamba-track gather + %d gathers "
+                    "in one launch", len(dsts), len(int_dsts), len(gathers))
+    return True
+
+
+_logged_pf = []
+
+
+def check_none_pending() -> None:
+    """After the worker call: every deferral must have been consumed or flushed by then."""
+    if _fold["pending"]:
+        n = len(_fold["pending"])
+        flush_pending()
+        logger.error("H137 prelude fold: %d deferred input op(s) were neither folded nor flushed by the step; "
+                     "flushed late (a reader may have seen unwritten data); disabling the fold", n)
+        _fold["ready"] = False
+
+
+CHECK = _on("SGLANG_OPT_SPEC_DECODE_PRELUDE_CHECK")
+_check = {"checked": 0, "mismatch": 0}
+
+
+def check_prelude(fold_at, static_inputs) -> None:
+    """Diagnostic (host sync): the folded values equal the stock ops' values, in both the static
+    input and the live tensor."""
+    ok = True
+    for i, f in fold_at.items():
+        ref = f.src.to(f.out.dtype) if f.idx is None else f.src[f.idx]
+        ok = ok and torch.equal(ref, f.out) and torch.equal(ref.to(static_inputs[i].dtype), static_inputs[i])
+    _check["checked"] += 1
+    if not ok:
+        _check["mismatch"] += 1
+        logger.warning("H137 CHECK prelude fold: MISMATCH (%d of %d)", _check["mismatch"], _check["checked"])
+    if _check["checked"] in (1, 10, 100, 1000, 10000):
+        logger.info("H137 CHECK prelude fold: %d checked, %d mismatched", _check["checked"], _check["mismatch"])

@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Callable, Optional
 
+import os
+
 import torch
 
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
@@ -58,6 +60,7 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
 
 _GREEDY_VARIANT = "greedy"
+_NO_DSA_SEED_VARIANT = "no_dsa_seed"
 
 
 @dataclass
@@ -324,6 +327,9 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             model_runner.model, "draft_step_fold"
         )
         self.draft_step_folds = []  # keeps the captured graphs' folds alive
+        self._draft_noseed_cuda_graph = (
+            envs.SGLANG_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.get()
+        )
 
         # Capture
         try:
@@ -363,12 +369,23 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
     def _sampling_variant(self, forward_batch: ForwardBatch) -> Optional[str]:
         # Under rejection sampling an all-greedy batch replays the graph that
         # skips the draft proposal distribution (see draft_forward).
-        if (
+        is_greedy = (
             get_spec().speculative_use_rejection_sampling
             and forward_batch.sampling_info is not None
             and forward_batch.sampling_info.facts.all_greedy
-        ):
+        )
+        no_seed = (
+            self._draft_noseed_cuda_graph
+            and self.buffers.dsa_seed_topk is not None
+            and forward_batch.spec_info is not None
+            and forward_batch.spec_info.dsa_topk_indices is None
+        )
+        if is_greedy and no_seed:
+            return f"{_GREEDY_VARIANT}_{_NO_DSA_SEED_VARIANT}"
+        if is_greedy:
             return _GREEDY_VARIANT
+        if no_seed:
+            return _NO_DSA_SEED_VARIANT
         return None
 
     # -----------------------------------------------------------------
@@ -632,17 +649,43 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 if get_spec().speculative_use_rejection_sampling
                 else (None,)
             )
-            for variant in variants:
-                self.backend.capture_one(
-                    self._make_graph_key(
-                        num_seqs,
-                        variant_label=variant,
-                        attention_variant=attention_variant,
-                    ),
-                    functools.partial(run_once, greedy=variant == _GREEDY_VARIANT),
-                    capture_inputs=None,
-                    post_warmup_hook=post_warmup_hook,
+            seed_variants = (
+                (False, True)
+                if (
+                    self._draft_noseed_cuda_graph
+                    and self.buffers.dsa_seed_topk is not None
                 )
+                else (False,)
+            )
+            orig_dsa_seed = spec_info.dsa_topk_indices
+            try:
+                for is_no_seed in seed_variants:
+                    if self.buffers.dsa_seed_topk is not None:
+                        spec_info.dsa_topk_indices = (
+                            None if is_no_seed else orig_dsa_seed
+                        )
+                    for variant in variants:
+                        variant_label = variant
+                        if is_no_seed:
+                            variant_label = (
+                                f"{variant}_{_NO_DSA_SEED_VARIANT}"
+                                if variant is not None
+                                else _NO_DSA_SEED_VARIANT
+                            )
+                        self.backend.capture_one(
+                            self._make_graph_key(
+                                num_seqs,
+                                variant_label=variant_label,
+                                attention_variant=attention_variant,
+                            ),
+                            functools.partial(
+                                run_once, greedy=variant == _GREEDY_VARIANT
+                            ),
+                            capture_inputs=None,
+                            post_warmup_hook=post_warmup_hook,
+                        )
+            finally:
+                spec_info.dsa_topk_indices = orig_dsa_seed
 
     def _postprocess_output_to_raw_bs(self, out, raw_bs):
         parent_list, top_scores_index, draft_tokens, draft_probs = (
@@ -753,6 +796,36 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         ):
             copy_dsts.append(buffers.bootstrap_room_ids_int[:raw_bs])
             copy_srcs.append(forward_batch.bootstrap_room_ids_int)
+        # H79 (SGLANG_OPT_SPEC_DRAFT_DECODE_GROUPED_COPY): at small batch the hidden-state and DSA-seed copies
+        # join the grouped copy (one small-copy launch instead of two more copy nodes); same
+        # bytes into disjoint buffers.
+        h79_hidden = h79_seed = False
+        if os.environ.get("SGLANG_OPT_SPEC_DRAFT_DECODE_GROUPED_COPY", "") == "1":
+            hs = forward_batch.spec_info.hidden_states
+            if (
+                buffers.hidden_states is not None
+                and hs is not None
+                and not _same_storage(hs, buffers.hidden_states)
+                and hs.numel() <= 8192
+                and hs.dtype == buffers.hidden_states.dtype
+                and hs.dim() == 2
+                and hs.shape == buffers.hidden_states[:raw_bs].shape
+            ):
+                copy_dsts.append(buffers.hidden_states[:raw_bs])
+                copy_srcs.append(hs)
+                h79_hidden = True
+            seed = forward_batch.spec_info.dsa_topk_indices
+            if (
+                buffers.dsa_seed_topk is not None
+                and seed is not None
+                and seed.numel() <= 8192
+                and seed.dtype == buffers.dsa_seed_topk.dtype
+                and seed.dim() == 2
+                and seed.shape == buffers.dsa_seed_topk[:raw_bs].shape
+            ):
+                copy_dsts.append(buffers.dsa_seed_topk[:raw_bs])
+                copy_srcs.append(seed)
+                h79_seed = True
         _grouped_foreach_copy_(copy_dsts, copy_srcs)
 
         # hidden_states is large + contiguous: copy_() uses the cudaMemcpyAsync
@@ -763,14 +836,15 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         ):
             buffers.draft_probs[:raw_bs].copy_(forward_batch.spec_info.draft_probs)
         if (
-            buffers.hidden_states is not None
+            not h79_hidden
+            and buffers.hidden_states is not None
             and forward_batch.spec_info.hidden_states is not None
             and not _same_storage(
                 forward_batch.spec_info.hidden_states, buffers.hidden_states
             )
         ):
             buffers.hidden_states[:raw_bs].copy_(forward_batch.spec_info.hidden_states)
-        if buffers.dsa_seed_topk is not None:
+        if buffers.dsa_seed_topk is not None and not h79_seed:
             seed = forward_batch.spec_info.dsa_topk_indices
             if seed is not None:
                 buffers.dsa_seed_topk[:raw_bs].copy_(seed)

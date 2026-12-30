@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import logging
+import os
 import random
 import time
 from collections import deque
@@ -178,6 +179,7 @@ from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 logger = logging.getLogger(__name__)
+_H137_TRACE = int(os.environ.get("SGLANG_OPT_SPEC_DECODE_TRACE", "0") or 0) > 0
 
 _is_npu = is_npu()
 
@@ -4136,7 +4138,7 @@ class SchedulerDisaggregationDecodeMixin:
         defer_prealloc = (
             envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
             and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
-        )
+        ) or envs.SGLANG_DISAGG_DECODE_NONBLOCKING_ADMIT.get()
 
         def pop_and_process():
             tmp_batch, tmp_result = self.result_queue.popleft()
@@ -4175,6 +4177,13 @@ class SchedulerDisaggregationDecodeMixin:
                 batch, chunked_req=self.chunked_req
             )
             self.cur_batch_for_debug = batch
+            if _H137_TRACE:
+                from sglang.srt.speculative import h137_glue
+
+                h137_glue.trace_tick(
+                    bool(batch) and batch.forward_mode.is_decode(),
+                    get_parallel().tp_rank == 0,
+                )
             self._flush_staging_scatters()
 
             # Launch the current batch
@@ -4293,8 +4302,13 @@ class SchedulerDisaggregationDecodeMixin:
         # EAGLE's seed uses pinned async_h2d_stack already. Other seed paths,
         # host restores and grammar may read device results back to the host.
         return (
-            envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
-            and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
+            (
+                (
+                    envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
+                    and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
+                )
+                or envs.SGLANG_DISAGG_DECODE_NONBLOCKING_ADMIT.get()
+            )
             and self.enable_overlap
             and self.spec_algorithm.is_eagle()
             and not self.enable_hisparse

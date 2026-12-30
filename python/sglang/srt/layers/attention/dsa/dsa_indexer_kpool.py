@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import torch
@@ -13,8 +14,20 @@ from sglang.srt.layers.attention.dsa.dsa_indexer import (
     DUAL_STREAM_TOKEN_THRESHOLD,
     rotate_activation,
 )
+from sglang.srt.layers.attention.dsa import indexer_head_gate as _indexer_head_gate
+from sglang.srt.layers.attention.dsa import h89_iq as _h89_iq
+from sglang.srt.layers.attention.dsa import h130_front as _h130
+
+
+def _h89_kg_linear(x, w):
+    from sglang.srt.layers.quantization import unquant as _uq
+
+    y = _uq._bf16_low_m_autotune(x, w, None)
+    return y if y is not None else F.linear(x, w)
+from sglang.srt.layers.attention.dsa import indexer_qpath_fused as _indexer_qpath
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+from sglang.srt.layers import h146_gate as _h146_gate  # noqa: E402
 from sglang.srt.layers.attention.dsa.paged_mqa_logits_backend import (
     DSAPagedMQALogitsBackend,
 )
@@ -68,6 +81,90 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+
+
+# SGLANG_OPT_INDEXER_HEAD_GATE_SIDE=1: in captured target-verify / draft-extend graphs the head gate
+# (weights_proj(x) * H^-0.5, depends on x only) runs on compress_gate_stream instead of between wq_b and the
+# Hadamard on the q chain. Same kernel, same numbers.
+_HEAD_GATE_SIDE = os.environ.get("SGLANG_OPT_INDEXER_HEAD_GATE_SIDE", "0").strip() not in (
+    "",
+    "0",
+)
+
+
+# SGLANG_OPT_DSA_INDEXER_STREAM_SCHED=1 (H26): captured target-verify / draft-extend indexer with a dependency-minimal
+# schedule. Same kernels on the same inputs (bit-exact), only the graph edges change:
+#   - the head gate runs on its own stream (it no longer sits ahead of the compress-gate GEMM),
+#   - the k chain (wk, k_norm) and the k-pool write run on alt_stream joined only to the compress gate
+#     (not to wq_b on the main stream),
+#   - the paged-MQA / top-k metadata (pooled page table, DeepGEMM schedule) is built on the head-gate
+#     stream, off the q chain (draft extend builds it per call).
+_H26_DSA_SCHED = os.environ.get("SGLANG_OPT_DSA_INDEXER_STREAM_SCHED", "0").strip() not in ("", "0")
+# SGLANG_OPT_DSA_INDEXER_PRELAUNCH=1 (with DSA_SCHED): the x-only indexer ops (head gate + compress gate and
+# wk -> k_norm) are forked from the layer input, before fused_a, instead of after the q/kv norms, and the absorb
+# chain is captured after wq_b (v1: H26_PRELAUNCH=2 + H26_ABSORB_AFTER_WQB=1; the head-gate-only level is gone).
+_H26_ABSORB_AFTER_WQB = os.environ.get("SGLANG_OPT_DSA_INDEXER_PRELAUNCH", "0").strip() not in ("", "0")
+_H26_PRELAUNCH = (2 if _H26_ABSORB_AFTER_WQB else 0) if _H26_DSA_SCHED else 0
+# SGLANG_OPT_DSA_VERIFY_LOGITS_NEXT_N_LAYOUT=1 (v1 H87_NEXTN_LOGITS=1): score a request's verify / draft-extend rows as one next_n query of deep_gemm's
+# paged-MQA logits (q [B, n, H, D], 2D context lens = each row's own pooled length, the request's block-table row)
+# instead of n one-row requests: DeepGEMM then streams the pooled index K once per 4-row Q block (2x for n = 6)
+# instead of once per row (6x). Same kernel, same per-logit MMA column and reduction: bit-identical logits
+# (kb-h87 bench_nn, 0 mismatches 32k-576k, B1/B2). Faster from ~100k context (-2.0 us/call at 400k, -4.0 at 576k),
+# +0.6 at 32k (fewer work items).
+# SGLANG_OPT_DSA_VERIFY_LOGITS_ONE_PASS=1 (v1 H87_NEXTN_LOGITS=2): the same layout on sgl-nvidia-mega's
+# paged_logits_q6_fp8 (DeepGEMM's kernel with all n rows in one Q block: the index K streams once per request), when
+# it loads; else NEXT_N_LAYOUT's DeepGEMM call.
+_H87_NEXTN = (
+    2
+    if os.environ.get("SGLANG_OPT_DSA_VERIFY_LOGITS_ONE_PASS", "0").strip() not in ("", "0")
+    else (1 if os.environ.get("SGLANG_OPT_DSA_VERIFY_LOGITS_NEXT_N_LAYOUT", "0").strip() not in ("", "0") else 0)
+)
+_H87_Q6 = None
+
+
+def _h87_q6_module():
+    global _H87_Q6
+    if _H87_Q6 is None:
+        _H87_Q6 = False
+        if _H87_NEXTN >= 2:
+            try:
+                from sgl_nvidia_mega.glm5_next.sm103.attention import paged_logits_q6_fp8
+
+                rows = int(os.environ.get("SGLANG_OPT_DSA_VERIFY_LOGITS_ONE_PASS_ROWS", "6") or 6)
+                paged_logits_q6_fp8.load_kernel(torch.cuda.current_device(), rows, 64)
+                _H87_Q6 = paged_logits_q6_fp8
+                logger.info("H87: paged_logits_q6_fp8 loaded (rows %d)", rows)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("H87: paged_logits_q6_fp8 unavailable, using DeepGEMM next_n: %r", e)
+    return _H87_Q6 or None
+
+
+# SGLANG_OPT_DSA_VERIFY_LOGITS_B1_DYNAMIC_TILES=1 (v1 H109_LOGITS=2; with VERIFY_LOGITS_ONE_PASS, on the
+# DSA_INDEXER_STREAM_SCHED path): a single request's verify /
+# draft-extend rows on sgl-nvidia-mega's paged_logits_h109 (no schedule metadata, tiles grabbed from a device
+# counter, double-buffered TMEM drain) instead of paged_logits_q6_fp8. Bit-identical logits (kb-h109 bench, 0
+# mismatches 32k-557k). =2: the kernel reads the context length / block table and starts the index-K loads before
+# griddepcontrol.wait (their writers are joined streams, full graph edges; q / weights are read after the wait).
+_H109_LOGITS = 2 if os.environ.get("SGLANG_OPT_DSA_VERIFY_LOGITS_B1_DYNAMIC_TILES", "0").strip() not in ("", "0") else 0
+_H109 = None
+
+
+def _h109_module():
+    global _H109
+    if _H109 is None:
+        _H109 = False
+        if _H109_LOGITS:
+            try:
+                from sgl_nvidia_mega.glm5_next.sm103.attention import paged_logits_h109
+
+                rows = int(os.environ.get("SGLANG_OPT_DSA_VERIFY_LOGITS_ONE_PASS_ROWS", "6") or 6)
+                paged_logits_h109.load_kernel(torch.cuda.current_device(), rows, 64)
+                _H109 = paged_logits_h109
+                logger.info("H109: paged_logits_h109 loaded (rows %d, prewait %d)", rows, int(_H109_LOGITS >= 2))
+            except Exception as e:  # noqa: BLE001
+                logger.warning("H109: paged_logits_h109 unavailable, using q6: %r", e)
+    return _H109 or None
+# SGLANG_OPT_DSA_KPOOL_WRITE_PER_POOL=1 (kpool_fp8_index.py): k-pool tail write + compress, one program per closed pool.
 
 
 def _should_fuse_kpool_topk(metadata: BaseIndexerMetadata) -> bool:
@@ -200,9 +297,24 @@ class IndexerKPool(MultiPlatformOp):
 
         if is_cuda() and self.alt_stream is not None:
             self.compress_gate_stream = torch.cuda.Stream()
+        self.h26_side_stream = None
+        self.h26_meta_stream = None
+        self.h26_k_stream = None
+        self._h26_pre = None
+        self._h89_qraw = None  # H89 IQ_NORM stash set by forward_mla: (q_raw, w, eps, event)
+        self._h89_live = None
+        self._h89_wkg = None
+        if is_cuda() and self.alt_stream is not None and _H26_DSA_SCHED:
+            self.h26_side_stream = torch.cuda.Stream()
+            self.h26_meta_stream = torch.cuda.Stream()
+            if _H26_PRELAUNCH >= 2:
+                self.h26_k_stream = torch.cuda.Stream()
 
         if is_cuda():
             self.sm_count = deep_gemm.get_num_sms()
+            if _H87_NEXTN >= 2:
+                _h87_q6_module()  # compile / load outside any graph capture
+                _h109_module()
             self.half_device_sm_count = ceil_align(self.sm_count // 2, 8)
 
         self.wq_b = ReplicatedLinear(
@@ -251,8 +363,23 @@ class IndexerKPool(MultiPlatformOp):
         weights = weights.unsqueeze(-1) * q_scale * self.softmax_scale
         return weights
 
-    @torch.compile(dynamic=True)
     def _project_and_scale_head_gates(self, x: torch.Tensor) -> torch.Tensor:
+        # SGLANG_OPT_INDEXER_HEAD_GATE_FUSED=1: one Triton launch instead of the compiled
+        # cast + FP32 split-K sgemm + reduce + scale (4 kernels) at decode/verify sizes.
+        if (
+            x.dim() == 2
+            and x.shape[0] <= _indexer_head_gate.MAX_M
+            and _indexer_head_gate.enabled()
+            and x.is_cuda
+            and self.weights_proj.weight.dtype == torch.float32
+        ):
+            return _indexer_head_gate.fused_head_gate(
+                x, self.weights_proj.weight, self.n_heads**-0.5
+            )
+        return self._project_and_scale_head_gates_compiled(x)
+
+    @torch.compile(dynamic=True)
+    def _project_and_scale_head_gates_compiled(self, x: torch.Tensor) -> torch.Tensor:
         weights, _ = self.weights_proj(x.float())
         return weights * self.n_heads**-0.5
 
@@ -263,6 +390,13 @@ class IndexerKPool(MultiPlatformOp):
         return weights.unsqueeze(-1) * q_scale * self.softmax_scale
 
     def _resolve_head_gate_weights(self, x, q_scale, head_weights):
+        if (
+            head_weights is None
+            and x.dim() == 2
+            and x.shape[0] <= _indexer_head_gate.MAX_M
+            and _indexer_head_gate.enabled()
+        ):
+            head_weights = self._project_and_scale_head_gates(x)
         if head_weights is not None:
             return self._apply_q_scale_and_softmax_scale(head_weights, q_scale)
         return self._get_logits_head_gate(x, q_scale)
@@ -645,16 +779,27 @@ class IndexerKPool(MultiPlatformOp):
         forward_batch: ForwardBatch,
         precompute_compress_gate: bool = False,
         precompute_head_gate: bool = False,
+        defer_rotate: bool = False,
+        head_gate_side: bool = False,
     ):
+        # defer_rotate: the caller fuses the Hadamard into the quantization (SGLANG_OPT_INDEXER_QPATH_FUSED).
+        # head_gate_side: the head gate runs on compress_gate_stream, off the q chain; the caller joins
+        # that stream before using head_weights (SGLANG_OPT_INDEXER_HEAD_GATE_SIDE).
         gate_score = None
         head_weights = None
         apply_rope = not self.skip_rope and self.rope_head_dim > 0
         if enable_dual_stream:
             current_stream = torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)
-            if precompute_compress_gate:
+            if precompute_compress_gate or head_gate_side:
                 assert self.compress_gate_stream is not None
                 self.compress_gate_stream.wait_stream(current_stream)
+            if precompute_head_gate and head_gate_side:
+                with torch.cuda.stream(self.compress_gate_stream):
+                    head_weights = self._project_and_scale_head_gates(x)
+                    # joined by event: the compress-gate GEMM queued after it stays off the q chain
+                    self._head_gate_event = torch.cuda.Event()
+                    self._head_gate_event.record(self.compress_gate_stream)
 
             with deep_gemm_wrapper.configure_deep_gemm_num_sms(
                 self.half_device_sm_count
@@ -666,9 +811,9 @@ class IndexerKPool(MultiPlatformOp):
                     [self.rope_head_dim, self.head_dim - self.rope_head_dim],
                     dim=-1,
                 )
-            if precompute_head_gate:
+            if precompute_head_gate and not head_gate_side:
                 head_weights = self._project_and_scale_head_gates(x)
-            if not apply_rope:
+            if not apply_rope and not defer_rotate:
                 query = rotate_activation(query)
             with torch.cuda.stream(self.alt_stream):
                 key, _ = self.wk(x)
@@ -703,7 +848,7 @@ class IndexerKPool(MultiPlatformOp):
             query[..., : self.rope_head_dim] = q_rope
             key[..., : self.rope_head_dim] = k_rope
 
-        if apply_rope or not enable_dual_stream:
+        if (apply_rope or not enable_dual_stream) and not defer_rotate:
             query = rotate_activation(query)
 
         return query, key, gate_score, head_weights
@@ -997,6 +1142,123 @@ class IndexerKPool(MultiPlatformOp):
         num_heads = q_fp8.shape[1]
         return arch_major == 9 and num_heads not in (32, 64)
 
+    def _h26_topk_meta(
+        self,
+        forward_batch: ForwardBatch,
+        metadata: BaseIndexerMetadata,
+    ) -> Dict[str, Any]:
+        """The q-independent part of _get_topk_paged (deep_gemm path only), so it can be issued on a side
+        stream ahead of the q chain. Same calls in the same order as _get_topk_paged."""
+        pool = get_token_to_kv_pool()
+        assert pool.index_page_size == 64, "only support page size 64"
+        block_tables = metadata.get_page_table_64()
+        if (
+            forward_batch.forward_mode.is_target_verify()
+            or forward_batch.forward_mode.is_draft_extend_v2()
+        ):
+            seqlens_32 = metadata.get_seqlens_expanded()
+        else:
+            seqlens_32 = metadata.get_seqlens_int32()
+        dec = self._get_kpool_decode_metadata(
+            metadata=metadata,
+            block_tables=block_tables,
+            seqlens_32=seqlens_32,
+            blocksize=64,
+            build_schedule_metadata=True,
+        )
+        page_table_1, topk_offsets, _ = self._kpool_fused_topk_mapping(metadata)
+        return dict(
+            seqlens_32=seqlens_32,
+            dec=dec,
+            page_table_1=page_table_1,
+            topk_offsets=topk_offsets,
+            nn=self._h87_nextn_layout(forward_batch, metadata, dec) if _H87_NEXTN else None,
+        )
+
+    def _h87_nextn_layout(self, forward_batch: ForwardBatch, metadata: BaseIndexerMetadata, dec) -> Optional[tuple]:
+        """(next_n, 2D pooled context lens [B, n], block table [B, n * W] whose row b starts with request b's
+        table, schedule metadata) for SGLANG_OPT_DSA_VERIFY_LOGITS_NEXT_N_LAYOUT / _ONE_PASS, or None when the rows are not B x n."""
+        if not (
+            forward_batch.forward_mode.is_target_verify()
+            or forward_batch.forward_mode.is_draft_extend_v2()
+        ):
+            return None
+        plan = metadata.attn_metadata.kpool_write_plan
+        if plan is None or plan.pool_seqlens_per_q is None:
+            return None
+        next_n = int(plan.num_draft_tokens)
+        pool_seqlens, _, pool_block_tables, _, _ = dec
+        n_real = pool_seqlens.shape[0]
+        if (
+            next_n <= 1
+            or n_real % next_n != 0
+            or pool_block_tables.shape[0] < n_real
+            or not pool_block_tables.is_contiguous()
+            or not pool_seqlens.is_contiguous()
+        ):
+            return None
+        bs = n_real // next_n
+        cl2 = pool_seqlens.view(bs, next_n)
+        bt2 = pool_block_tables[:n_real].view(bs, -1)
+        md2 = deep_gemm.get_paged_mqa_logits_metadata(cl2.clamp(min=1), 64, self.sm_count)
+        return (next_n, cl2, bt2, md2)
+
+    def h143_xmeta_pre(self, forward_batch: ForwardBatch, layer_id: int) -> bool:
+        """SGLANG_OPT_DSA_DRAFT_EXTEND_EARLY_TOPK_METADATA: post _h26_topk_meta for a draft-extend forward from the start of the draft model's
+        forward (meta stream, forked from the current stream). The indexer's H26 branch takes it (xmeta_take);
+        h143_xmeta_join joins it if the branch was not taken. Returns whether it was posted."""
+        if not (
+            _h130.XMETA
+            and forward_batch.forward_mode.is_draft_extend_v2()
+            and self.h26_meta_stream is not None
+            and self.h26_side_stream is not None
+            and self.compress_gate_stream is not None
+            and self.head_dim == 128
+            and self.block_size == 128
+            and _indexer_qpath.enabled()
+            and not _indexer_qpath.BROKEN
+            and self._h26_meta_ok(torch.device("cuda", torch.cuda.current_device()))
+        ):
+            return False
+        metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
+        if metadata is None or getattr(metadata.attn_metadata, "kpool_write_plan", None) is None:
+            return False
+        cur = torch.cuda.current_stream()
+        ms = self.h26_meta_stream
+        if _h130.XMETA_MODE == 2:
+            # XMETA=2: a stream of its own (not the indexer's meta stream), created outside capture
+            ms = getattr(self, "_h143x_stream", None)
+            if ms is None:
+                if torch.cuda.is_current_stream_capturing():
+                    return False
+                ms = self._h143x_stream = torch.cuda.Stream()
+        ms.wait_stream(cur)
+        with torch.cuda.stream(ms):
+            pre = self._h26_topk_meta(forward_batch, metadata)
+            ev = torch.cuda.Event()
+            ev.record(ms)
+        _h130.xmeta_put(metadata, forward_batch, pre, ev)
+        self._h143x_md = metadata
+        if not getattr(self, "_h143x_logged", False):
+            self._h143x_logged = True
+            logger.info("H143 XMETA: draft-extend indexer metadata forked at the draft forward start (layer %s)", layer_id)
+        return True
+
+    def h143_xmeta_join(self, forward_batch: ForwardBatch) -> None:
+        md, self._h143x_md = getattr(self, "_h143x_md", None), None
+        if md is None:
+            return
+        left = _h130.xmeta_take(md, forward_batch)
+        if left is not None:  # not consumed by the indexer: join the meta stream (graph capture needs it)
+            torch.cuda.current_stream().wait_event(left[1])
+
+    def _h26_meta_ok(self, device: torch.device) -> bool:
+        # same predicate as _get_topk_paged's deep_gemm branch (tilelang only on arch 9 off 32/64 heads)
+        if self.paged_mqa_logits_backend.is_aiter() or not is_cuda():
+            return False
+        arch_major, _ = torch.cuda.get_device_capability(device)
+        return not (arch_major == 9 and self.n_heads not in (32, 64))
+
     def _get_topk_paged(
         self,
         forward_batch: ForwardBatch,
@@ -1004,9 +1266,12 @@ class IndexerKPool(MultiPlatformOp):
         q_fp8: torch.Tensor,
         weights: torch.Tensor,
         metadata: BaseIndexerMetadata,
+        pre: Optional[Dict[str, Any]] = None,
     ) -> torch.Tensor:
         if TYPE_CHECKING:
             assert isinstance(get_token_to_kv_pool(), DSATokenToKVPool)
+        if pre is not None:
+            return self._get_topk_paged_pre(layer_id, q_fp8, weights, pre)
 
         pool = get_token_to_kv_pool()
         page_size = pool.index_page_size
@@ -1126,6 +1391,104 @@ class IndexerKPool(MultiPlatformOp):
             out_rows=num_q_padded if num_q_padded != n_real else None,
         )
         return topk_result
+
+    def _get_topk_paged_pre(
+        self,
+        layer_id: int,
+        q_fp8: torch.Tensor,
+        weights: torch.Tensor,
+        pre: Dict[str, Any],
+    ) -> torch.Tensor:
+        """_get_topk_paged's deep_gemm branch with the metadata from _h26_topk_meta."""
+        pool = get_token_to_kv_pool()
+        kv_cache_fp8 = self._get_index_k_read_buffer(pool, layer_id)
+        seqlens_32 = pre["seqlens_32"]
+        assert len(q_fp8.shape) == 3
+        num_q_padded = q_fp8.shape[0]
+        n_real = seqlens_32.shape[0]
+        if n_real < num_q_padded:
+            q_fp8 = q_fp8[:n_real]
+            weights = weights[:n_real]
+        assert len(kv_cache_fp8.shape) == 2
+        kv_cache_fp8 = kv_cache_fp8.view(kv_cache_fp8.shape[0], 64, 1, 132)
+        assert len(weights.shape) == 3
+        weights = weights.squeeze(2)
+        (
+            pool_seqlens,
+            pool_context_lens,
+            pool_block_tables,
+            pool_schedule_metadata,
+            topk_v2_plan,
+        ) = pre["dec"]
+        pool_max_seq_len = pool_block_tables.shape[1] * 64
+        nn = pre.get("nn")
+        q6 = _h87_q6_module() if nn is not None and _H87_NEXTN >= 2 else None
+        if (
+            q6 is not None
+            and q_fp8.shape[0] == nn[1].numel()
+            and q_fp8.is_contiguous()
+            and q6.serves(nn[0], 64)
+        ):
+            next_n, cl2, bt2, md2 = nn
+            logits = None
+            h109 = _h109_module() if cl2.shape[0] == 1 else None
+            if h109 is not None:
+                try:
+                    logits = h109.paged_logits_b1(
+                        q_fp8.view(1, next_n, q_fp8.shape[1], q_fp8.shape[2]),
+                        kv_cache_fp8,
+                        weights,
+                        cl2,
+                        bt2,
+                        pool_max_seq_len,
+                        prewait=_H109_LOGITS >= 2,
+                    )
+                except ValueError:  # inputs outside its build (checked before any launch)
+                    logits = None
+            if logits is None:
+                logits = q6.paged_logits(
+                    q_fp8.view(cl2.shape[0], next_n, q_fp8.shape[1], q_fp8.shape[2]),
+                    kv_cache_fp8,
+                    weights,
+                    cl2,
+                    bt2,
+                    md2,
+                    pool_max_seq_len,
+                )
+        elif nn is not None and q_fp8.shape[0] == nn[1].numel() and q_fp8.is_contiguous():
+            next_n, cl2, bt2, md2 = nn
+            logits = deep_gemm.fp8_paged_mqa_logits(
+                q_fp8.view(cl2.shape[0], next_n, q_fp8.shape[1], q_fp8.shape[2]),
+                kv_cache_fp8,
+                weights,
+                cl2,
+                bt2,
+                md2,
+                pool_max_seq_len,
+                clean_logits=False,
+            )
+        else:
+            logits = deep_gemm.fp8_paged_mqa_logits(
+                q_fp8.unsqueeze(1),
+                kv_cache_fp8,
+                weights,
+                pool_context_lens,
+                pool_block_tables,
+                pool_schedule_metadata,
+                pool_max_seq_len,
+                clean_logits=False,
+            )
+        if _h146_gate.MODE == 2:
+            _h146_gate.mark_logits()
+        return self._topk_from_kpool_logits(
+            logits=logits,
+            pool_lens=pool_seqlens,
+            topk_v2_plan=topk_v2_plan,
+            seq_lens=seqlens_32,
+            page_table=pre["page_table_1"],
+            topk_offsets=pre["topk_offsets"],
+            out_rows=num_q_padded if num_q_padded != n_real else None,
+        )
 
     def _kpool_topk_by_row_chunks(
         self,
@@ -1607,7 +1970,45 @@ class IndexerKPool(MultiPlatformOp):
         plan = metadata.attn_metadata.kpool_write_plan
         assert plan is not None, "DSA kpool target_verify requires kpool_write_plan"
         num_draft_tokens = plan.num_draft_tokens
+        h89_st, self._h89_live = self._h89_live, None
 
+        if (
+            self.h26_side_stream is not None
+            and enable_dual_stream
+            and return_indices
+            and self.compress_gate_stream is not None
+            and _indexer_qpath.enabled()
+            and not _indexer_qpath.BROKEN
+            and self.head_dim == 128
+            and self.block_size == 128
+            and not (not self.skip_rope and self.rope_head_dim > 0)
+            and q_lora.dim() == 2
+            and q_lora.shape[0] * self.n_heads <= _indexer_qpath.MAX_ROWS
+            and self._h26_meta_ok(x.device)
+        ):
+            return self._forward_cuda_target_verify_h26(
+                x, q_lora, forward_batch, layer_id, metadata, plan, h89_st
+            )
+        if h89_st is not None:
+            # q_lora was normed on alt_stream for the H89 IQ_NORM path, which is not taken
+            torch.cuda.current_stream().wait_event(h89_st[3])
+
+        fuse_qpath = (
+            return_indices
+            and _indexer_qpath.enabled()
+            and is_cuda()
+            and self.head_dim == 128
+            and self.block_size == 128
+            and not (not self.skip_rope and self.rope_head_dim > 0)
+            and q_lora.dim() == 2
+            and q_lora.shape[0] * self.n_heads <= _indexer_qpath.MAX_ROWS
+        )
+        head_gate_side = (
+            enable_dual_stream
+            and return_indices
+            and self.compress_gate_stream is not None
+            and _HEAD_GATE_SIDE
+        )
         query, key, gate_score_maybe, head_weights = self._get_q_k_bf16(
             q_lora,
             x,
@@ -1618,7 +2019,34 @@ class IndexerKPool(MultiPlatformOp):
                 enable_dual_stream and self.compress_gate_stream is not None
             ),
             precompute_head_gate=enable_dual_stream and return_indices,
+            defer_rotate=fuse_qpath,
+            head_gate_side=head_gate_side,
         )
+
+        def _quant_and_gate():
+            if head_gate_side:
+                torch.cuda.current_stream().wait_event(self._head_gate_event)
+            if fuse_qpath and not _indexer_qpath.BROKEN:
+                hw = head_weights
+                if hw is None:
+                    hw = self._project_and_scale_head_gates(x)
+                try:
+                    q_fp8_, _, weights_ = _indexer_qpath.fused_indexer_qpath(
+                        query.contiguous(),
+                        hw,
+                        self.softmax_scale,
+                        self.scale_fmt is not None,
+                    )
+                    return q_fp8_, weights_
+                except Exception as e:  # compile failure at the first (eager) call
+                    if get_is_capture_mode():
+                        raise
+                    _indexer_qpath.BROKEN = True
+                    logger.warning("SGLANG_OPT_INDEXER_QPATH_FUSED disabled: %r", e)
+            # the Hadamard was deferred when fuse_qpath; a new name keeps `query` a closure read
+            q = rotate_activation(query) if fuse_qpath else query
+            q_fp8_, q_scale_ = act_quant(q, self.block_size, self.scale_fmt)
+            return q_fp8_, self._resolve_head_gate_weights(x, q_scale_, head_weights)
 
         pool = get_token_to_kv_pool()
         tail_k_buf, tail_score_buf = pool.get_compress_tail_buffers(layer_id)
@@ -1660,20 +2088,269 @@ class IndexerKPool(MultiPlatformOp):
                 assert self.compress_gate_stream is not None
                 self.alt_stream.wait_stream(self.compress_gate_stream)
             if return_indices:
-                q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
-                weights = self._resolve_head_gate_weights(x, q_scale, head_weights)
+                q_fp8, weights = _quant_and_gate()
             with torch.cuda.stream(self.alt_stream):
                 _compress_write()
             current_stream.wait_stream(self.alt_stream)
         else:
             _compress_write()
             if return_indices:
-                q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
-                weights = self._resolve_head_gate_weights(x, q_scale, head_weights)
+                q_fp8, weights = _quant_and_gate()
 
         if not return_indices:
             return None
         return self._get_topk_paged(forward_batch, layer_id, q_fp8, weights, metadata)
+
+    def h26_prelaunch(self, x: torch.Tensor) -> None:
+        """SGLANG_OPT_DSA_INDEXER_PRELAUNCH: fork the x-only indexer ops from the layer input (before fused_a).
+        Consumed by _forward_cuda_target_verify_h26; h26_join() joins them if another path ran."""
+        if not _H26_PRELAUNCH or self.h26_side_stream is None or self.compress_gate_stream is None:
+            return
+        if x.dim() != 2 or x.shape[0] > _indexer_head_gate.MAX_M:
+            return
+        cur = torch.cuda.current_stream()
+        side, gate = self.h26_side_stream, self.compress_gate_stream
+        side.wait_stream(cur)
+        gate.wait_stream(cur)
+        pre = {}
+        if _h89_iq.enabled():
+            # H89 IQ computes the head gate inside the q-path kernel
+            pre["head_weights"], pre["ev_hg"] = None, None
+        else:
+            with torch.cuda.stream(side):
+                pre["head_weights"] = self._project_and_scale_head_gates(x)
+                ev = torch.cuda.Event()
+                ev.record(side)
+                pre["ev_hg"] = ev
+        wkg = self._h89_kg_weight(x) if self.h26_k_stream is not None else None
+        if wkg is None:
+            with torch.cuda.stream(gate):
+                pre["gate_score"] = F.linear(x, self.index_kpool_compress_gate)
+        if wkg is not None:
+            pre["h130_kg_on_k"] = True
+        if wkg is not None and _h130.KAFTER:
+            # H130 KAFTER: the k chain is forked after fused_a, in _forward_cuda_target_verify_h26
+            pre["h130_wkg"] = wkg
+        elif self.h26_k_stream is not None:
+            ks = self.h26_k_stream
+            ks.wait_stream(cur)
+            with torch.cuda.stream(ks):
+                if wkg is not None:
+                    # H89 KG: one GEMM for [wk; compress gate]
+                    y = _h89_kg_linear(x, wkg)
+                    pre["key"] = self.k_norm(y[:, : self.head_dim])
+                    pre["gate_score"] = y[:, self.head_dim :]
+                else:
+                    key, _ = self.wk(x)
+                    pre["key"] = self.k_norm(key)
+        pre["x"] = x
+        self._h26_pre = pre
+
+    def _h89_kg_weight(self, x):
+        if not _h89_iq.kg_enabled() or x.dim() != 2 or x.dtype != torch.bfloat16 or not x.is_contiguous():
+            return None
+        w = self._h89_wkg
+        if w is None:
+            wk = self.wk.weight
+            g = self.index_kpool_compress_gate
+            if not (wk.dtype == torch.bfloat16 and g.dtype == torch.bfloat16 and wk.shape == g.shape):
+                return None
+            if torch.cuda.is_current_stream_capturing():
+                return None  # built on the first eager (warmup) call, never inside a capture
+            w = torch.cat([wk.data, g.data], 0).contiguous()
+            self._h89_wkg = w
+        return w
+
+    def h26_join(self) -> None:
+        if self._h26_pre is None:
+            return
+        cur = torch.cuda.current_stream()
+        cur.wait_stream(self.h26_side_stream)
+        cur.wait_stream(self.compress_gate_stream)
+        if self.h26_k_stream is not None:
+            cur.wait_stream(self.h26_k_stream)
+        self._h26_pre = None
+
+    def _forward_cuda_target_verify_h26(
+        self,
+        x: torch.Tensor,
+        q_lora: torch.Tensor,
+        forward_batch: ForwardBatch,
+        layer_id: int,
+        metadata: BaseIndexerMetadata,
+        plan,
+        h89_st=None,
+    ) -> torch.Tensor:
+        """SGLANG_OPT_DSA_INDEXER_STREAM_SCHED: the captured verify / draft-extend indexer of
+        _forward_cuda_target_verify (dual stream, fused q path, no rope) with only the true data edges:
+
+          main:  wq_b -> [wait head gate] -> fused q path -> [wait k-pool write, meta] -> logits -> top-k
+          side:  head gate
+          meta:  paged-MQA / top-k metadata (pooled page table, DeepGEMM schedule)
+          gate:  compress-gate GEMM
+          alt:   wk -> k_norm -> [wait compress gate] -> k-pool tail write + compress
+
+        The kernels and their inputs are the ones of the default path, so the result is bit-exact."""
+        from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
+            kpool_write_tail_and_maybe_compress,
+        )
+
+        num_draft_tokens = plan.num_draft_tokens
+        cur = torch.cuda.current_stream()
+        side, gate, alt = self.h26_side_stream, self.compress_gate_stream, self.alt_stream
+        meta_s = self.h26_meta_stream
+        pre_x = self._h26_pre
+        self._h26_pre = None
+        if pre_x is not None and pre_x["x"] is not x:
+            # not the tensor the prelaunch used: join it and run the normal schedule
+            cur.wait_stream(side)
+            cur.wait_stream(gate)
+            if self.h26_k_stream is not None:
+                cur.wait_stream(self.h26_k_stream)
+            pre_x = None
+        if pre_x is None:
+            side.wait_stream(cur)
+            gate.wait_stream(cur)
+        kstream = alt
+        if pre_x is not None and ("key" in pre_x or "h130_wkg" in pre_x):
+            kstream = self.h26_k_stream
+        else:
+            alt.wait_stream(cur)
+        meta_s.wait_stream(cur)
+
+        h130_ev_fa = None
+        if pre_x is not None and "h130_wkg" in pre_x:
+            h130_ev_fa = torch.cuda.Event()
+            h130_ev_fa.record(cur)
+        # wq_b heads the critical q chain: captured first, it keeps the main lane in the graph
+        use_iq = _h89_iq.usable(self, x, q_lora) and (pre_x is None or pre_x["head_weights"] is None)
+        if use_iq and h89_st is not None and _h89_iq.usable(self, x, h89_st[0]):
+            # H89 IQ_NORM: from the raw q_a (q_a_layernorm in-kernel); q_lora (normed on alt) is not read here
+            q_fp8, _, weights = _h89_iq.iq(self, x, h89_st[0], qn_w=h89_st[1], qn_eps=h89_st[2])
+        elif use_iq:
+            # H89 IQ: wq_b + head gate + fused q path in one launch (no side-stream head gate, no join)
+            if h89_st is not None:
+                cur.wait_event(h89_st[3])
+            q_fp8, _, weights = _h89_iq.iq(self, x, q_lora)
+        else:
+            if h89_st is not None:
+                cur.wait_event(h89_st[3])
+            with deep_gemm_wrapper.configure_deep_gemm_num_sms(self.half_device_sm_count):
+                query, _ = self.wq_b(q_lora)
+                query = rearrange(query, "l (h d) -> l h d", d=self.head_dim)
+        if pre_x is not None and "h130_wkg" in pre_x:
+            # H130 KAFTER: the KG GEMM -> k LayerNorm chain, ordered after fused_a (ev_fa) and captured after the IQ
+            # launch, so the IQ kernel is placed first and the GEMM does not share the SMs with fused_a.
+            ks = self.h26_k_stream
+            ks.wait_event(h130_ev_fa)
+            with torch.cuda.stream(ks):
+                y = None
+                if _h130.KAFTER_MODE == 2:
+                    from sglang.srt.layers.quantization import unquant as _uq
+
+                    y = _uq.h130_splitk(x, pre_x["h130_wkg"], _h130.KG_STAGES)
+                if y is None:
+                    y = _h89_kg_linear(x, pre_x["h130_wkg"])
+                pre_x["key"] = self.k_norm(y[:, : self.head_dim])
+                pre_x["gate_score"] = y[:, self.head_dim :]
+            kstream = ks
+        if _H26_ABSORB_AFTER_WQB and kstream is not alt:
+            # alt (free of the k chain when it is prelaunched) carries the absorb chain captured after the
+            # indexer: hold it until wq_b is done, so q_b does not share the SMs with wq_b
+            ev_wqb = torch.cuda.Event()
+            ev_wqb.record(cur)
+            alt.wait_event(ev_wqb)
+
+        if pre_x is not None:
+            head_weights, ev_hg, gate_score = pre_x["head_weights"], pre_x["ev_hg"], pre_x["gate_score"]
+            if head_weights is None and not use_iq:
+                # prelaunch skipped the head gate for IQ but IQ cannot run on this input
+                with torch.cuda.stream(side):
+                    head_weights = self._project_and_scale_head_gates(x)
+                    ev_hg = torch.cuda.Event()
+                    ev_hg.record(side)
+        elif use_iq:
+            head_weights, ev_hg = None, None
+            with torch.cuda.stream(gate):
+                gate_score = F.linear(x, self.index_kpool_compress_gate)
+        else:
+            with torch.cuda.stream(side):
+                head_weights = self._project_and_scale_head_gates(x)
+                ev_hg = torch.cuda.Event()
+                ev_hg.record(side)
+
+            with torch.cuda.stream(gate):
+                gate_score = F.linear(x, self.index_kpool_compress_gate)
+
+        pool = get_token_to_kv_pool()
+        tail_k_buf, tail_score_buf = pool.get_compress_tail_buffers(layer_id)
+        buf = pool.get_index_k_with_scale_buffer(layer_id=layer_id)
+        with torch.cuda.stream(kstream):
+            if kstream is alt:
+                key, _ = self.wk(x)
+                key = self.k_norm(key)
+            else:
+                key = pre_x["key"]
+            if not (_h130.KPOOL and pre_x is not None and pre_x.get("h130_kg_on_k")):
+                # (with KG the gate score comes from the k stream itself: the gate stream holds no work)
+                kstream.wait_stream(gate)
+            num_write_tokens = plan.req.shape[0] * num_draft_tokens
+            kpool_write_tail_and_maybe_compress(
+                pool=pool,
+                buf=buf,
+                key=key[:num_write_tokens],
+                score=gate_score[:num_write_tokens],
+                tail_k=tail_k_buf,
+                tail_score=tail_score_buf,
+                ape=self.index_kpool_compress_ape,
+                req_pool_indices=plan.req,
+                write_start=plan.write_start,
+                tail_logical_start=plan.tail_logical_start,
+                write_loc=plan.write_loc,
+                out_cache_loc=forward_batch.out_cache_loc[:num_write_tokens],
+                num_draft_tokens=num_draft_tokens,
+                round_scale=self.scale_fmt is not None,
+                effective_n_per_batch=plan.effective_n_per_batch,
+            )
+
+        h130_meta = _h130.xmeta_take(metadata, forward_batch) if _h130.XMETA else None
+        if h130_meta is not None and _h130.XMETA_MODE == 2 and not torch.cuda.is_current_stream_capturing():
+            _h130.xmeta_record_stream(h130_meta[0], cur)
+        if h130_meta is not None and _h130.XMETA_CHECK and not torch.cuda.is_current_stream_capturing():
+            cur.wait_event(h130_meta[1])
+            _h130.xmeta_check(h130_meta[0], self._h26_topk_meta(forward_batch, metadata))
+        if h130_meta is None:
+            h130_meta = _h130.meta_get(metadata, forward_batch, layer_id)
+        if h130_meta is not None:
+            # H130 META: built by an earlier DSA layer of this forward (layer-independent inputs)
+            pre, h130_meta_ev = h130_meta
+        else:
+            h130_meta_ev = None
+            with torch.cuda.stream(meta_s):
+                pre = self._h26_topk_meta(forward_batch, metadata)
+                if _h130.META:
+                    ev = torch.cuda.Event()
+                    ev.record(meta_s)
+                    _h130.meta_put(metadata, forward_batch, layer_id, pre, ev)
+
+        if not use_iq:
+            cur.wait_event(ev_hg)
+            q_fp8, _, weights = _indexer_qpath.fused_indexer_qpath(
+                query.contiguous(),
+                head_weights,
+                self.softmax_scale,
+                self.scale_fmt is not None,
+            )
+        cur.wait_stream(kstream)
+        cur.wait_stream(side)
+        cur.wait_stream(gate)
+        if h130_meta_ev is not None:
+            cur.wait_event(h130_meta_ev)
+        else:
+            cur.wait_stream(meta_s)
+        return self._get_topk_paged(
+            forward_batch, layer_id, q_fp8, weights, metadata, pre=pre
+        )
 
     def forward_cuda(
         self,
@@ -1685,6 +2362,7 @@ class IndexerKPool(MultiPlatformOp):
         return_indices: bool = True,
         use_cuda_graph: bool = True,
     ) -> Optional[torch.Tensor]:
+        self._h89_live, self._h89_qraw = self._h89_qraw, None
         if (
             use_cuda_graph
             and is_in_breakable_cuda_graph()
@@ -1785,6 +2463,9 @@ class IndexerKPool(MultiPlatformOp):
                 return_indices=return_indices,
             )
 
+        if self._h89_live is not None:
+            torch.cuda.current_stream().wait_event(self._h89_live[3])
+            self._h89_live = None
         skip_logits_computation = False
         if forward_batch.forward_mode.is_extend_without_speculative():
             if forward_batch.seq_lens_cpu is not None:

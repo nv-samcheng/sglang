@@ -43,6 +43,7 @@ from sglang.srt.model_executor.runner_backend_utils import (
 from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
+    get_forward,
     get_parallel,
     get_spec,
 )
@@ -416,6 +417,17 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
         return is_bs_supported
 
+    def captures_argmax_partials(self) -> bool:
+        """H77 (SGLANG_OPT_DRAFT_EXTEND_GRAPH_TOP1_PROPOSAL): capture the draft extend under the
+        worker's draft_argmax_only, as its eager path already runs, so the graph
+        returns all-reduced vocab-shard argmax partials (the draft decode steps'
+        exchange) instead of all-gathering the full logits; the worker's
+        stock_extend_tokens finalizes them. Same decision on every rank."""
+        return bool(
+            envs.SGLANG_OPT_DRAFT_EXTEND_GRAPH_TOP1_PROPOSAL.get()
+            and getattr(self.eagle_worker, "draft_extend_argmax_only", False)
+        )
+
     def _run_capture_tail_hooks(self, out, forward_batch, num_tokens: int) -> None:
         """The model runner's capture tail hooks, after the draft-extend forward of a
         captured batch size (under the runner's own attention backend)."""
@@ -529,15 +541,22 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 :num_tokens
             ]
 
+        argmax_only = self.captures_argmax_partials()
+
         def run_stock():
             output_cache_loc_backup = forward_batch.out_cache_loc
             hidden_states_backup = forward_batch.spec_info.hidden_states
 
-            ret = self.model_runner.model.forward(
-                forward_batch.input_ids,
-                forward_batch.positions,
-                forward_batch,
-            )
+            with (
+                get_forward().scoped(draft_argmax_only=True)
+                if argmax_only
+                else contextlib.nullcontext()
+            ):
+                ret = self.model_runner.model.forward(
+                    forward_batch.input_ids,
+                    forward_batch.positions,
+                    forward_batch,
+                )
 
             forward_batch.out_cache_loc = output_cache_loc_backup
             forward_batch.spec_info.hidden_states = hidden_states_backup
@@ -680,12 +699,37 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             copy_dsts=copy_dsts,
             copy_srcs=copy_srcs,
         )
-        _grouped_foreach_copy_(copy_dsts, copy_srcs)
+        from sglang.srt.speculative import h88_glue
+
+        h88_hidden = False
+        if (
+            h88_glue.de_copy()
+            and buffers.hidden_states is not None
+            and forward_batch.spec_info.hidden_states is not None
+            and forward_batch.spec_info.hidden_states.shape[1]
+            == buffers.hidden_states.shape[1]
+            and forward_batch.spec_info.hidden_states.numel() <= 65536
+            and copy_dsts
+            and copy_dsts[0].is_cuda
+        ):
+            # H88 DE_COPY: at small batch the hidden-state rows join the grouped small copy
+            # (one launch for every field instead of the foreach copy plus a memcpy node).
+            from sglang.kernels.ops.memory.small_copy import try_small_copy
+
+            h88_hidden = try_small_copy(
+                copy_dsts + [buffers.hidden_states[:num_tokens]],
+                copy_srcs + [forward_batch.spec_info.hidden_states],
+                max_numel=65536,
+                pdl_kwargs=h88_glue.pdl_kwargs(),
+            )
+        if not h88_hidden:
+            _grouped_foreach_copy_(copy_dsts, copy_srcs)
 
         # hidden_states is large + contiguous: copy_() uses the cudaMemcpyAsync
         # DMA engine; foreach would force the ~3x slower compute-kernel copy.
         if (
-            buffers.hidden_states is not None
+            not h88_hidden
+            and buffers.hidden_states is not None
             and forward_batch.spec_info.hidden_states is not None
             and forward_batch.spec_info.hidden_states.shape[1]
             == buffers.hidden_states.shape[1]
@@ -784,6 +828,12 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 None
                 if out.next_token_logits is None
                 else out.next_token_logits[:raw_bs]
+            ),
+            # H77: set (logits None) when the graph ran under draft_argmax_only
+            next_token_argmax_partials=(
+                None
+                if getattr(out, "next_token_argmax_partials", None) is None
+                else out.next_token_argmax_partials[:raw_bs]
             ),
             # The unchanged megakernel batch consumes the graph-owned rows before
             # replay; every other path detaches the recurrent state from that buffer.

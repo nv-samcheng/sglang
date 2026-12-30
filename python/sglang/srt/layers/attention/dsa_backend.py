@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -44,6 +45,7 @@ from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
 from sglang.kernels.ops.attention.dsa.metadata import gather_physical_token_table
 from sglang.kernels.ops.attention.dsa.transform_index import (
     prepare_trtllm_nope_sparse_metadata,
+    pad_trtllm_nope_sparse_page_table,
     transform_index_page_table_decode,
     transform_index_page_table_prefill,
 )
@@ -88,6 +90,7 @@ from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
     init_dcp_topk_merge,
 )
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
+from sglang.srt.layers.attention.dsa import h67_smla as _h67_smla
 from sglang.srt.layers.attention.dsa.dsa_metadata_manager import (
     DSAMetadataManagementMixin,
 )
@@ -590,6 +593,57 @@ def _validate_triton_sparse_mla_backend(
             )
 
 
+# SGLANG_OPT_DSA_NOPE_PT_FUSED=1: the trtllm no-RoPE route pads the top-k page table to a multiple
+# of 4 and builds its per-row lengths in one Triton launch (pad_trtllm_nope_sparse_page_table).
+_DSA_NOPE_PT_FUSED = os.environ.get("SGLANG_OPT_DSA_NOPE_PT_FUSED", "0").strip() not in (
+    "",
+    "0",
+)
+
+
+_H26_PT_LOGGED = [False]
+
+# H124 (SGLANG_OPT_DSA_DRAFT_PAD_PAGE_TABLE_REUSE=1): inside one MTP draft-decode round (IndexTopKShareState.mtp_iteration) every step
+# reads the same seeded top-k tensor, so pad_trtllm_nope_sparse_page_table's output (a pure function of that tensor) is
+# the same at every step: the first step's (table, lengths) are reused by the later steps. Keyed by the input's storage,
+# version, shape and strides and by the round, so any change (another tensor, an in-place write) recomputes.
+_H124_PAD_REUSE = os.environ.get("SGLANG_OPT_DSA_DRAFT_PAD_PAGE_TABLE_REUSE", "0").strip() not in ("", "0")
+_H124_PAD = {"round": None, "key": None, "val": None, "hits": 0, "logged": False}
+
+
+def h124_pad_round(token) -> None:
+    """Open (token) or close (None) an MTP draft-decode round for the pad reuse."""
+    _H124_PAD["round"] = token
+    _H124_PAD["key"] = None
+    _H124_PAD["val"] = None
+
+
+def _h124_padded_page_table(page_table_1: torch.Tensor, sparse_mla_top_k: int, forward_batch):
+    rnd = _H124_PAD["round"]
+    if rnd is None or not forward_batch.forward_mode.is_decode():
+        return pad_trtllm_nope_sparse_page_table(page_table_1, sparse_mla_top_k)
+    key = (
+        rnd,
+        page_table_1.untyped_storage().data_ptr(),
+        page_table_1.storage_offset(),
+        page_table_1._version,
+        tuple(page_table_1.shape),
+        tuple(page_table_1.stride()),
+        sparse_mla_top_k,
+    )
+    if _H124_PAD["key"] == key:
+        _H124_PAD["hits"] += 1
+        if not _H124_PAD["logged"]:
+            _H124_PAD["logged"] = True
+            logger.info("H124 pad reuse: a draft-decode step reuses the round's padded top-k table")
+        return _H124_PAD["val"]
+    val = pad_trtllm_nope_sparse_page_table(page_table_1, sparse_mla_top_k)
+    _H124_PAD["key"] = key
+    _H124_PAD["val"] = val
+    return val
+_H26_FMHA_ONE_ROW_SMS = int(os.environ.get("SGLANG_OPT_DSA_FMHA_ONE_ROW_SMS", "0") or 0)
+
+
 def _padded_sparse_top_k(top_k: int) -> int:
     """The top-k width the raw-FP8 sparse MLA kernels read: a multiple of 4."""
     return (top_k + 3) // 4 * 4
@@ -884,6 +938,11 @@ class DeepseekSparseAttnBackend(
         self.dsa_fp4_index_k = get_exec().kernel.enable_dsa_fp4_indexer
         self.dsa_index_kpool = get_dsa_index_kpool(hf_config)
         self.physical_page_size = model_runner.page_size // self.dsa_index_kpool
+        # H77 (SGLANG_OPT_DSA_CHAIN_VERIFY_TREE, from #57324's DSA_CHAIN_VERIFY_TREE).
+        self._h77_is_draft = model_runner.is_draft_worker
+        self._h77_skip_prefill = skip_prefill
+        self._h77_context_len = model_runner.model_config.context_len
+        self._h77_verify_mask = None
         self.dsa_shards_index_k = dsa_shards_index_k()
         if model_runner.is_draft_worker and not dsa_draft_shards_under_dcp(
             model_runner.model_config.hf_config, get_parallel().attn_dcp_size
@@ -2320,6 +2379,33 @@ class DeepseekSparseAttnBackend(
         # Sized by query rows, not requests: target verify captures
         # speculative_num_draft_tokens rows per request.
         self._ensure_multi_ctas_kv_counter_capacity(max(max_bs, max_num_tokens))
+        self._h77_verify_mask = self._h77_unread_verify_mask(max_bs)
+
+    def _h77_unread_verify_mask(self, max_bs: int):
+        """H77 (SGLANG_OPT_DSA_CHAIN_VERIFY_TREE, port of #57324 DSA_CHAIN_VERIFY_TREE): a
+        QLEN_ONLY verify mask the DSA verify never reads (sparse MLA and the indexer mask
+        the verify rows by position; KDA is causal per row), so a topk-1 chain builds its
+        verify inputs with the one-launch build_chain_tree instead of the FULL_MASK
+        cat + fills + build_tree_kernel_efficient over a bs x context mask."""
+        if not envs.SGLANG_OPT_DSA_CHAIN_VERIFY_TREE.get():
+            return None
+        if (get_spec().speculative_eagle_topk or 0) > 1:
+            return None
+        from sglang.srt.layers.attention.verify_mask import maybe_create_verify_mask
+
+        return maybe_create_verify_mask(
+            is_draft_runner=self._h77_is_draft,
+            skip_prefill=self._h77_skip_prefill,
+            max_bs=max_bs,
+            max_kv_len=self._h77_context_len,
+            num_draft_tokens=get_spec().speculative_num_draft_tokens,
+            device=self.device,
+            is_read=False,
+        )
+
+    @property
+    def verify_mask(self):
+        return getattr(self, "_h77_verify_mask", None)
 
     def _multi_ctas_kv_counter_for(self, num_query_rows: int) -> Optional[torch.Tensor]:
         # A prefill batch wider than TRTLLM_MLA_MAX_BATCH_SIZE takes a temporary;
@@ -2525,6 +2611,13 @@ class DeepseekSparseAttnBackend(
         """
         if bs not in self.decode_cuda_graph_metadata:
             self._build_forward_metadata_cuda_graph(bs, seq_lens, forward_mode)
+            return
+
+        from sglang.srt.speculative import h53_glue
+
+        if h53_glue.ENABLED and h53_glue.stage_meta_apply(
+            self, bs, req_pool_indices, seq_lens, forward_mode, spec_info
+        ):
             return
 
         metadata: DSAMetadata = self.decode_cuda_graph_metadata[bs]
@@ -2835,6 +2928,10 @@ class DeepseekSparseAttnBackend(
             )
 
         self.forward_metadata = metadata
+        if h53_glue.CHECK:
+            h53_glue.stage_meta_apply_check(
+                self, bs, req_pool_indices, seq_lens, forward_mode, spec_info
+            )
 
     def init_forward_metadata_replay_cuda_graph_from_precomputed(
         self,
@@ -4957,6 +5054,16 @@ class DeepseekSparseAttnBackend(
             if k is not None:
                 k, k_rope = k.squeeze(1), k_rope.squeeze(1)
             merge_query = False
+        elif (
+            self.kv_cache_dtype == torch.float8_e4m3fn
+            and q.dtype == torch.float8_e4m3fn
+            and not save_kv_cache
+            and cos_sin_cache is None
+            and self.qk_rope_head_dim == 0
+        ):
+            # SGLANG_OPT_DSA_QFP8_ON_ALT: the no-RoPE absorbed q was cast to FP8 on alt_stream
+            # under the indexer and the KV row was already written there; nothing to quantize.
+            merge_query = False
         elif self.kv_cache_dtype == torch.float8_e4m3fn:
             # For FP8 path, we quantize the query and rope parts and merge them into a single tensor
             # Note: rope application in deepseek_v2.py:forward_absorb_prepare is skipped for FP8 decode path of this trtllm_mla backend
@@ -5106,9 +5213,47 @@ class DeepseekSparseAttnBackend(
                 topk_indices=topk_indices,
                 page_size=1,
             )
-        page_table_1, sparse_mla_top_k = self._pad_trtllm_sparse_page_table(
-            page_table_1
-        )
+        sparse_mla_top_k_lens = None
+        h26_pt = getattr(page_table_1, "_h26_pt", None)
+        if (
+            h26_pt is not None
+            and _DSA_NOPE_PT_FUSED
+            and self.qk_rope_head_dim == 0
+            and not dcp_partial
+            and not replicated_dcp
+            and not row_plan.q_pad_rows
+            and h26_pt[0].shape[0] == page_table_1.shape[0]
+            and h26_pt[0].shape[1] == _padded_sparse_top_k(page_table_1.shape[1])
+        ):
+            # SGLANG_OPT_DSA_TOPK_PADDED_PAGE_TABLE: the top-k already wrote this padded table and its lengths.
+            sparse_mla_top_k = h26_pt[0].shape[1]
+            page_table_1, sparse_mla_top_k_lens = h26_pt
+            if not _H26_PT_LOGGED[0]:
+                _H26_PT_LOGGED[0] = True
+                logger.info("H26 topk pad fused: in use")
+        elif (
+            _DSA_NOPE_PT_FUSED
+            and self.qk_rope_head_dim == 0
+            and not dcp_partial
+            and not replicated_dcp
+            and page_table_1.dtype == torch.int32
+            and page_table_1.stride(-1) == 1
+        ):
+            # SGLANG_OPT_DSA_NOPE_PT_FUSED: pad + nope sparse metadata in one launch
+            # (replaces Fill + Cat + prepare_trtllm_nope_sparse_metadata).
+            sparse_mla_top_k = _padded_sparse_top_k(page_table_1.shape[1])
+            if _H124_PAD_REUSE:
+                page_table_1, sparse_mla_top_k_lens = _h124_padded_page_table(
+                    page_table_1, sparse_mla_top_k, forward_batch
+                )
+            else:
+                page_table_1, sparse_mla_top_k_lens = pad_trtllm_nope_sparse_page_table(
+                    page_table_1, sparse_mla_top_k
+                )
+        else:
+            page_table_1, sparse_mla_top_k = self._pad_trtllm_sparse_page_table(
+                page_table_1
+            )
         if dcp_partial:
             # The sharded indexer already returns this rank's compacted slots and
             # their counts; remapping them as global slots selects the wrong KV.
@@ -5126,8 +5271,7 @@ class DeepseekSparseAttnBackend(
                 dcp_size=self.attn_dcp_size,
                 dcp_rank=self.attn_dcp_rank,
             )
-        sparse_mla_top_k_lens = None
-        if self.qk_rope_head_dim == 0:
+        if self.qk_rope_head_dim == 0 and sparse_mla_top_k_lens is None:
             sparse_mla_top_k_lens = prepare_trtllm_nope_sparse_metadata(page_table_1)
 
         q_scale = 1.0
@@ -5212,12 +5356,45 @@ class DeepseekSparseAttnBackend(
                 )
             return _restore_live_rows(out, row_plan), lse
 
-        out = flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
-            query=q,
-            block_tables=block_tables,
-            seq_lens=seq_lens,
-            **attention_kwargs,
-        )
+        if _h67_smla.ENABLED and not row_plan.meta_pad_rows and _h67_smla.eligible(
+            q_all,
+            kv,
+            page_table_1,
+            sparse_mla_top_k_lens,
+            self.kv_cache_dim,
+            num_heads,
+            kernel_heads,
+            self.qk_rope_head_dim,
+        ):
+            # SGLANG_OPT_DSA_FUSED_SPARSE_MLA: H67 sparse MLA core (trtllm-gen's FP8 P reproduced; dsa/h67_smla.py).
+            out = _h67_smla.forward(
+                q_all, kv, page_table_1, sparse_mla_top_k_lens, bmm1_scale
+            )
+            return _restore_live_rows(out, row_plan)
+        if _H26_FMHA_ONE_ROW_SMS > 0 and batch_size == 1:
+            # SGLANG_OPT_DSA_FMHA_ONE_ROW_SMS: a one-row sparse decode (the draft's decode steps at B=1) is
+            # launched as if the GPU had this many SMs; at 16 heads 120 runs 1.4 us faster than 152 with a
+            # bit-identical output (kb-h26 bench_fmha); the launcher reads the count at call time.
+            import flashinfer.mla._core as _fi_mla_core
+
+            _orig_sms = _fi_mla_core.get_device_sm_count
+            _fi_mla_core.get_device_sm_count = lambda _d: _H26_FMHA_ONE_ROW_SMS
+            try:
+                out = flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
+                    query=q,
+                    block_tables=block_tables,
+                    seq_lens=seq_lens,
+                    **attention_kwargs,
+                )
+            finally:
+                _fi_mla_core.get_device_sm_count = _orig_sms
+        else:
+            out = flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
+                query=q,
+                block_tables=block_tables,
+                seq_lens=seq_lens,
+                **attention_kwargs,
+            )
         if kernel_heads != layer.tp_q_head_num:
             out = out[..., : layer.tp_q_head_num, :].contiguous()
         return _restore_live_rows(out, row_plan)
@@ -5539,6 +5716,13 @@ class DeepseekSparseAttnMultiStepBackend:
                     backend.init_kernel_metadata(inner_fb)
 
     def _init_forward_metadata_replay(self, forward_batch: ForwardBatch) -> None:
+        from sglang.srt.speculative import h53_glue
+
+        if h53_glue.ENABLED and h53_glue.stage_meta_decode_multi(self, forward_batch):
+            return
+        self._h53_stock_replay(forward_batch)
+
+    def _h53_stock_replay(self, forward_batch: ForwardBatch) -> None:
         bs = forward_batch.batch_size
         # Chain steps have different KV lengths and cannot share replay metadata.
         if self.attn_backends[0].draft_decode_len:
@@ -5571,6 +5755,16 @@ class DeepseekSparseAttnMultiStepBackend:
             first.init_forward_metadata_replay_cuda_graph_from_precomputed(
                 bs=bs, precomputed=precomputed, forward_mode=ForwardMode.DECODE
             )
+            from sglang.srt.speculative import h27_glue
+
+            if h27_glue.fused_sibling_copy(
+                first,
+                self.attn_backends[1 : self.speculative_num_steps - 1],
+                bs,
+                precomputed,
+                ForwardMode.DECODE,
+            ):
+                return
             for backend in self.attn_backends[1 : self.speculative_num_steps - 1]:
                 backend._copy_replay_metadata_from_sibling(
                     src_backend=first,
@@ -5689,6 +5883,22 @@ class DeepseekSparseAttnMultiStepBackend:
                         metadata, precomputed, ForwardMode.DECODE
                     )
                     backend.forward_metadata = metadata
+                if (
+                    envs.SGLANG_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.get()
+                    and getattr(forward_batch.spec_info, "dsa_topk_indices", None)
+                    is None
+                    and is_cuda()
+                ):
+                    first_backend = self.attn_backends[0]
+                    seqlens_2d = first_backend._dcp_local_ctx_lens(
+                        _to_2d_context_lens(metadata0.cache_seqlens_int32, bs)
+                    )
+                    first_backend._refresh_paged_mqa_schedule_metadata(
+                        metadata0, seqlens_2d
+                    )
+                    first_backend._refresh_topk_v2_plan(metadata0)
+                    if metadata0.paged_mqa_ctx_lens_2d is not None:
+                        metadata0.paged_mqa_ctx_lens_2d.copy_(seqlens_2d)
 
                 # Copy remaining backends one by one (if > 3 backends)
                 for i in range(3, self.speculative_num_steps - 1):

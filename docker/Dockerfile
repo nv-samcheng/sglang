@@ -216,6 +216,8 @@ COPY rust/sglang-mm        /tmp/sglang_deps/rust/sglang-mm
 
 # Install sglang dependencies (torch, transformers, etc.).
 # Generate constraints.txt to prevent reinstalling these deps in later stages.
+# cryptography<51: msal (needed by runai-model-streamer[azure]) requires
+# cryptography<51. Drop once msal allows 51.
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=cache,target=/root/.cargo/registry \
     case "$CUDA_VERSION" in \
@@ -229,7 +231,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     && touch README.md \
     && touch LICENSE \
     && uv pip install --extra-index-url https://download.pytorch.org/whl/cu${CUINDEX} \
-        --index-strategy unsafe-best-match ".[${BUILD_TYPE}]" \
+        --index-strategy unsafe-best-match ".[${BUILD_TYPE}]" "cryptography<51" \
     && cd /sgl-workspace \
     && rm -rf /tmp/sglang_deps \
     && uv pip freeze | grep -vE "^sglang( |==|@)" > /sgl-workspace/constraints.txt
@@ -535,14 +537,17 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # The `nixl` stub package is needed (it owns the `nixl` import path) but
 # unconditionally requires nixl-cu12, so install it with --no-deps and pair it
 # with the nixl-cu13 binary to avoid shipping wrong-CUDA libs.
+# glm53-flash-agentx/gb300-lowlat: pinned to the versions in the image the submission points were measured on.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install nixl nixl-cu13 --no-deps \
+    uv pip install nixl==1.5.2 nixl-cu13==1.5.2 --no-deps \
     && uv pip install "cuda-python>=13,<14"
 
-# Install the latest available AI Dynamo prerelease from NVIDIA's package index.
+# Install AI Dynamo from NVIDIA's package index. glm53-flash-agentx/gb300-lowlat pins the prerelease
+# that the submission points were measured on (lmsysorg/sglang:dev-glm53-flash-agentx@sha256:0dd53a4d...).
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --prerelease=allow --index-strategy unsafe-best-match \
-        --extra-index-url https://pypi.nvidia.com/ ai-dynamo
+        --extra-index-url https://pypi.nvidia.com/ \
+        ai-dynamo==1.9.0.dev20261210 ai-dynamo-runtime==1.9.0.dev20261210
 
 # Install the AWS EFA userspace for NIXL's LIBFABRIC backend, Mooncake's EFA
 # transport and NCCL over aws-ofi-nccl.
@@ -600,12 +605,13 @@ FROM scratch AS mega_source_0
 WORKDIR /src
 
 FROM scratch AS mega_source_1
+# glm53-flash-agentx/gb300-lowlat: this branch always builds the GLM-5.3-Flash megakernel line
+# (sgl-nvidia-mega branch glm53-flash-agentx/gb300-lowlat, on top of glm53-flash-agentx/consolidated)
+# at the commit in docker/mega-release-ref.txt. The release workflows' SGL_NVIDIA_MEGA_REF /
+# SGL_NVIDIA_MEGA_COMMIT (Mega main) are ignored.
 ARG SGL_NVIDIA_MEGA_REPO="https://github.com/sgl-project/sgl-nvidia-mega.git"
-# Keep the legacy commit argument as a fallback for existing build scripts.
-ARG SGL_NVIDIA_MEGA_COMMIT
-# Explicit REF takes precedence; otherwise use the legacy commit or main.
-ARG SGL_NVIDIA_MEGA_REF=${SGL_NVIDIA_MEGA_COMMIT:-main}
-ADD --keep-git-dir=true ${SGL_NVIDIA_MEGA_REPO}#${SGL_NVIDIA_MEGA_REF} /src/
+ARG GLM53_FLASH_AGENTX_MEGA_COMMIT=94b8c8a38d52d0d23da20002669054655a35f549
+ADD --keep-git-dir=true ${SGL_NVIDIA_MEGA_REPO}#${GLM53_FLASH_AGENTX_MEGA_COMMIT} /src/
 
 FROM mega_source_${ENABLE_SGL_NVIDIA_MEGA} AS mega_source
 

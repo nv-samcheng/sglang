@@ -582,8 +582,19 @@ class FutureMap:
             # the worker left topk / hidden / bonus on this very draft input; the
             # gather would return the bonus in the relay buffer's dtype
             self._deferred_relay = None
-            draft_input.bonus_tokens = draft_input.bonus_tokens.to(
-                self.output_tokens_buf.dtype
+            deferred = None
+            if draft_input.bonus_tokens.dtype != self.output_tokens_buf.dtype:
+                from sglang.srt.speculative import h137_glue
+
+                if h137_glue.fold_on():
+                    # H137: the step graph's prelude does this cast (or a flush does).
+                    deferred = h137_glue.defer_cast(
+                        draft_input.bonus_tokens, self.output_tokens_buf.dtype
+                    )
+            draft_input.bonus_tokens = (
+                deferred
+                if deferred is not None
+                else draft_input.bonus_tokens.to(self.output_tokens_buf.dtype)
             )
             if not draft_input.future_dsa_topk_indices_available:
                 draft_input.dsa_topk_indices = None
@@ -699,6 +710,11 @@ class FutureMap:
             return
         if self.publish_ready is not None and stream_ordered:
             self._publish_fresh = False
+            if not _is_hip:
+                # H79 (SGLANG_OPT_SPEC_STREAM_ORDERED_SEQ_LENS): the gather runs on the calling (forward)
+                # stream; this wait orders it after a publish made on any other stream too (a
+                # no-op dependency when the publish was on this stream).
+                self.publish_ready.wait()
         elif self.publish_ready is not None:
             if _DEBUG_ASSERT:
                 # Consume-once: every event wait must be re-armed by a fresh
@@ -710,7 +726,14 @@ class FutureMap:
                 self.publish_ready.synchronize()
             else:
                 self.publish_ready.wait()
-        batch.seq_lens = self.new_seq_lens_buf[fi]
+        deferred = None
+        if stream_ordered and not _DEBUG_ASSERT and not self.needs_cpu_seq_lens:
+            from sglang.srt.speculative import h137_glue
+
+            if h137_glue.fold_on():
+                # H137: the step graph's prelude does this gather (or a flush does).
+                deferred = h137_glue.defer_gather(self.new_seq_lens_buf, fi)
+        batch.seq_lens = deferred if deferred is not None else self.new_seq_lens_buf[fi]
 
         if not self.needs_cpu_seq_lens:
             # GPU gather above is kept (SB.seq_lens must advance each verify);

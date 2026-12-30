@@ -429,6 +429,70 @@ _BF16_SM107_WARP_SPLITK_TUNED_TACTICS = {
     (4, 6144, 512): (32, 8, 128, 4, 1),
     (5, 6144, 512): (32, 8, 128, 4, 1),
 }
+# GLM-5.3-Flash TP4 (hidden 4096) decode shapes on GB300 (SM103) at the B=2/B=3 MTP verify M
+# (K=5: 12/18 rows, K=4: 10/15), measured under CUDA graph replay with PDL and cold weights
+# (work/kb-h31 bench_gemm.py). Opt-in (SGLANG_OPT_BF16_GLM_TP4_TACTICS=1): a listed key takes
+# precedence over the FlashInfer low-M autotune (whose profiling runs warm in L2) and over the
+# TGV/cuBLAS fallback above M=16. BF16 in, FP32 accumulate, BF16 out as every other path:
+# accumulation order only. Unlisted keys (all of M <= 8) keep their path.
+# (output_tile, token_tile, k_tile, stages, b_loader_warps); us = kb-h31 v1, today's path -> listed.
+_BF16_GLM_TP4_WARP_SPLITK_TACTICS: dict = {
+    # KDA qkvbfg (M=18 stays on the plan's TGV tactic 21, faster than every warp tactic).
+    (10, 6416, 4096): (16, 16, 128, 8, 2),  # FI 9.33 -> 9.23
+    (15, 6416, 4096): (16, 16, 128, 8, 2),  # FI 9.49 -> 9.33
+    # Shared expert down.
+    (10, 4096, 512): (32, 16, 128, 4, 2),  # FI 2.12 -> 1.99
+    (12, 4096, 512): (32, 16, 128, 4, 2),  # FI 2.10 -> 1.98
+    (18, 4096, 512): (32, 32, 128, 4, 2),  # cuBLAS 2.91 -> 2.23
+    # KDA o_proj (FI wins at M <= 16).
+    (18, 4096, 2048): (32, 32, 256, 6, 2),  # cuBLAS 5.30 -> 4.21
+    # Shared expert gate_up (FI wins at M <= 16).
+    (18, 1024, 4096): (16, 16, 256, 13, 2),  # TGV 4.64 -> 3.55
+    # MLA fused q_a/kv_a shape.
+    (12, 2048, 4096): (16, 16, 256, 13, 2),  # FI 3.88 -> 3.81
+    (18, 2048, 4096): (32, 16, 256, 9, 2),  # TGV 5.17 -> 4.30
+    # MLA q_b / indexer wq_b.
+    (10, 4096, 1536): (16, 16, 256, 6, 2),  # FI 3.17 -> 3.02
+    (12, 4096, 1536): (16, 16, 256, 6, 2),  # FI 3.21 -> 3.04
+    (15, 4096, 1536): (16, 16, 256, 6, 2),  # FI 3.38 -> 3.13
+    (18, 4096, 1536): (32, 16, 256, 4, 2),  # cuBLAS 4.53 -> 3.73
+    # MLA o_proj.
+    (10, 4096, 4096): (32, 16, 256, 9, 2),  # FI 6.01 -> 5.67
+    (12, 4096, 4096): (32, 16, 256, 9, 2),  # FI 6.05 -> 5.69
+    (15, 4096, 4096): (32, 16, 256, 9, 2),  # FI 6.06 -> 5.69
+    (18, 4096, 4096): (32, 32, 128, 13, 2),  # TGV 7.66 -> 6.64
+}
+# H47: opt-in on top of the table above (SGLANG_OPT_BF16_GLM_TP4_TACTICS_BIGM=1, needs ..._TACTICS=1).
+_BF16_GLM_TP4_BIGM_TACTICS: dict = {
+    # H47 (kb-h47b g1, same bench): B=4/B=5 verify M (K=4: 20/25, K=5: 24/30), where the stock path is
+    # cuBLAS/nvjet (+ splitKreduce) or TGV; us = server path -> listed. qkvbfg 6416x4096 keeps TGV 21.
+    (20, 4096, 2048): (32, 32, 256, 6, 2),  # cuBLAS 5.29 -> 4.22
+    (24, 4096, 2048): (32, 32, 256, 6, 2),  # cuBLAS 5.31 -> 4.20
+    (25, 4096, 2048): (32, 32, 256, 6, 2),  # cuBLAS 5.33 -> 4.23
+    (30, 4096, 2048): (32, 32, 256, 6, 2),  # cuBLAS 5.36 -> 4.28
+    (20, 4096, 512): (32, 32, 128, 4, 2),  # cuBLAS 2.91 -> 2.28
+    (24, 4096, 512): (32, 32, 128, 4, 2),  # cuBLAS 2.93 -> 2.28
+    (25, 4096, 512): (32, 32, 128, 4, 2),  # cuBLAS 2.93 -> 2.28
+    (30, 4096, 512): (32, 32, 128, 4, 2),  # cuBLAS 2.97 -> 2.31
+    (20, 1024, 4096): (16, 16, 256, 13, 2),  # TGV 4.48 -> 3.51
+    (24, 1024, 4096): (16, 16, 256, 13, 2),  # TGV 4.67 -> 3.55
+    (25, 1024, 4096): (16, 16, 256, 13, 2),  # TGV 4.66 -> 3.55
+    (30, 1024, 4096): (16, 16, 256, 13, 2),  # TGV 4.67 -> 3.57
+    (20, 2048, 4096): (32, 16, 256, 9, 2),  # TGV 5.12 -> 4.29
+    (24, 2048, 4096): (32, 16, 256, 9, 2),  # TGV 5.17 -> 4.30
+    (25, 2048, 4096): (32, 16, 256, 9, 2),  # TGV 5.18 -> 4.33
+    (30, 2048, 4096): (32, 16, 256, 9, 2),  # TGV 5.19 -> 4.35
+    (20, 4096, 1536): (32, 16, 256, 4, 2),  # cuBLAS 4.53 -> 3.80
+    (24, 4096, 1536): (32, 16, 256, 4, 2),  # cuBLAS 4.54 -> 3.77
+    (25, 4096, 1536): (32, 16, 256, 4, 2),  # cuBLAS 4.55 -> 3.80
+    (30, 4096, 1536): (32, 16, 256, 4, 2),  # cuBLAS 4.57 -> 3.88
+    (20, 4096, 4096): (32, 32, 256, 6, 2),  # TGV 7.43 -> 6.62
+    (24, 4096, 4096): (32, 32, 128, 13, 2),  # TGV 7.70 -> 6.69
+    (25, 4096, 4096): (32, 32, 128, 13, 2),  # TGV 7.72 -> 6.68
+    (30, 4096, 4096): (32, 32, 256, 6, 2),  # TGV 7.74 -> 6.72
+}
+_use_glm_tp4_tactics = False
+_glm_tp4_compiled: set = set()
 # fused_qkv_a keys that leave the fused_a JIT (M <= 16) for warp split-K on SM107.
 _BF16_SM107_FUSED_A_SPLITK_KEYS = frozenset(
     {(1, 2624, 6144), (4, 2624, 6144), (5, 2624, 6144)}
@@ -443,7 +507,23 @@ def use_bf16_splitk_gemm(m: int, n: int, k: int) -> bool:
     return key in _BF16_SPLITK_TUNED_TACTICS or key in _active_warp_splitk_tactics
 
 
+# H83: SGLANG_OPT_MLA_FUSED_A_FLASHINFER=1 sends the MLA fused q_a/kv_a linear (M <= 16, bias-free BF16) to the
+# regular dispatch instead of the dsv3 fused_a JIT, so under CUDA graph capture it runs FlashInfer's
+# autotuned cute-dsl mm_bf16 like every other low-M BF16 linear (_bf16_low_m_autotune). kb-h83 s1
+# (GB300, cold weights, graph + PDL), 2048x4096: M=1 6.77 -> 3.42 us, M=6 7.03 -> 3.53 us. Same BF16
+# products, FP32 accumulation, BF16 out: accumulation order only. Eager calls keep the stock dispatch.
+_FUSED_A_FI = os.environ.get("SGLANG_OPT_MLA_FUSED_A_FLASHINFER", "0").strip().lower() in ("1", "true", "yes")
+
+
 def prefer_bf16_splitk_over_fused_a(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    if (
+        _FUSED_A_FI
+        and _mm_bf16 is not None
+        and 0 < x.shape[0] <= _BF16_LOW_M_AUTOTUNE_MAX_M
+        and weight.dim() == 2
+        and weight.shape[1] % _CUTE_DSL_BF16_CTA_K == 0
+    ):
+        return True
     return (
         _use_sm107_splitk_tactics
         and (x.shape[0], *weight.shape) in _BF16_SM107_FUSED_A_SPLITK_KEYS
@@ -549,6 +629,8 @@ def initialize_bf16_gemm_config() -> None:
     _use_sm107_splitk_tactics = False
     _active_warp_splitk_tactics = _BF16_WARP_SPLITK_TUNED_TACTICS
     _mm_bf16 = None
+    global _use_glm_tp4_tactics
+    _use_glm_tp4_tactics = False
     if backend.is_cutedsl():
         from flashinfer.gemm.kernels.dense_bf16_gemm_direct import (
             default_tactic,
@@ -572,6 +654,18 @@ def initialize_bf16_gemm_config() -> None:
         _warp_splitk_tactic = WarpSplitKTactic
         _run_warp_splitk_dense = run_warp_splitk_dense
         _enable_bf16_splitk_gemm = True
+        _use_glm_tp4_tactics = os.environ.get(
+            "SGLANG_OPT_BF16_GLM_TP4_TACTICS", "0"
+        ).strip().lower() in ("1", "true", "yes") and get_platform().device_sm == 103
+        if _use_glm_tp4_tactics and os.environ.get(
+            "SGLANG_OPT_BF16_GLM_TP4_TACTICS_BIGM", "0"
+        ).strip().lower() in ("1", "true", "yes"):
+            _BF16_GLM_TP4_WARP_SPLITK_TACTICS.update(_BF16_GLM_TP4_BIGM_TACTICS)
+        if _use_glm_tp4_tactics:
+            logger.info(
+                "BF16 GEMM: GLM TP4 warp split-K tactics on (%d keys)",
+                len(_BF16_GLM_TP4_WARP_SPLITK_TACTICS),
+            )
         if get_platform().device_sm == 107:
             _active_warp_splitk_tactics = {
                 **_BF16_WARP_SPLITK_TUNED_TACTICS,
@@ -709,12 +803,113 @@ def _bf16_low_m_autotune(
     return output.view(*x.shape[:-1], weight.shape[0]) if taken else None
 
 
+def _glm_tp4_splitk(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    out: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    """Listed GLM TP4 (m, n, k): FlashInfer warp split-K with the measured tactic, else None.
+    The first call of a key compiles it, so it must be eager: a capture that reaches an
+    uncompiled key falls through to the stock path (warm-up forwards precede every capture)."""
+    if weight.dim() != 2 or x.shape[-1] != weight.shape[1]:
+        return None
+    m = x.numel() // x.shape[-1]
+    key = (m, int(weight.shape[0]), int(weight.shape[1]))
+    tactic = _BF16_GLM_TP4_WARP_SPLITK_TACTICS.get(key)
+    if (
+        tactic is None
+        or x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or not x.is_contiguous()
+        or not weight.is_contiguous()
+    ):
+        return None
+    if key not in _glm_tp4_compiled:
+        if torch.cuda.is_current_stream_capturing():
+            logger.warning("BF16 GEMM: GLM TP4 key %s first seen under capture; stock path", key)
+            return None
+        _glm_tp4_compiled.add(key)
+        logger.info("BF16 GEMM: GLM TP4 key %s -> warp split-K %s", key, tactic)
+    x_2d = x.view(-1, x.shape[-1])
+    if out is None:
+        out = torch.empty((m, key[1]), dtype=x.dtype, device=x.device)
+    _run_warp_splitk_dense(
+        x_2d, weight.T, out, True, _warp_splitk_tactic(*tactic), bias
+    )
+    return out.view(*x.shape[:-1], key[1])
+
+
+# H130: SGLANG_OPT_MLA_FUSED_A_SPLITK_STAGES=S runs the MLA fused q_a/kv_a GEMM (N 2048, K 4096, 2 <= M <= 8) on FlashInfer's warp
+# split-K with the autotuner's tactic shape (16, 8, 256, *, 2) but an S-stage ring (default tactic: 16 stages, 194 KB
+# SMEM, the whole K in flight). Same MMAs, same per-warp K order: bit-identical output (the ring depth only bounds the
+# loads in flight). At S=6 (74 KB) the H89 IQ kernel (M-sized SMEM, 146 KB) fits beside it on one SM, so its PDL
+# early launch streams the wq_b weights while fused_a runs.
+_H130_FA_STAGES = int(os.environ.get("SGLANG_OPT_MLA_FUSED_A_SPLITK_STAGES", "0") or 0)
+_h130_fa_compiled: set = set()
+
+
+def _h130_fused_a(x, weight, bias):
+    if _H130_FA_STAGES <= 0 or bias is not None or weight.dim() != 2:
+        return None
+    m = x.numel() // x.shape[-1]
+    key = (m, int(weight.shape[0]), int(weight.shape[1]))
+    if not (2 <= m <= 8 and key[1] == 2048 and key[2] == 4096):
+        return None
+    if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or not x.is_contiguous() or not weight.is_contiguous():
+        return None
+    if _run_warp_splitk_dense is None or _warp_splitk_tactic is None:
+        return None
+    if key not in _h130_fa_compiled:
+        if torch.cuda.is_current_stream_capturing():
+            logger.warning("H130 fused_a key %s first seen under capture; stock path", key)
+            return None
+        _h130_fa_compiled.add(key)
+        logger.info("H130 fused_a key %s -> warp split-K (16, 8, 256, %d, 2)", key, _H130_FA_STAGES)
+    x_2d = x.view(-1, x.shape[-1])
+    out = torch.empty((m, key[1]), dtype=x.dtype, device=x.device)
+    _run_warp_splitk_dense(x_2d, weight.T, out, True, _warp_splitk_tactic(16, 8, 256, _H130_FA_STAGES, 2), None)
+    return out.view(*x.shape[:-1], key[1])
+
+
+def h130_splitk(x, weight, stages: int):
+    """H130 KAFTER=2: y = x @ weight.T on FlashInfer's warp split-K (16, 8, 256, stages, 2): N/16 CTAs with a small
+    SMEM ring, so the indexer KG GEMM co-runs with the IQ kernel. None when the shape or dtype does not fit, or when the
+    key is first seen under capture (the caller then runs the stock GEMM)."""
+    if _run_warp_splitk_dense is None or _warp_splitk_tactic is None or weight.dim() != 2:
+        return None
+    m = x.numel() // x.shape[-1]
+    key = ("kg", m, int(weight.shape[0]), int(weight.shape[1]), int(stages))
+    if not (1 <= m <= 8 and key[2] % 16 == 0 and key[3] % 256 == 0):
+        return None
+    if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or not x.is_contiguous() or not weight.is_contiguous():
+        return None
+    if key not in _h130_fa_compiled:
+        if torch.cuda.is_current_stream_capturing():
+            logger.warning("H130 split-K key %s first seen under capture; stock path", key)
+            return None
+        _h130_fa_compiled.add(key)
+        logger.info("H130 split-K key %s -> warp split-K (16, 8, 256, %d, 2)", key, stages)
+    x_2d = x.view(-1, x.shape[-1])
+    out = torch.empty((m, key[2]), dtype=x.dtype, device=x.device)
+    _run_warp_splitk_dense(x_2d, weight.T, out, True, _warp_splitk_tactic(16, 8, 256, int(stages), 2), None)
+    return out.view(*x.shape[:-1], key[2])
+
+
 def _bf16_gemm_dispatch_impl(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: Optional[torch.Tensor],
     addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    if _H130_FA_STAGES > 0:
+        output = _h130_fused_a(x, weight, bias)
+        if output is not None:
+            return output if addend is None else output.add_(addend)
+    if _use_glm_tp4_tactics:
+        output = _glm_tp4_splitk(x, weight, bias)
+        if output is not None:
+            return output if addend is None else output.add_(addend)
     output = _bf16_low_m_autotune(x, weight, bias)
     if output is not None:
         return output if addend is None else output.add_(addend)
@@ -1209,6 +1404,15 @@ class UnquantizedLinearMethod(LinearMethodBase):
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Run an inference-only BF16 linear into caller-owned storage."""
+        if (
+            _use_glm_tp4_tactics
+            and x.ndim == 2
+            and output.dtype == torch.bfloat16
+            and output.is_contiguous()
+            and output.shape == (x.shape[0], layer.weight.shape[0])
+            and _glm_tp4_splitk(x, layer.weight, bias, out=output) is not None
+        ):
+            return output
         if (
             x.ndim == 2
             and output.dtype == torch.bfloat16

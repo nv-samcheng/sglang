@@ -459,6 +459,16 @@ else:
 
 logger = logging.getLogger(__name__)
 
+
+_H137_TRACE = int(os.environ.get("SGLANG_OPT_SPEC_DECODE_TRACE", "0") or 0) > 0
+_H137_FOLD = os.environ.get("SGLANG_OPT_SPEC_STEP_GRAPH_PRELUDE_FOLD", "").strip().lower() in ("1", "true", "yes", "on")
+
+def _h79_seq_ordered() -> bool:
+    # H79 (SGLANG_OPT_SPEC_STREAM_ORDERED_SEQ_LENS): the stream-ordered spec-v2 seq-lens gather on CUDA too.
+    from sglang.srt.speculative import h79_glue
+
+    return h79_glue.seq_ordered()
+
 # Cap on rids printed per --log-schedule-decisions line.
 _MAX_LOGGED_RIDS = 16
 
@@ -1502,6 +1512,54 @@ class Scheduler(
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
+        # Bounded-wait decode priority: while a request decodes (or a chunk is
+        # prefilling), admit a queued request only once it has waited
+        # SGLANG_BOUNDED_WAIT_S seconds; with nothing decoding, admit one at a
+        # time (FIFO). Unset: unchanged behaviour.
+        _bounded_wait = os.environ.get("SGLANG_BOUNDED_WAIT_S", "").strip()
+        self.bounded_wait_s: Optional[float] = (
+            float(_bounded_wait) if _bounded_wait else None
+        )
+        if self.bounded_wait_s is not None:
+            logger.info(f"Bounded-wait decode priority: W={self.bounded_wait_s} s")
+
+    def _bounded_wait_quota(self, running_batch: ScheduleBatch) -> Optional[int]:
+        """New requests this prefill pass may admit under SGLANG_BOUNDED_WAIT_S.
+
+        None: the policy is off. Length-blind by construction: it reads only the
+        waiting queue's order, each request's time in the queue, and whether
+        anything is decoding or chunk-prefilling; never max_new_tokens or any
+        output length.
+        """
+        if (
+            self.bounded_wait_s is None
+            or self.disaggregation_mode != DisaggregationMode.NULL
+        ):
+            return None
+        now = time.perf_counter()
+        overdue = 0
+        counting = True
+        # Queue order (FCFS) is arrival order: stamp every newcomer, count the
+        # overdue head.
+        for req in self.waiting_queue:
+            t0 = getattr(req, "_bounded_wait_t0", None)
+            if t0 is None:
+                t0 = req._bounded_wait_t0 = now
+            counting = counting and now - t0 >= self.bounded_wait_s
+            overdue += int(counting)
+        # Ranks sharing a queue hold the same queue and batch but not the same
+        # clock: agree on the count so they admit the same requests.
+        group = self.dp_tp_cpu_group
+        if group is not None and torch.distributed.get_world_size(group=group) > 1:
+            t = torch.tensor([overdue], dtype=torch.int64)
+            torch.distributed.all_reduce(
+                t, op=torch.distributed.ReduceOp.MAX, group=group
+            )
+            overdue = int(t.item())
+        busy = (
+            not running_batch.is_empty() and not running_batch.is_prefill_only
+        ) or self.chunked_req is not None
+        return overdue if busy else max(1, overdue)
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
@@ -2364,6 +2422,13 @@ class Scheduler(
             self.running_batch = plan.running_batch
             batch = plan.batch_to_run
             self.cur_batch_for_debug = batch
+            if _H137_TRACE:
+                from sglang.srt.speculative import h137_glue
+
+                h137_glue.trace_tick(
+                    bool(batch) and batch.forward_mode.is_decode(),
+                    get_parallel().tp_rank == 0,
+                )
 
             # Launch the current batch
             if batch:
@@ -4847,6 +4912,11 @@ class Scheduler(
             running_batch.batch_is_full = True
             return None, running_batch
 
+        # Bounded wait: nothing overdue beside a decode means no prefill pass.
+        bounded_wait_quota = self._bounded_wait_quota(running_batch)
+        if bounded_wait_quota == 0 and self.chunked_req is None:
+            return None, running_batch
+
         # After the early returns, so a full-batch pass does not scan the queue.
         self._ack_waiting_health_checks()
         # Get priority queue
@@ -4993,8 +5063,15 @@ class Scheduler(
             if bounded_active
             else self.waiting_queue
         )
+        num_admitted_before = len(adder.can_run_list)
         for req in candidates:
             if bounded_active and not self.policy.allows_admission(req):
+                break
+            if (
+                bounded_wait_quota is not None
+                and len(adder.can_run_list) - num_admitted_before
+                >= bounded_wait_quota
+            ):
                 break
             # A spent pass budget admits no one, even before the first
             # candidate: the resumed chunk or mixed decode rows can spend it.
@@ -5674,7 +5751,7 @@ class Scheduler(
                 # Self-gates on batch.spec_info.future_indices; non-spec_v2
                 # no-ops (ForwardBatch.init_new lazily computes the sum).
                 gpu_only_lens = (
-                    _is_hip
+                    (_is_hip or _h79_seq_ordered())
                     and self._confidence_budget_prepare is None
                     and not getattr(self.future_map, "needs_cpu_seq_lens", True)
                 )
@@ -5716,6 +5793,10 @@ class Scheduler(
                         batch_result = self.model_worker.forward_batch_generation(
                             batch, **fwd_kwargs
                         )
+                        if _H137_FOLD:
+                            from sglang.srt.speculative import h137_glue
+
+                            h137_glue.check_none_pending()
                         # Deferred decode graph I/O owns this step's relay.
                         if batch.spec_algorithm.is_none() and not input_ids_from_graph:
                             self.future_map.publish(future_indices, batch.seq_lens + 1)
@@ -7606,6 +7687,17 @@ def run_scheduler_process(
     display_dp_rank: Optional[int] = None,
     display_moe_ep_rank: Optional[int] = None,
 ):
+    # H151: the CUDA Sanitizer can only report kernel code addresses for contexts created after it subscribed, so
+    # the mega top-k code prefetch (SGLANG_NVIDIA_MEGA_TOPK_CODE_L2_PREFETCH=1) subscribes here, before this rank's CUDA
+    # init. Mega reads the range at its first eager DSA layer and unsubscribes before any decode graph capture.
+    if os.environ.get("SGLANG_NVIDIA_MEGA_TOPK_CODE_L2_PREFETCH", "0").strip() not in ("", "0"):
+        try:
+            from sgl_nvidia_mega.common import codepf as _h151_codepf
+
+            _h151_rc = _h151_codepf.init("topk_small_batch_cluster_kernel")
+            logger.info(f"H151 sanitizer subscribed before CUDA init (rc={_h151_rc})")
+        except Exception as _h151_e:  # the prefetch then stays off (mega logs it)
+            logger.warning(f"H151 early sanitizer subscription failed: {_h151_e!r}")
     # Load plugins so hooks can override Scheduler and its dependencies.
     load_plugins()
     # Foundry CUDA graph persistence (--cuda-graph-persistence) for this rank.

@@ -54,10 +54,73 @@ from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.utils import BumpAllocator, is_cuda, is_npu
 
 logger = logging.getLogger(__name__)
+_H143_XMETA = os.environ.get("SGLANG_OPT_DSA_DRAFT_EXTEND_EARLY_TOPK_METADATA", "0").strip() not in ("", "0")
 
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
+_H86_EMBED_EH_NORM = (
+    os.environ.get("SGLANG_OPT_NEXTN_EMBED_EH_NORM_FUSED", "0") == "1"
+    and os.environ.get("SGLANG_OPT_EH_NORM_SM103", "0") == "1"
+)
+_H86_LOGGED = [False]
+# SGLANG_OPT_NEXTN_LAZY_ZERO_BUFFER=1: the draft forward's 2-float zero buffer is created at its first allocate() (the fp8
+# gate_up path only), so the BF16 draft step does not launch a fill kernel ahead of the embedding. Same zeros, same
+# consumers: bit-exact.
+_H86_LAZY_ZERO = os.environ.get("SGLANG_OPT_NEXTN_LAZY_ZERO_BUFFER", "0") == "1"
+# H98: SGLANG_OPT_NEXTN_DRAFT_HOP=1 runs the draft step boundary (top-1 + embed + eh_norm + eh_proj) in one kernel
+_H98_HOP = os.environ.get("SGLANG_OPT_NEXTN_DRAFT_HOP", "0") == "1"
+
+
+class _H86LazyZeroAllocator(BumpAllocator):
+    def __init__(self, buffer_size: int, dtype, device):
+        self._args = (buffer_size, dtype, device)
+        self._buffer = None
+        self._pointer = 0
+
+    def allocate(self, size: int):
+        if self._buffer is None:
+            n, dtype, device = self._args
+            self._buffer = torch.zeros((n,), dtype=dtype, device=device)
+        return super().allocate(size)
+
+
+def _request_nextn_moe_defer_finalize(decoder: nn.Module) -> None:
+    """SGLANG_NEXTN_MOE_DEFER_FINALIZE (default off, pure BF16): fuse draft MoE
+    finalize with the shared-expert add / next collective (preserves pure-BF16 draft weights and activations)."""
+    import os
+
+    if os.environ.get("SGLANG_NEXTN_MOE_DEFER_FINALIZE", "").strip().lower() not in (
+        "1",
+        "on",
+        "true",
+    ):
+        return
+    from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+
+    experts = getattr(getattr(decoder, "mlp", None), "experts", None)
+    if experts is None:
+        return
+    qm = getattr(experts, "quant_method", None)
+    runner = getattr(qm, "runner", None) if qm is not None else None
+    backend = getattr(runner, "runner_backend", None) if runner is not None else None
+    cfg = getattr(experts, "moe_runner_config", None)
+    if (
+        isinstance(qm, UnquantizedFusedMoEMethod)
+        and qm.use_flashinfer_trtllm_moe
+        and backend is not None
+        and backend.is_flashinfer_trtllm()
+        and cfg is not None
+        and cfg.is_gated
+        and cfg.activation == "silu"
+        and not getattr(qm, "with_bias", False)
+        and not cfg.num_fused_shared_experts
+        and cfg.routing_method_type is not None
+    ):
+        experts.supports_deferred_finalize = True
+        logger.info(
+            "SGLANG_NEXTN_MOE_DEFER_FINALIZE: draft BF16 MoE finalizes with the shared-expert add (deferred finalize)"
+        )
 
 
 class DeepseekModelNextN(nn.Module):
@@ -139,9 +202,44 @@ class DeepseekModelNextN(nn.Module):
                 alt_stream=self.alt_stream,
                 skip_rope=config.qk_rope_head_dim == 0,
             )
+        _request_nextn_moe_defer_finalize(self.decoder)
 
         self.shared_head = nn.Module()
         self.shared_head.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.h86_finalize_norm = self._h86_install_draft_ar_fusion()
+        if _is_cuda:
+            from sglang.kernels.ops.layernorm.eh_norm_sm103 import (
+                is_eh_norm_sm103_enabled,
+                prepare_eh_norm_sm103,
+            )
+
+            if is_eh_norm_sm103_enabled() and torch.cuda.is_available():
+                prepare_eh_norm_sm103()
+
+    def _h86_install_draft_ar_fusion(self):
+        """SGLANG_OPT_NEXTN_DRAFT_AR_FUSION: register the push plane and let the draft layer's deferred MoE finalize
+        fold into the final norm's fused all-reduce; returns the final-norm adapter or None."""
+        from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
+            DraftAllReduceFusion,
+        )
+
+        fusion = getattr(self.decoder.__dict__.get("ffn_boundary"), "fusions", None)
+        if not isinstance(fusion, DraftAllReduceFusion):
+            return None
+        from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+            register_fused_all_reduce_comm,
+        )
+
+        register_fused_all_reduce_comm()
+        experts = getattr(getattr(self.decoder, "mlp", None), "experts", None)
+        defers = bool(getattr(experts, "supports_deferred_finalize", False))
+        if not fusion.install_terminal(self.shared_head.norm, defers_finalize=defers):
+            return None
+        logger.info(
+            "H86 draft push-plane AR fusion: post-attn AR+add+norm%s",
+            " + finalize/AR/add/final norm" if defers else "",
+        )
+        return fusion
 
     def embed_input_ids(
         self, input_ids: torch.Tensor, forward_batch: ForwardBatch
@@ -185,7 +283,7 @@ class DeepseekModelNextN(nn.Module):
             )
 
         try:
-            zero_allocator = BumpAllocator(
+            zero_allocator = (_H86LazyZeroAllocator if _H86_LAZY_ZERO else BumpAllocator)(
                 buffer_size=2,
                 dtype=torch.float32,
                 device=(
@@ -195,14 +293,39 @@ class DeepseekModelNextN(nn.Module):
                 ),
             )
 
-            if input_embeds is None:
-                input_embeds = self.embed_input_ids(input_ids, forward_batch)
-            hidden_states = input_embeds
+            h143x_idx = None
+            if _H143_XMETA and not forward_batch.forward_mode.is_idle():
+                # H143 XMETA: the draft extend's indexer metadata starts on its side stream now, not after the front
+                attn = self.decoder.self_attn
+                idx = getattr(attn, "indexer", None)
+                if idx is not None and hasattr(idx, "h143_xmeta_pre") and idx.h143_xmeta_pre(
+                    forward_batch, attn.layer_id if hasattr(attn, "layer_id") else 0
+                ):
+                    h143x_idx = idx
+            eh_input = None
+            h98_hidden = None
+            if input_embeds is None and _H98_HOP:
+                from sglang.srt.speculative import h98_hop
 
-            if hidden_states.shape[0] > 0:
-                hidden_states = self._project_with_target_hidden(
-                    hidden_states, forward_batch=forward_batch
-                )
+                # H98: the eh_proj output of the hop kernel (top-1 of the previous step + embed + eh_norm + eh_proj)
+                h98_hidden = h98_hop.take(self, input_ids, forward_batch)
+            if h98_hidden is not None:
+                hidden_states = h98_hidden
+            elif input_embeds is None:
+                eh_input = self._h86_embed_eh_norm(input_ids, forward_batch)
+                if eh_input is None:
+                    input_embeds = self.embed_input_ids(input_ids, forward_batch)
+            if h98_hidden is not None:
+                pass
+            elif eh_input is not None:
+                # H86: embedding gather folded into the eh_norm kernel (bit-exact).
+                hidden_states = self._eh_project(eh_input)
+            else:
+                hidden_states = input_embeds
+                if hidden_states.shape[0] > 0:
+                    hidden_states = self._project_with_target_hidden(
+                        hidden_states, forward_batch=forward_batch
+                    )
 
             residual_batch.start(forward_batch)
             index_topk_share = IndexTopKShareState.from_mtp_carry(forward_batch)
@@ -214,14 +337,28 @@ class DeepseekModelNextN(nn.Module):
                     zero_allocator,
                     prev_topk_indices=index_topk_share.topk_indices,
                 )
-            hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
-            if not forward_batch.forward_mode.is_idle():
+            if self.h86_finalize_norm is not None and not forward_batch.forward_mode.is_idle():
+                # H86: a deferred MoE finalize reaches the final norm's fused kernel; anything else is completed
+                # by final_norm's export as before.
                 hidden_states = residual_batch.final_norm(
-                    hidden_states, forward_batch, self.shared_head.norm
+                    hidden_states,
+                    forward_batch,
+                    self.shared_head.norm,
+                    finalize_norm=self.h86_finalize_norm,
                 )
+            else:
+                hidden_states = residual_batch.complete_output(
+                    hidden_states, forward_batch
+                )
+                if not forward_batch.forward_mode.is_idle():
+                    hidden_states = residual_batch.final_norm(
+                        hidden_states, forward_batch, self.shared_head.norm
+                    )
 
             index_topk_share.update(topk_indices)
             index_topk_share.publish()
+            if h143x_idx is not None:
+                h143x_idx.h143_xmeta_join(forward_batch)
         finally:
             exit_stack.close()
 
@@ -277,11 +414,61 @@ class DeepseekModelNextN(nn.Module):
                 ),
                 dim=-1,
             )
+        return self._eh_project(eh_input)
+
+    def _eh_project(self, eh_input: torch.Tensor) -> torch.Tensor:
         if isinstance(self.eh_proj, ReplicatedLinear):
             hidden_states, _ = self.eh_proj(eh_input)
         else:
             hidden_states = self.eh_proj(eh_input)
         return hidden_states
+
+    def _h86_embed_eh_norm(
+        self, input_ids: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        """SGLANG_OPT_NEXTN_EMBED_EH_NORM_FUSED: ``eh_norm(embed_tokens(input_ids), prev_hidden)`` in one launch when the
+        embedding is a replicated, unquantized BF16 table (SGLANG_ENABLE_EMBED_REPLICATION=1) and no
+        multimodal embeddings are carried; else None (the stock gather + eh_norm path)."""
+        if not _H86_EMBED_EH_NORM or not _is_cuda or self.rot_weight is not None:
+            return None
+        if forward_batch.mm_input_embeds is not None:
+            return None
+        emb = self.embed_tokens
+        if getattr(emb, "tp_size", None) != 1 or getattr(emb, "output_dtype", None) is not None:
+            return None
+        from sglang.srt.layers.vocab_parallel_embedding import (
+            UnquantizedEmbeddingMethod,
+        )
+
+        if not isinstance(emb.quant_method, UnquantizedEmbeddingMethod):
+            return None
+        spec_info = forward_batch.spec_info
+        prev = getattr(spec_info, "hidden_states", None) if spec_info is not None else None
+        if prev is None or input_ids is None or input_ids.shape[0] == 0:
+            return None
+        from sglang.kernels.ops.layernorm.eh_norm_sm103 import (
+            embed_eh_norm_sm103_supported,
+            fused_embed_eh_norm_sm103,
+        )
+
+        if not embed_eh_norm_sm103_supported(
+            input_ids, emb.weight, prev, self.enorm.weight, self.hnorm.weight
+        ):
+            return None
+        from sglang.srt.utils.async_probe import maybe_detect_oob
+
+        maybe_detect_oob(input_ids, 0, emb.num_embeddings, "NextN H86 embed id")
+        if not _H86_LOGGED[0]:
+            _H86_LOGGED[0] = True
+            logger.info("H86 embed+eh_norm fused: in use (M=%d)", input_ids.shape[0])
+        return fused_embed_eh_norm_sm103(
+            input_ids,
+            emb.weight,
+            prev,
+            self.enorm.weight,
+            self.hnorm.weight,
+            self.enorm.variance_epsilon,
+        )
 
 
 class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
