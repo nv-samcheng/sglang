@@ -20,7 +20,24 @@ TABLE_SOURCE = r"""
 static_assert(W == 8 && KS == 1024 && TP4_M1 == 0, "requires TP8 H98");
 constexpr int splits = 10, shard = 19360, features = HID / W;
 
+__device__ __forceinline__ u64 partial_offset(const Params& p, int c, int rank, int feature) {
+  return (u64)rank*p.slot_bytes + c*64 + feature*16;
+}
+
+// Two ordered FP32 FMAs with BF16 source operands. Keep the low/high
+// sequence and the single FP32 rounding of each scalar fmaf.
+__device__ __forceinline__ float dot2_bf16(u32 x, u32 y, float acc) {
+  asm("{ .reg .b16 xl, xh, yl, yh;\n"
+      "  mov.b32 {xl, xh}, %1;\n"
+      "  mov.b32 {yl, yh}, %2;\n"
+      "  fma.rn.f32.bf16 %0, xl, yl, %0;\n"
+      "  fma.rn.f32.bf16 %0, xh, yh, %0;\n"
+      "}" : "+f"(acc) : "r"(x), "r"(y));
+  return acc;
+}
+
 // Same FP32 FMA, XOR and four-warp sum order as norm_rows(TP4_M1=0).
+template<bool direct = false>
 __device__ __forceinline__ void normalize4096(
     const u16* x, const u16* weight, float eps, u16* out) {
   __shared__ float sums[4];
@@ -33,9 +50,13 @@ __device__ __forceinline__ void normalize4096(
       const u32 v[4] = {a.x, a.y, a.z, a.w};
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        const float a0 = bf2f(v[j]), a1 = bf2f(v[j] >> 16);
-        ss = fmaf(a0, a0, ss);
-        ss = fmaf(a1, a1, ss);
+        if constexpr (direct) {
+          ss = dot2_bf16(v[j], v[j], ss);
+        } else {
+          const float a0 = bf2f(v[j]), a1 = bf2f(v[j] >> 16);
+          ss = fmaf(a0, a0, ss);
+          ss = fmaf(a1, a1, ss);
+        }
       }
     }
 #pragma unroll
@@ -70,19 +91,24 @@ extern "C" __global__ void embed_norm(const u16* emb, const u16* weight, float e
   normalize4096(emb + off, weight, eps, norm + off);
 }
 
+template<bool direct = false>
 __device__ __forceinline__ float dot8(uint4 a, uint4 b, float acc) {
   const u32 x[4] = {a.x,a.y,a.z,a.w}, y[4] = {b.x,b.y,b.z,b.w};
 #pragma unroll
   for (int k = 0; k < 4; ++k) {
-    acc = fmaf(bf2f(x[k]), bf2f(y[k]), acc);
-    acc = fmaf(bf2f(x[k] >> 16), bf2f(y[k] >> 16), acc);
+    if constexpr (direct) {
+      acc = dot2_bf16(x[k], y[k], acc);
+    } else {
+      acc = fmaf(bf2f(x[k]), bf2f(y[k]), acc);
+      acc = fmaf(bf2f(x[k] >> 16), bf2f(y[k] >> 16), acc);
+    }
   }
   return acc;
 }
 
 // Every lane owns the same 4 x 8 consecutive elements per partial as in H98.
 // The old zero-sentinel exchange encoded +0 as -0 before addition.
-template<int R>
+template<int R, bool direct = false>
 __device__ __forceinline__ void project2(const u16* w, const u16* x, float (&acc)[R][2]) {
   const int lane = threadIdx.x & 31;
 #pragma unroll
@@ -93,7 +119,7 @@ __device__ __forceinline__ void project2(const u16* w, const u16* x, float (&acc
       const uint4 a = ((const uint4*)w)[v];
 #pragma unroll
       for (int r = 0; r < R; ++r)
-        acc[r][half] = dot8(a, ((const uint4*)x)[v + r*HID/8], acc[r][half]);
+        acc[r][half] = dot8<direct>(a, ((const uint4*)x)[v + r*HID/8], acc[r][half]);
     }
   }
 #pragma unroll
@@ -132,7 +158,7 @@ __device__ __forceinline__ u32 ordinal(u32 b) {
   return (b & 32767u) > 0x7f80u ? sentinel : key;
 }
 
-__device__ __forceinline__ void offer(const Params& p, u64 base, int split) {
+__device__ __forceinline__ void offer(const Params& p, u64 base, int split, u64 push_mc) {
   __shared__ u32 best[8];
   const int t = threadIdx.x, i = split*BLK + t*8;
   u32 key = 0;
@@ -151,10 +177,16 @@ __device__ __forceinline__ void offer(const Params& p, u64 base, int split) {
   __syncthreads();
   if (t < 32) {
     key = __reduce_max_sync(0xffffffffu, t < 8 ? best[t] : 0u);
+#ifdef H98_OPT
+    if (!t) {
+      const u64 addr = push_mc + base + (u64)p.rank*p.slot_bytes + split*4;
+      asm volatile("multimem.st.relaxed.sys.global.u32 [%0], %1;" :: "l"(addr), "r"(max(key,1u)) : "memory");
+#else
     if (t < W) {
       const u64 addr = p.ws[t] + base + (u64)p.rank*p.slot_bytes + split*4;
       // Zero means "not written". Use 1 for an entirely padded split.
       asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(addr), "r"(max(key,1u)) : "memory");
+#endif
     }
   }
 }
@@ -193,21 +225,60 @@ __device__ __forceinline__ void collect(const Params& p, u64 base, u32 tag) {
   }
 }
 
+#ifdef H98_OPT
+// Same bulk prefetch with eviction hint as H143 front A.
+static __device__ __forceinline__ void mbar_init(u32 a, u32 n) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(a), "r"(n) : "memory"); }
+static __device__ __forceinline__ void mbar_expect(u32 a, u32 b) { asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(a), "r"(b) : "memory"); }
+static __device__ __forceinline__ void mbar_wait(u32 a, u32 ph) {
+  u32 ok = 0;
+  while (!ok) {
+    asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }"
+                 : "=r"(ok) : "r"(a), "r"(ph) : "memory");
+  }
+}
+static __device__ __forceinline__ void bulk(u32 dst, const void* src, u32 bytes, u32 bar) {
+  asm volatile("{ .reg .b64 pol; createpolicy.fractional.L2::evict_first.b64 pol, 1.0;"
+               " cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], pol; }"
+               :: "r"(dst), "l"(src), "r"(bytes), "r"(bar) : "memory");
+}
+
+#endif
 // 10 candidate CTAs + one reader + 128 hidden projection CTAs. H143
 // sees the same early trigger as the original one-row H98 graph.
+#ifdef H98_OPT
+extern "C" __global__ void __launch_bounds__(NT) draft_hop_table8_x25(
+    const __grid_constant__ Params p, u64 push_mc) {
+#else
 extern "C" __global__ void __launch_bounds__(NT) draft_hop_table8(const __grid_constant__ Params p) {
+  constexpr u64 push_mc = 0;
+#endif
   extern __shared__ __align__(16) uint4 sm[];
   const int t = threadIdx.x, lane = t&31, warp = t/32;
   const int c = (int)blockIdx.x - (splits+1);
   const uint4* wg = (const uint4*)p.wsl;
+#ifdef H98_OPT
+  __shared__ u64 ready;
+  const u32 bar = smem_u32(&ready);
+  if (c >= 0 && !t) {
+    mbar_init(bar, 1);
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    mbar_expect(bar, 32768);
+#else
   if (c >= 0) {
+#endif
 #pragma unroll
+#ifdef H98_OPT
+    for (int i = 0; i < 2; ++i)
+      bulk(smem_u32(sm + i*1024), wg + c*(HID/2) + i*1024, 16384, bar);
+#else
     for (int i = 0; i < 8; ++i) {
       const int v = t + NT*i;
       asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::
           "r"(smem_u32(sm+v)), "l"(wg + c*(HID/2) + v) : "memory");
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
   }
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #if H143_TRIG
@@ -218,32 +289,53 @@ extern "C" __global__ void __launch_bounds__(NT) draft_hop_table8(const __grid_c
   if (c < 0) {
     if (p.logits) {
       if (c == -1) collect(p, base, tag);
-      else offer(p, base, blockIdx.x);
+      else offer(p, base, blockIdx.x, push_mc);
     }
   } else {
     __shared__ float2 part[8];
     __shared__ float4 recv[32];
     __shared__ float projected[32];
     u16* x = (u16*)(sm+HID/2);
+#ifdef H98_OPT
+    normalize4096<true>(p.prev, p.hnw, p.eps, x);
+    if (!t) mbar_wait(bar, 0);
+#else
     normalize4096(p.prev, p.hnw, p.eps, x);
     asm volatile("cp.async.wait_all;" ::: "memory");
+#endif
     __syncthreads();
     float acc[1][2] = {};
     // Two warps share a feature. Even warps own hidden partials 4,5.
     // Odd warps own 6,7. Each partial is reduced in the original order.
+#ifdef H98_OPT
+    project2<1, true>((const u16*)sm + warp*2*KS, x + (warp&1)*2*KS, acc);
+#else
     project2<1>((const u16*)sm + warp*2*KS, x + (warp&1)*2*KS, acc);
+#endif
     if (!lane) part[warp] = make_float2(acc[0][0], acc[0][1]);
     __syncthreads();
     // One warp pushes four independent FP32 partials to all eight peers.
     // The next warp fetches the cached embedding concurrently.
     if (warp == 0) {
       const int peer = lane>>2, feature = lane&3;
+#ifdef H98_OPT
+      const u64 off = base + AR_OFF + partial_offset(p, c, p.rank, feature);
+#else
       const u64 off = base + AR_OFF + (c*4+feature)*16;
       const u64 dst = p.ws[peer] + off + (u64)p.rank*p.slot_bytes;
+#endif
       const float2 lo = part[2*feature], hi = part[2*feature+1];
+#ifdef H98_OPT
+      if (lane < 4) {
+        asm volatile("multimem.st.relaxed.sys.global.v4.f32 [%0], {%1,%2,%3,%4};" ::
+            "l"(push_mc + off), "f"(lo.x), "f"(lo.y), "f"(hi.x), "f"(hi.y) : "memory");
+      }
+      const u64 src = p.ws[p.rank] + base + AR_OFF + partial_offset(p, c, peer, feature);
+#else
       st4_sys(dst, __float_as_uint(lo.x), __float_as_uint(lo.y),
                    __float_as_uint(hi.x), __float_as_uint(hi.y));
       const u64 src = p.ws[p.rank] + off + (u64)peer*p.slot_bytes;
+#endif
       u32 a,b,d,e;
       int spin_ = 0;
       do {
@@ -285,7 +377,7 @@ extern "C" __global__ void __launch_bounds__(NT) draft_hop_table8(const __grid_c
 
 
 class ProjectedEmbeddings:
-    def __init__(self, source, full, emb, enorm, eps, vocab, rank, early):
+    def __init__(self, source, full, emb, enorm, eps, vocab, rank, early, push_mc=None):
         assert torch.cuda.get_device_capability() == (10, 3)
         assert torch.cuda.get_device_properties(full.device).multi_processor_count >= 139
         assert vocab == 154880
@@ -297,15 +389,20 @@ class ProjectedEmbeddings:
             and t.data_ptr() % 16 == 0 for t in (full, emb, enorm)
         )
         self.vocab = vocab
+        self.exchange = 25 if push_mc is not None else 0
+        enabled = bool(self.exchange)
+        symbol = "draft_hop_table8_x25" if enabled else "draft_hop_table8"
+        flags = ("-DH98_OPT",) if enabled else ()
+        self.extra_args = [ctypes.c_uint64(push_mc)] if enabled else []
         self.kernels = []
         for trig in range(1 + int(early)):
             code = jit.compile_source(
                 source + TABLE_SOURCE, f"h98_table8_{trig}", "sm_103a",
                 ("-std=c++17", "-DTP4_M1=0", "-DW=8", "-DKS=1024",
-                 f"-DH143_TRIG={trig}",
+                 *flags, f"-DH143_TRIG={trig}",
                  f"-DSPINMAX={int(os.getenv('SGLANG_OPT_NEXTN_DRAFT_HOP_SPINMAX', '0'))}"),
             )
-            self.kernels.append(jit.load(code, "draft_hop_table8", (256, 1, 1), 5 * 8192))
+            self.kernels.append(jit.load(code, symbol, (256, 1, 1), 5 * 8192))
         norm = jit.load(code, "embed_norm", (256, 1, 1), 0)
         project = jit.load(code, "embed_project", (256, 1, 1), 0)
         self.w = full[rank*512:(rank+1)*512, 4096:].contiguous()
@@ -323,4 +420,4 @@ class ProjectedEmbeddings:
     def launch(self, params, trig):
         params.wsl = self.w.data_ptr()
         params.emb = self.table.data_ptr()
-        jit.launch(self.kernels[trig], (139, 1, 1), [params], torch.cuda.current_stream().cuda_stream)
+        jit.launch(self.kernels[trig], (139, 1, 1), [params, *self.extra_args], torch.cuda.current_stream().cuda_stream)

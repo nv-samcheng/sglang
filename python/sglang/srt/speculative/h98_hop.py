@@ -89,7 +89,7 @@ def _table_multicast(group, plane, flag):
         return None
     if (
         plane.world != tp or plane.rank != group.rank_in_group or len(plane.ptrs) != tp
-        or plane.slot_bytes % 16 or not 65536 + 4096 <= plane.slot_bytes < 2**32
+        or plane.slot_bytes % 16 or not 65536 + (4096 if tp == 16 else 8192) <= plane.slot_bytes < 2**32
         or not all(p and p % 16 == 0 for p in plane.ptrs)
     ):
         raise RuntimeError("Invalid H98 CA-v2 push plane")
@@ -156,8 +156,12 @@ def state_for(model) -> Optional[object]:
                     st.prepare_table8(
                         w.detach(), emb.weight, model.enorm.weight,
                         model.enorm.variance_epsilon, st.vocab,
+                        push_mc=_table_multicast(group, plane, "SGLANG_OPT_NEXTN_EH_TABLE8_FAST"),
                     )
-                    _log_once("table8", "using TP8 projected embedding table for one-row draft decode")
+                    _log_once(
+                        "table8", "using TP8 projected embedding table for one-row draft decode (exchange=%d)",
+                        st.table8.exchange,
+                    )
                 if C1 and tp4_shard and os.getenv("SGLANG_OPT_NEXTN_EH_TABLE") == "1":
                     st.prepare_table(
                         eh.h98_full_weight, emb.weight, model.enorm.weight,

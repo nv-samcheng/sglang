@@ -541,12 +541,12 @@ class HopState:
             SOURCE, weight, emb, enorm, eps, vocab, self.rank, _H143_HOP_TRIG,
         )
 
-    def prepare_table8(self, weight, emb, enorm, eps, vocab):
+    def prepare_table8(self, weight, emb, enorm, eps, vocab, push_mc=None):
         from sglang.kernels.ops.speculative.h98_table8 import ProjectedEmbeddings
 
         assert self.world == 8
         self.table8 = ProjectedEmbeddings(
-            SOURCE, weight, emb, enorm, eps, vocab, self.rank, _H143_HOP_TRIG,
+            SOURCE, weight, emb, enorm, eps, vocab, self.rank, _H143_HOP_TRIG, push_mc,
         )
 
 
