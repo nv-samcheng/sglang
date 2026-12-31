@@ -148,9 +148,11 @@ def _h87_q6_module():
 # DSA_INDEXER_STREAM_SCHED path): a single request's verify /
 # draft-extend rows on sgl-nvidia-mega's paged_logits_h109 (no schedule metadata, tiles grabbed from a device
 # counter, double-buffered TMEM drain) instead of paged_logits_q6_fp8. Bit-identical logits (kb-h109 bench, 0
-# mismatches 32k-557k). =2: the kernel reads the context length / block table and starts the index-K loads before
-# griddepcontrol.wait (their writers are joined streams, full graph edges; q / weights are read after the wait).
+# mismatches 32k-557k). Mode 2 prefetches the first two index-K tiles per CTA before the dependency wait.
+# Mode 1 uses the same H109 kernel and waits before reading lengths, page tables, index K and scales.
 _H109_LOGITS = 2 if os.environ.get("SGLANG_OPT_DSA_VERIFY_LOGITS_B1_DYNAMIC_TILES", "0").strip() not in ("", "0") else 0
+if _H109_LOGITS and os.environ.get("SGLANG_OPT_DSA_H109_WAIT_INPUTS", "0").strip() == "1":
+    _H109_LOGITS = 1
 _H109 = None
 
 
