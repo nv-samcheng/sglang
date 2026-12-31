@@ -75,13 +75,14 @@ from sglang.srt.layers.quantization.unquant import (
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel
 
 logger = logging.getLogger(__name__)
 
@@ -366,6 +367,9 @@ class ErgoModel(nn.Module):
             # A collective: every rank makes the multimem buffers here, before
             # the KV cache is sized and CUDA graphs are captured.
             plane = _sp.get_multimem_plane(c.hidden_size)
+            prefill_graphs = get_exec().graph.cuda_graph_config.prefill
+            if prefill_graphs.backend == Backend.BREAKABLE:
+                _sp.check_prefill_graph_buckets(prefill_graphs.bs)
             if (
                 _SP_ATTN_PEER_MIN_TOKENS > 0
                 and plane is not None
@@ -377,6 +381,20 @@ class ErgoModel(nn.Module):
                 and c.head_dim == 128
                 and self.compute_dtype == torch.bfloat16
             ):
+                if (
+                    envs.SGLANG_OPT_ERGO_SP_PREFILL_GRAPH.get()
+                    and prefill_graphs.backend == Backend.BREAKABLE
+                    and prefill_graphs.bs
+                    and _sp.min_tokens()
+                    < _SP_ATTN_PEER_MIN_TOKENS
+                    <= max(prefill_graphs.bs)
+                    and _SP_ATTN_PEER_MIN_TOKENS - 1 not in prefill_graphs.bs
+                ):
+                    raise ValueError(
+                        "Ergo SP attention peer exchange needs a prefill graph "
+                        f"bucket at {_SP_ATTN_PEER_MIN_TOKENS - 1} to preserve "
+                        "the live-token threshold across replay."
+                    )
                 from sglang.srt.layers.communication.ergo_sp_exchange import (
                     ErgoSPExchange,
                 )
@@ -421,7 +439,12 @@ class ErgoModel(nn.Module):
                 aux.append(res.to(self.compute_dtype))
         if sp is not None:
             # Every token's outputs: the LM head and the draft read all of them.
-            return sp.gather_outputs(hidden, aux)
+            hidden, packed = sp.gather_outputs(hidden, aux)
+            if packed is not None and is_in_breakable_cuda_graph():
+                # One output buffer serves every captured bucket, so keep the
+                # replicated path's per-layer list.
+                return hidden, list(packed.split(self.config.hidden_size, dim=-1))
+            return hidden, packed
         return hidden, aux or None
 
     def _ar_norm_comm(self, fb, num_tokens: int):
@@ -1623,7 +1646,9 @@ class ErgoMoEFeedForward(nn.Module):
             # SGLANG_ERGO_MEGA_MOE_SEQ_PARALLEL: this rank's rows in, this rank's
             # rows out (the slice the replicated path routes), with no broadcast
             # of the result.
-            return forward_ergo_mega_moe_rows(self, x, sp.num_real_rows)
+            return forward_ergo_mega_moe_rows(
+                self, x, sp.num_real_rows, live_rows=sp.live_rows
+            )
         if self.allreduce_ep:
             # Every rank runs its own experts on every token; the partial sums
             # are reduce-scattered onto the rows instead of all-reduced.

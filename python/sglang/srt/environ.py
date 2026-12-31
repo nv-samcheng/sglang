@@ -3395,6 +3395,12 @@ class Envs:
     # rank's rows (two today); bit-identical (same per-row reductions and
     # roundings).
     SGLANG_OPT_ERGO_PREFILL_FUSE_FFN_OUT_NORMS = EnvBool(False)
+    # The sequence-parallel extend above inside breakable prefill CUDA graphs: a
+    # captured bucket of at least ..._SEQ_PARALLEL_MIN_TOKENS tokens takes the
+    # sequence-parallel row layout of its padded token count (MegaMoE routes the
+    # padding rows to no expert), so --cuda-graph-max-bs-prefill can cover large
+    # extends. Off: graph passes keep the replicated path.
+    SGLANG_OPT_ERGO_SP_PREFILL_GRAPH = EnvBool(False)
 
     # ===================================================================
     # Symmetric memory

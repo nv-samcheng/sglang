@@ -192,7 +192,8 @@ def _log_ergo_native_limits(request, response) -> None:
             reason = final
         tokens = getattr(response.usage, "completion_tokens", None)
     limit = envs.SGLANG_MAX_NEW_TOKENS_LIMIT.get()
-    logger.info(
+    # Uvicorn enables INFO on the HTTP server logger in spawned tokenizer workers.
+    logging.getLogger("sglang.srt.entrypoints.http_server").info(
         "ERGO_NATIVE_LIMITS count=1 reason=%s requested=262144 limit=%d completion_tokens=%d",
         reason,
         limit if limit is not None else -1,

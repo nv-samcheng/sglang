@@ -124,6 +124,30 @@ class TestSeqShardLayout(CustomTestCase):
         with self.assertRaises(ValueError):
             self._shard(13, 4, 0).reduce_scatter(torch.zeros(12, 8))
 
+    def test_live_rows_partition_a_replays_live_tokens(self):
+        """A graph replay pads its live tokens up to the captured bucket, whose
+        num_real_rows counts the padding: the ranks' live_rows must cover exactly
+        the live tokens, as the int32 count the MoE padding mask reads."""
+        for bucket, live in ((2304, 2049), (4608, 4097), (2304, 2304), (2304, 1700)):
+            count = torch.tensor([live], dtype=torch.int32)
+            shards = [
+                sp.SeqShard(
+                    bucket,
+                    SimpleNamespace(world_size=8, rank_in_group=r),
+                    hidden_size=8,
+                    num_token_non_padded=count,
+                )
+                for r in range(8)
+            ]
+            covered = [
+                t
+                for s in shards
+                for t in range(s.first_row, s.first_row + int(s.live_rows))
+            ]
+            self.assertEqual(covered, list(range(live)), (bucket, live))
+            self.assertTrue(all(s.live_rows.dtype == torch.int32 for s in shards))
+        self.assertIsNone(self._shard(2304, 8, 7).live_rows)
+
 
 class TestSeqShardCollectives(CustomTestCase):
     def test_gather_row_parallel_and_outputs(self):
@@ -307,6 +331,72 @@ class TestPrefillSeqShardDecision(CustomTestCase):
             ForwardMode.IDLE,
         ):
             self.assertIsNone(self._decide(mode, 4096), mode)
+
+    def test_graph_passes_need_the_breakable_opt_in(self):
+        """A captured pass replays one frozen row layout: only breakable prefill
+        graphs under SGLANG_OPT_ERGO_SP_PREFILL_GRAPH take the sequence-parallel
+        layout; any other capture stays replicated whatever the flag."""
+        group = SimpleNamespace(world_size=4, rank_in_group=1)
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND, num_token_non_padded=None
+        )
+
+        def decide(flag, in_breakable, capturing):
+            with (
+                envs.SGLANG_ERGO_PREFILL_SEQ_PARALLEL_MIN_TOKENS.override(512),
+                envs.SGLANG_OPT_ERGO_SP_PREFILL_GRAPH.override(flag),
+                patch.object(
+                    sp,
+                    "get_parallel",
+                    return_value=SimpleNamespace(attn_tp_group=group),
+                ),
+                patch.object(sp, "get_multimem_plane", return_value=None),
+                patch.object(
+                    sp, "is_in_breakable_cuda_graph", return_value=in_breakable
+                ),
+                patch.object(
+                    torch.cuda, "is_current_stream_capturing", return_value=capturing
+                ),
+            ):
+                return sp.prefill_seq_shard(batch, 1024, 8)
+
+        self.assertIsNone(decide(False, True, True))
+        self.assertIsNone(decide(False, True, False))
+        # Capture and its warmup both take the bucket's layout.
+        self.assertEqual(decide(True, True, True).rows, 256)
+        self.assertEqual(decide(True, True, False).rows, 256)
+        self.assertIsNone(decide(True, False, True))
+
+    def test_graph_buckets_keep_live_counts_on_the_eager_side(self):
+        """Under SGLANG_OPT_ERGO_SP_PREFILL_GRAPH, live passes of min_tokens - 1
+        or fewer tokens must not round up to a sequence-parallel bucket."""
+
+        def check(flag, buckets, min_tokens=2048, gathered=False):
+            with (
+                envs.SGLANG_OPT_ERGO_SP_PREFILL_GRAPH.override(flag),
+                envs.SGLANG_ERGO_PREFILL_SEQ_PARALLEL_MIN_TOKENS.override(min_tokens),
+                patch.object(sp, "require_gathered_buffer", return_value=gathered),
+            ):
+                sp.check_prefill_graph_buckets(buckets)
+
+        check(True, [1024, 1792, 2047, 2048, 4096])
+        # At min_tokens=1 every nonempty bucket uses sequence parallelism.
+        # No zero bucket is needed, but the replay count must still be global.
+        check(True, [4, 8], min_tokens=1)
+        with self.assertRaises(ValueError):
+            check(True, [4, 8], min_tokens=1, gathered=True)
+        # No bucket reaches the threshold: every replay is replicated.
+        check(True, [1024, 1792])
+        check(True, [1024, 1792], gathered=True)
+        check(False, [1792, 2048, 4096])
+        with self.assertRaises(ValueError):
+            check(True, [1792, 2048, 4096])
+        with self.assertRaises(ValueError):
+            check(True, [4096, 8192])
+        # A gathered buffer makes the replay's count rank-local (live_rows
+        # needs the global one).
+        with self.assertRaises(ValueError):
+            check(True, [1024, 1792, 2047, 2048, 4096], gathered=True)
 
     def test_requested_follows_the_moe_backend(self):
         parallel = SimpleNamespace(attn_tp_size=4)

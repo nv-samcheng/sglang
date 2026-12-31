@@ -314,15 +314,20 @@ def forward_ergo_mega_moe(
 
 @torch.no_grad()
 def forward_ergo_mega_moe_rows(
-    module: ErgoMoEFeedForward, hidden_states: torch.Tensor, num_real_rows: int
+    module: ErgoMoEFeedForward,
+    hidden_states: torch.Tensor,
+    num_real_rows: int,
+    live_rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Routed experts' output for this rank's rows of a sequence-parallel extend,
     ``[rows, hidden]`` BF16.
 
     ``hidden_states`` is this rank's ``ceil(T / tp)`` rows: the first
     ``num_real_rows`` are tokens and the rest zero padding, which gets no routes
-    and a zero output row. Every EP rank passes the same number of rows, so all
-    make the same launches with the same token count.
+    and a zero output row. In a prefill graph pass ``live_rows`` (device int32
+    ``[1]``) bounds the rows of the replay's live tokens, and the rows past it get
+    no routes either. Every EP rank passes the same number of rows, so all make
+    the same launches with the same token count.
     """
     if not getattr(module.experts, "_mega_moe_weights_built", False):
         raise RuntimeError("Ergo MegaMoE weights are not built.")
@@ -335,7 +340,14 @@ def forward_ergo_mega_moe_rows(
     for chunk_start in range(0, rows, capacity):
         chunk = min(capacity, rows - chunk_start)
         part = hidden_states[chunk_start : min(chunk_start + chunk, num_real_rows)]
-        _route_into_buffer(module, buf, part)
+        bound = None
+        if live_rows is not None:
+            bound = (
+                live_rows
+                if chunk_start == 0
+                else (live_rows - chunk_start).clamp(min=0)
+            )
+        _route_into_buffer(module, buf, part, num_token_non_padded=bound)
         _launch(module, buf, out[chunk_start : chunk_start + chunk], broadcast_y=False)
     return out
 
@@ -499,10 +511,13 @@ def _route_into_buffer(
     rows: torch.Tensor,
     *,
     launch_rows: int | None = None,
+    num_token_non_padded: torch.Tensor | None = None,
 ) -> None:
     """Route local rows, masking padding up to the launch row count.
 
     With no explicit launch size the stock path clears through capacity.
+    ``num_token_non_padded``: a device bound on the routed ``rows``, overriding
+    the forward context's (the pass's global count).
     """
     from sglang.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
 
@@ -516,7 +531,9 @@ def _route_into_buffer(
         and _try_fused_gate_dispatch(module, buf, rows, logits, launch_rows)
     ):
         return
-    topk_output = module.topk_router(rows, logits)
+    topk_output = module.topk_router(
+        rows, logits, num_token_non_padded=num_token_non_padded
+    )
     mega_moe_pre_dispatch(
         rows,
         topk_output.topk_ids.to(torch.int32),
