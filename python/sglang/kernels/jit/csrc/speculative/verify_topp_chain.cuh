@@ -739,7 +739,12 @@ __global__ void __launch_bounds__(kThreads / 2, 1) logical_sampler(const Params 
 #pragma unroll
   for (uint32_t k = 0; k < kWords; ++k) {
     const uint32_t idx = offset + k * kPhysical;
+#ifdef SGLANG_GLM53_TOPP_LOAD_BASE
+    // Keep the strided offset outside the per-word address calculation.
+    e[k] = idx < p.vocab ? __ldg(src + offset + k * kPhysical) : -INFINITY;
+#else
     e[k] = idx < p.vocab ? __ldg(src + idx) : -INFINITY;
+#endif
   }
 
   float raw_max = -INFINITY;

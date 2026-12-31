@@ -35,6 +35,8 @@ CLUSTER = 8
 THREADS = int(os.environ.get("SGLANG_OPT_SPEC_CHAIN_TOPP_THREADS", "1024"))
 assert THREADS in (256, 384, 512, 768, 1024), THREADS
 MAX_ITEMS = 32
+# The compiler flag also differentiates JIT build keys between serving processes.
+_LOAD_BASE = os.environ.get("SGLANG_OPT_SPEC_CHAIN_TOPP_LOAD_BASE") == "1"
 # The served bound (at 1024 threads), independent of the H77 thread override.
 MAX_VOCAB = CLUSTER * 1024 * MAX_ITEMS
 MAX_ROWS = 65535
@@ -128,6 +130,7 @@ def _finish_module(items: int, argmax: bool, use_pdl: bool) -> Module:
         *args,
         cuda_files=["speculative/verify_topp_chain.cuh"],
         cuda_wrappers=[("run", f"verify_topp_chain_finish<{args}>")],
+        extra_cuda_cflags=["-DSGLANG_GLM53_TOPP_LOAD_BASE"] if _LOAD_BASE else None,
     )
 
 
@@ -182,7 +185,9 @@ def verify_topp_chain_finish(
         int(top_ps is not None),
         seed,
     )
-    log_dispatch_once("verify_topp_chain_finish", __file__, batch=bs, width=width, raw=raw)
+    log_dispatch_once(
+        "verify_topp_chain_finish", __file__, batch=bs, width=width, raw=raw, load_base=int(_LOAD_BASE)
+    )
     predict, indices, length, bonus, correct = o.split([n, n, bs, bs, bs])
     ids, last, track, select, new_seq = z.split([n, bs, bs, bs, bs])
     return (
