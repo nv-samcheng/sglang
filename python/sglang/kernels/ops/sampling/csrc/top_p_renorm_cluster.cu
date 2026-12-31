@@ -49,6 +49,15 @@ inline int plan_launch_sm107(int B, int V) {
   return topp::plan_launch(B, V);
 }
 
+#ifdef SGLANG_ERGO_TOP_P_SM103_PLAN
+// GB300 co-schedules only seven config-1 clusters (16 x 1024 threads), so 8-9 rows ran in two
+// waves; config 3 keeps the 16 row slices with 512 threads, 3 CTAs/SM (the B <= 20 choice).
+inline int plan_launch_sm103(int B, int V) {
+  if ((V + 15) / 16 >= 4096 && V > 200000 && B <= 9) return 3;
+  return topp::plan_launch(B, V);
+}
+#endif
+
 }  // namespace
 
 // probs: [B, V] float32, top_p: [B] float32, renorm_probs: [B, V] float32 (uninitialised is
@@ -79,7 +88,13 @@ void top_p_renorm_cluster(TensorView probs, TensorView top_p, TensorView renorm_
   cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, probs.device().device_id);
   const int B = static_cast<int>(batch_size);
   const int V = static_cast<int>(vocab_size);
+#ifdef SGLANG_ERGO_TOP_P_SM103_PLAN
+  const int config = (major == 10 && minor == 7)   ? plan_launch_sm107(B, V)
+                     : (major == 10 && minor == 3) ? plan_launch_sm103(B, V)
+                                                   : topp::plan_launch(B, V);
+#else
   const int config = (major == 10 && minor == 7) ? plan_launch_sm107(B, V) : topp::plan_launch(B, V);
+#endif
   const float* in = static_cast<const float*>(probs.data_ptr());
   const float* p = static_cast<const float*>(top_p.data_ptr());
   float* out = static_cast<float*>(renorm_probs.data_ptr());

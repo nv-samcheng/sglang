@@ -672,6 +672,8 @@ class Envs:
     # the probs are within ~4e-6 relative of torch's, and the kept set can differ from
     # AIR's only at the nucleus boundary (AIR's float32 masses vs exact fixed-point ones).
     SGLANG_OPT_SPEC_VERIFY_FAST_PROBS = EnvBool(False)
+    # With FAST_PROBS on GB300 (10.3): rows <= 9 of the cluster top-p take launch config 3.
+    SGLANG_OPT_ERGO_TOP_P_SM103_PLAN = EnvBool(False)
     # Deterministic AIR top-p renorm (FlashInfer top_p_renorm_probs, is_deterministic):
     # the same init and radix kernels, then its one-CTA-per-row apply kernel split over
     # many CTAs (kernels/ops/sampling/csrc/air_top_p_split_apply.cu, FlashInfer JIT).

@@ -32,8 +32,11 @@ from typing import Dict, Optional, Set, Tuple
 
 import torch
 
+from sglang.srt.environ import envs
+
 logger = logging.getLogger(__name__)
 
+_SM103_PLAN = envs.SGLANG_OPT_ERGO_TOP_P_SM103_PLAN.get()
 _ARCHES = {(10, 3): "sm103", (10, 7): "sm107"}
 _SERVED_VOCAB = 262144
 _SERVED_MAX_ROWS = 320
@@ -44,21 +47,26 @@ _built: Set[Tuple[int, int]] = set()
 
 
 @functools.lru_cache(maxsize=None)
-def _module(capability: Tuple[int, int]):
+def _module(capability: Tuple[int, int], sm103_plan: bool = False):
     arch = _ARCHES[capability]
     try:
         from flashinfer.jit import core as jit_core
         from flashinfer.jit import env as jit_env
 
+        name = f"sgl_top_p_renorm_cluster_{arch}"
+        flags = list(getattr(jit_core, f"{arch}a_nvcc_flags"))
+        if sm103_plan and capability == (10, 3):
+            name += "_gb300_plan"
+            flags.append("-DSGLANG_ERGO_TOP_P_SM103_PLAN=1")
         spec = jit_core.gen_jit_spec(
-            f"sgl_top_p_renorm_cluster_{arch}",
+            name,
             [Path(__file__).resolve().parent / "csrc" / "top_p_renorm_cluster.cu"],
-            extra_cuda_cflags=getattr(jit_core, f"{arch}a_nvcc_flags"),
+            extra_cuda_cflags=flags,
             extra_include_paths=[jit_env.FLASHINFER_CSRC_DIR],
             use_fast_math=False,
         )
         module = spec.build_and_load()
-        logger.info("Cluster top-p renorm: %s module loaded.", arch)
+        logger.info("Cluster top-p renorm: %s module loaded.", name)
         return module
     except Exception:  # noqa: BLE001
         logger.warning(
@@ -105,7 +113,7 @@ def top_p_renorm_probs_cluster(
     if capability not in _built and torch.cuda.is_current_stream_capturing():
         # Never build or load inside a capture; the AIR path is capture-safe.
         return None
-    module = _module(capability)
+    module = _module(capability, _SM103_PLAN)
     _built.add(capability)
     if module is None:
         return None
