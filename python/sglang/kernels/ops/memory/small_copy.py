@@ -57,7 +57,64 @@ def _small_copy_kernel(
             tl.store(dst + dst_offset, values, offsets < sizes[i])
 
 
-def try_small_copy(dsts, srcs, max_numel=8192, pdl_kwargs=None):
+@triton.jit
+def _h88_dense_row_copy_kernel(
+    sources,
+    destinations,
+    hidden_src,
+    hidden_dst,
+    SIZES: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Exactly one program per small contiguous integer field. Hidden rows
+    # consume separate, equally sized programs and contain no padding.
+    pid = tl.program_id(0)
+    if pid >= len(SIZES):
+        hidden_idx = (pid - len(SIZES)) * BLOCK + tl.arange(0, BLOCK)
+        x = hidden_src.to(tl.pointer_type(tl.uint16))
+        y = hidden_dst.to(tl.pointer_type(tl.uint16))
+        tl.store(y + hidden_idx, tl.load(x + hidden_idx))
+    else:
+        for i in tl.static_range(len(SIZES)):
+            if pid == i:
+                off = tl.arange(0, 32)
+                vals = tl.load(sources[i] + off, off < SIZES[i], other=0)
+                tl.store(destinations[i] + off, vals, off < SIZES[i])
+
+
+def _try_dense_row_copy(dsts, srcs, sizes):
+    # Called within try_small_copy after dtype, size, layout and alias checks.
+    if not (
+        len(dsts) in (10, 11)
+        and 0 < min(sizes[:-1]) <= max(sizes[:-1]) <= 32
+        and sizes[-1] in (24576, 49152, 73728, 98304)
+        and (len(dsts) == 10 or sizes[-1] == 24576)
+        and dsts[-1].dtype == torch.bfloat16
+        and dsts[-1].ndim == 2
+        and dsts[-1].shape[1] == 4096
+        and torch.cuda.get_device_capability(dsts[-1].device) == (10, 3)
+        and all(d.dtype in (torch.int32, torch.int64) for d in dsts[:-1])
+        and all(
+            d.dtype == s.dtype and d.is_contiguous() and s.is_contiguous()
+            for d, s in zip(dsts, srcs)
+        )
+    ):
+        return False
+    block = 1024 if sizes[-1] in (24576, 98304) else 512
+    grid = (len(dsts) - 1 + sizes[-1] // block,)
+    _h88_dense_row_copy_kernel[grid](
+        tuple(srcs[:-1]),
+        tuple(dsts[:-1]),
+        srcs[-1],
+        dsts[-1],
+        tuple(sizes[:-1]),
+        BLOCK=block,
+        num_warps=4,
+    )
+    return True
+
+
+def try_small_copy(dsts, srcs, max_numel=8192, pdl_kwargs=None, dense_row=False):
     if len(dsts) < 2 or len(dsts) != len(srcs):
         return False
     supported = (
@@ -131,6 +188,10 @@ def try_small_copy(dsts, srcs, max_numel=8192, pdl_kwargs=None):
         for other_first, other_last in dst_ranges[:i]:
             if first < other_last and other_first < last:
                 return False
+    if dense_row:
+        if pdl_kwargs:
+            return False
+        return _try_dense_row_copy(dsts, srcs, sizes)
     largest = max(sizes)
     if largest:
         # H88: a larger block when a field exceeds the 8192-element default (fewer idle CTAs).

@@ -702,30 +702,39 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         from sglang.srt.speculative import h88_glue
 
         h88_hidden = False
+        dense_row = h88_glue.dense_row_copy()
+        grouped_row = h88_glue.de_copy()
         if (
-            h88_glue.de_copy()
+            (dense_row or grouped_row)
             and buffers.hidden_states is not None
             and forward_batch.spec_info.hidden_states is not None
             and forward_batch.spec_info.hidden_states.shape[1]
             == buffers.hidden_states.shape[1]
-            and forward_batch.spec_info.hidden_states.numel() <= 65536
             and copy_dsts
             and copy_dsts[0].is_cuda
         ):
-            # H88 DE_COPY: at small batch the hidden-state rows join the grouped small copy
-            # (one launch for every field instead of the foreach copy plus a memcpy node).
             from sglang.kernels.ops.memory.small_copy import try_small_copy
 
-            h88_hidden = try_small_copy(
-                copy_dsts + [buffers.hidden_states[:num_tokens]],
-                copy_srcs + [forward_batch.spec_info.hidden_states],
-                max_numel=65536,
-                pdl_kwargs=h88_glue.pdl_kwargs(),
-            )
-            if h88_hidden:
-                h88_glue.stats["hidden_elements"] += (
-                    forward_batch.spec_info.hidden_states.numel()
+            hidden = forward_batch.spec_info.hidden_states
+            if dense_row and hidden.numel() <= 98304:
+                h88_hidden = try_small_copy(
+                    copy_dsts + [buffers.hidden_states[:num_tokens]],
+                    copy_srcs + [hidden],
+                    max_numel=98304,
+                    pdl_kwargs=h88_glue.pdl_kwargs(),
+                    dense_row=True,
                 )
+                if h88_hidden:
+                    h88_glue.stats["dense_fields"] += len(copy_dsts)
+            if not h88_hidden and grouped_row and hidden.numel() <= 65536:
+                h88_hidden = try_small_copy(
+                    copy_dsts + [buffers.hidden_states[:num_tokens]],
+                    copy_srcs + [hidden],
+                    max_numel=65536,
+                    pdl_kwargs=h88_glue.pdl_kwargs(),
+                )
+            if h88_hidden:
+                h88_glue.stats["hidden_elements"] += hidden.numel()
         if not h88_hidden:
             _grouped_foreach_copy_(copy_dsts, copy_srcs)
 

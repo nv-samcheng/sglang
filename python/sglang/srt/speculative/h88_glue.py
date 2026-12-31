@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 META_FOLD_ENV = "SGLANG_OPT_SPEC_VERIFY_META_FOLD"
 DE_COPY_ENV = "SGLANG_OPT_SPEC_DRAFT_EXTEND_FUSED_ROW_COPY"
+DENSE_ROW_ENV = "SGLANG_OPT_SPEC_DENSE_ROW_COPY"
 PDL_ENV = "SGLANG_OPT_SPEC_ACCEPT_GLUE_PDL"
 EVFORK_ENV = "SGLANG_OPT_SPEC_VERIFY_EVENT_FORK"
 
@@ -49,6 +50,10 @@ def meta_fold() -> bool:
 
 def de_copy() -> bool:
     return _on(DE_COPY_ENV)
+
+
+def dense_row_copy() -> bool:
+    return _on(DENSE_ROW_ENV)
 
 
 def pdl() -> bool:
@@ -72,6 +77,7 @@ stats = {
     "substituted": 0,
     "folded_fields": 0,
     "hidden_elements": 0,
+    "dense_fields": 0,
 }
 _logged = set()
 
