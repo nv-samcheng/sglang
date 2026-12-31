@@ -2081,6 +2081,8 @@ class Envs:
     # concurrent with the shared expert, joined right before the MegaMoE launch.
     # Same kernels and inputs, so bit-identical routes and outputs.
     SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM = EnvBool(False)
+    # Fuse the Ergo top-8 gate with MegaMoE input quantization on GB300.
+    SGLANG_OPT_ERGO_MEGA_MOE_FUSED_GATE = EnvBool(False)
 
     # ===================================================================
     # Top-k kernels

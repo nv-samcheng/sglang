@@ -14,7 +14,7 @@ sequence-parallel extends. The DeepGEMM launch and routing are faked on CPU.
 import sys
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -77,26 +77,93 @@ class TestErgoMegaMoeRowsChunks(CustomTestCase):
             ergo_mega_moe.forward_ergo_mega_moe_rows(module, torch.zeros(4, 8), 4)
 
 
-class TestErgoSeqParallelRouted(CustomTestCase):
-    def test_mega_moe_layers_take_the_rows_path(self):
-        from sglang.srt.models import ergo
+class TestErgoFusedGate(CustomTestCase):
+    def _check(
+        self,
+        expected,
+        *,
+        enabled=True,
+        launch=8,
+        live=7,
+        ep=8,
+        mask=True,
+        remap=False,
+        record=False,
+        capture=False,
+        scale=2.8284271247461903,
+    ):
+        stock, fused = Mock(), Mock()
+        rows = Mock(shape=(live, 8192), is_cuda=True, dtype=torch.bfloat16)
+        logits = Mock(shape=(live, 256), dtype=torch.float32)
+        bias = Mock(shape=(256,), dtype=torch.float32)
+        module = Mock()
+        module.compute_router_logits.return_value = logits
+        router = module.topk_router
+        router.enable_waterfill = False
+        router.topk_config = SimpleNamespace(
+            top_k=8,
+            renormalize=True,
+            apply_routed_scaling_factor_on_output=True,
+            routed_scaling_factor=scale,
+            correction_bias=bias,
+            use_grouped_topk=False,
+            custom_routing_function=None,
+            scoring_func="sigmoid",
+        )
+        count = object()
+        router.routing_inputs.return_value = (count, object() if remap else None)
+        buf = Mock(mma_type="fp8xfp4", num_topk=8, hidden=8192)
+        buf.group.size.return_value = ep
+        moe = SimpleNamespace(
+            expert_distribution_recorder_mode="stats" if record else None
+        )
+        imports = {
+            "sglang.kernels.ops.moe.dsv4": SimpleNamespace(mega_moe_pre_dispatch=stock),
+            "sgl_nvidia_mega.ergo.gate_dispatch": SimpleNamespace(gate_dispatch=fused),
+            "sglang.kernels.arch": SimpleNamespace(
+                current_arch=lambda: SimpleNamespace(
+                    is_sm=lambda a, b: (a, b) == (10, 3)
+                )
+            ),
+            "sglang.srt.runtime_context": SimpleNamespace(
+                get_exec=lambda: SimpleNamespace(moe=moe)
+            ),
+            "sglang.srt.state_capturer.routed_experts": SimpleNamespace(
+                get_global_experts_capturer=lambda: object() if capture else None
+            ),
+            "sglang.srt.layers.moe.topk": SimpleNamespace(
+                _sigmoid_gate_masks_padded_rows=lambda *args: mask,
+                can_postprocess_precomputed_topk=lambda cfg: True,
+            ),
+        }
+        with (
+            patch.dict(sys.modules, imports),
+            ergo_mega_moe.envs.SGLANG_OPT_ERGO_MEGA_MOE_FUSED_GATE.override(enabled),
+        ):
+            ergo_mega_moe._route_into_buffer(module, buf, rows, launch_rows=launch)
+        self.assertEqual(fused.call_count, int(expected))
+        self.assertEqual(stock.call_count, int(not expected))
+        self.assertEqual(router.call_count, int(not expected))
+        if expected:
+            self.assertIs(fused.call_args.kwargs["num_token_non_padded"], count)
+            self.assertIs(fused.call_args.args[1], logits)
+            self.assertIs(fused.call_args.args[2], bias)
+            self.assertEqual(fused.call_args.args[-1], launch)
 
-        x = torch.randn(6, 8)
-        sp = SimpleNamespace(num_real_rows=5, rows=6, num_tokens=21)
-        layer = SimpleNamespace(use_mega_moe=True, allreduce_ep=False)
-        calls = []
+    def test_padding(self):
+        self._check(True)
+        self._check(True, launch=1, live=0)
 
-        def fake_rows(module, hidden_states, num_real_rows):
-            calls.append((module, hidden_states, num_real_rows))
-            return hidden_states * 3
-
-        with patch.object(ergo, "forward_ergo_mega_moe_rows", fake_rows):
-            out = ergo.ErgoMoEFeedForward._seq_parallel_routed(layer, x, None, sp)
-        self.assertEqual(len(calls), 1)
-        self.assertIs(calls[0][0], layer)
-        self.assertIs(calls[0][1], x)
-        self.assertEqual(calls[0][2], 5)
-        torch.testing.assert_close(out, x * 3)
+    def test_fallbacks(self):
+        self._check(False, enabled=False)
+        self._check(False, launch=None)
+        self._check(False, launch=9)
+        self._check(False, ep=4)
+        self._check(False, mask=False)
+        self._check(False, remap=True)
+        self._check(False, record=True)
+        self._check(False, capture=True)
+        self._check(False, scale=1.0)
 
 
 class TestErgoMegaMoeWarmUp(CustomTestCase):

@@ -409,7 +409,7 @@ class ErgoMegaMoeSideRoute:
         side.wait_stream(main)
         with torch.cuda.stream(side):
             rows = hidden_states[first : min(first + rows_per_rank, num_tokens)]
-            _route_into_buffer(module, buf, rows)
+            _route_into_buffer(module, buf, rows, launch_rows=rows_per_rank)
         # Only the side stream reads the rows: keep their memory until it has.
         hidden_states.record_stream(side)
         return cls(main, side, buf, num_tokens, num_ranks, rows_per_rank)
@@ -427,16 +427,95 @@ class ErgoMegaMoeSideRoute:
         return y[: self._num_tokens]
 
 
+def _try_fused_gate_dispatch(module, buf, rows, logits, launch_rows: int) -> bool:
+    """Fuse only the unmodified Ergo side-route gate on GB300."""
+    from sglang.kernels.arch import current_arch
+    from sglang.srt.layers.moe.topk import (
+        _sigmoid_gate_masks_padded_rows,
+        can_postprocess_precomputed_topk,
+    )
+    from sglang.srt.runtime_context import get_exec
+    from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+
+    router = module.topk_router
+    cfg = router.topk_config
+    if not (
+        rows.is_cuda
+        and current_arch().is_sm(10, 3)
+        and buf.mma_type == "fp8xfp4"
+        and buf.num_topk == 8
+        and buf.hidden == 8192
+        and buf.group.size() == 8
+        and rows.dtype == torch.bfloat16
+        and rows.is_contiguous()
+        and logits.dtype == torch.float32
+        and logits.shape == (rows.shape[0], 256)
+        and logits.is_contiguous()
+        and cfg.top_k == 8
+        and cfg.scoring_func == "sigmoid"
+        and cfg.renormalize
+        and cfg.apply_routed_scaling_factor_on_output
+        and cfg.routed_scaling_factor == 2.8284271247461903
+        and cfg.correction_bias is not None
+        and cfg.correction_bias.dtype == torch.float32
+        and cfg.correction_bias.shape == (256,)
+        and cfg.correction_bias.is_contiguous()
+        and cfg.custom_routing_function is None
+        and not cfg.use_grouped_topk
+        and not router.enable_waterfill
+        and can_postprocess_precomputed_topk(cfg)
+        and get_exec().moe.expert_distribution_recorder_mode is None
+        and get_global_experts_capturer() is None
+    ):
+        return False
+    # Keep the normal TopK path for remapping, routing overrides, and any
+    # configuration where the stock postprocess masks IDs but leaves weights.
+    count, placement = router.routing_inputs()
+    if placement is not None or (
+        count is not None
+        and not _sigmoid_gate_masks_padded_rows("sigmoid", logits, 8, 0, count)
+    ):
+        return False
+
+    from sgl_nvidia_mega.ergo.gate_dispatch import gate_dispatch
+
+    gate_dispatch(
+        rows,
+        logits,
+        cfg.correction_bias,
+        buf.x,
+        buf.x_sf,
+        buf.topk_idx,
+        buf.topk_weights,
+        launch_rows,
+        num_token_non_padded=count,
+    )
+    return True
+
+
 def _route_into_buffer(
-    module: ErgoMoEFeedForward, buf: SymmBuffer, rows: torch.Tensor
+    module: ErgoMoEFeedForward,
+    buf: SymmBuffer,
+    rows: torch.Tensor,
+    *,
+    launch_rows: int | None = None,
 ) -> None:
-    """Route ``rows`` and quantize them into the buffer's input; the buffer rows
-    from ``len(rows)`` up to the capacity get no routes."""
+    """Route local rows, masking padding up to the launch row count.
+
+    With no explicit launch size the stock path clears through capacity.
+    """
     from sglang.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
 
     # The router of ErgoMoEFeedForward._run_routed_experts (bf16 x bf16 -> fp32
     # GEMM, or the JIT GEMV at decode sizes with SGLANG_OPT_ERGO_ROUTER_GEMV).
     logits = module.compute_router_logits(rows)
+    if (
+        launch_rows is not None
+        and 1 <= launch_rows <= 8
+        and envs.SGLANG_OPT_ERGO_MEGA_MOE_FUSED_GATE.get()
+        and _try_fused_gate_dispatch(module, buf, rows, logits, launch_rows)
+    ):
+        return
     topk_output = module.topk_router(rows, logits)
     mega_moe_pre_dispatch(
         rows,
