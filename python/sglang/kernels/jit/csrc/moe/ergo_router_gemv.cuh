@@ -14,10 +14,11 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
-#include <sgl_kernel/ptx/async.cuh>
-#include <sgl_kernel/ptx/barrier.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
+
+#include <sgl_kernel/ptx/async.cuh>
+#include <sgl_kernel/ptx/barrier.cuh>
 
 #include <tvm/ffi/container/tensor.h>
 
@@ -54,7 +55,7 @@ struct ErgoRouterGemvFlatParams {
   const bf16_t* __restrict__ x;     // [M, K]
   const bf16_t* __restrict__ w;     // [E, K]
   float* __restrict__ logits;       // [M, E]
-  float* __restrict__ partials;     // [E / 32, kSlices, 32, kMaxTokens]
+  float* __restrict__ partials;     // [E / 32, kSlices, 32 * kMaxTokens] scratch
   uint32_t* __restrict__ arrivals;  // [E / 32], zero between launches
   uint32_t num_tokens;
   uint32_t num_experts;
@@ -64,15 +65,23 @@ struct ErgoRouterGemvFlatParams {
 template <uint32_t kK, uint32_t kSlices, uint32_t kSlicesPerCta>
 inline constexpr uint32_t kRouterFlatWStride = kK / kSlices * kSlicesPerCta + 8;
 
-template <uint32_t kK, uint32_t kSlices, uint32_t kSlicesPerCta, uint32_t kMaxTokens, bool kStageW>
+template <uint32_t kK, uint32_t kSlices, uint32_t kSlicesPerCta, uint32_t kMaxTokens, bool kStageW, bool kTokenMajor>
 inline constexpr uint32_t kRouterFlatDynSmem =
-    kMaxTokens * (kK / kSlices) * kSlicesPerCta * 2 + kRouterWarps * kRouterTileE * kMaxTokens * 4 +
+    kMaxTokens * ((kK / kSlices) * kSlicesPerCta + (kTokenMajor ? 8 : 0)) * 2 +
+    kRouterWarps * kRouterTileE * kMaxTokens * 4 +
     (kStageW ? kRouterTileE * kRouterFlatWStride<kK, kSlices, kSlicesPerCta> * 2 : 0);
 
 // kStageW: the CTA's 32 x (kSlicesPerCta * K / kSlices) weight slab is copied to shared memory with 16-byte cp.async
 // before the PDL wait (a few wide requests instead of the fragments' 4-byte loads), and the fragments are loaded
 // from there: the same fragments, so the same logits.
-template <uint32_t kK, uint32_t kSlices, uint32_t kSlicesPerCta, uint32_t kMaxTokens, bool kStageW, bool kUsePDL>
+template <
+    uint32_t kK,
+    uint32_t kSlices,
+    uint32_t kSlicesPerCta,
+    uint32_t kMaxTokens,
+    bool kStageW,
+    bool kUsePDL,
+    bool kTokenMajor>
 __global__ __launch_bounds__(kRouterWarps * 32, 1) void ergo_router_gemv_flat_kernel(
     const ErgoRouterGemvFlatParams __grid_constant__ p) {
   using namespace device;
@@ -81,6 +90,8 @@ __global__ __launch_bounds__(kRouterWarps * 32, 1) void ergo_router_gemv_flat_ke
   constexpr uint32_t kThreads = kRouterWarps * kWarpThreads;
   constexpr uint32_t kSliceK = kK / kSlices;
   constexpr uint32_t kCtaK = kSliceK * kSlicesPerCta;
+  // Offset successive activation rows by 16 bytes, as for the staged weights.
+  constexpr uint32_t kXStride = kCtaK + (kTokenMajor ? 8 : 0);
   constexpr uint32_t kWarpK = kSliceK / kRouterWarps;
   constexpr uint32_t kKSteps = kWarpK / kRouterTileK;
   constexpr uint32_t kCtasPerTile = kSlices / kSlicesPerCta;
@@ -93,11 +104,11 @@ __global__ __launch_bounds__(kRouterWarps * 32, 1) void ergo_router_gemv_flat_ke
   using c_frag_t = wmma::fragment<wmma::accumulator, 32, 8, 16, float>;
 
   extern __shared__ __align__(128) uint8_t dyn_smem[];
-  auto* xs = reinterpret_cast<__nv_bfloat16*>(dyn_smem);                            // [tokens, kCtaK]
-  auto* warp_part = reinterpret_cast<float*>(dyn_smem + kMaxTokens * kCtaK * 2);    // [warps][32][kMaxTokens]
+  auto* xs = reinterpret_cast<__nv_bfloat16*>(dyn_smem);                             // [tokens, kXStride]
+  auto* warp_part = reinterpret_cast<float*>(dyn_smem + kMaxTokens * kXStride * 2);  // [warps][32 * kMaxTokens]
   constexpr uint32_t kWStride = kRouterFlatWStride<kK, kSlices, kSlicesPerCta>;
   auto* wsm = reinterpret_cast<__nv_bfloat16*>(
-      dyn_smem + kMaxTokens * kCtaK * 2 + kRouterWarps * kRouterTileE * kMaxTokens * 4);  // [32][kWStride] (kStageW)
+      dyn_smem + kMaxTokens * kXStride * 2 + kRouterWarps * kRouterTileE * kMaxTokens * 4);  // [32][kWStride] (kStageW)
   __shared__ uint32_t is_last;
 
   const uint32_t first_slice = (blockIdx.x % kCtasPerTile) * kSlicesPerCta;
@@ -135,13 +146,15 @@ __global__ __launch_bounds__(kRouterWarps * 32, 1) void ergo_router_gemv_flat_ke
     const uint32_t m = i / kCtaVecs;
     const uint32_t c = i % kCtaVecs;
     ptx::cp_async_16B(
-        ptx::to_shared(xs + static_cast<uint64_t>(i) * kVec),
+        ptx::to_shared(xs + m * kXStride + c * kVec),
         p.x + static_cast<uint64_t>(m) * kK + first_slice * kSliceK + c * kVec);
   }
   ergo_router::ptx::cp_async_commit_group();
   // Pad rows of the last n-tile: their output columns are discarded, zeros keep them finite.
   for (uint32_t i = num_tokens * kCtaVecs + threadIdx.x; i < num_tiles * kRouterTileT * kCtaVecs; i += kThreads) {
-    *reinterpret_cast<uint4*>(xs + static_cast<uint64_t>(i) * kVec) = make_uint4(0, 0, 0, 0);
+    const uint32_t m = i / kCtaVecs;
+    const uint32_t c = i % kCtaVecs;
+    *reinterpret_cast<uint4*>(xs + m * kXStride + c * kVec) = make_uint4(0, 0, 0, 0);
   }
   ergo_router::ptx::cp_async_wait_all();
   __syncthreads();
@@ -155,6 +168,8 @@ __global__ __launch_bounds__(kRouterWarps * 32, 1) void ergo_router_gemv_flat_ke
     }
   }
 
+  // In token-major scratch the 32 lanes of a warp reduce adjacent experts for a
+  // single token. Keep the same WMMA operations and warp/slice summation order.
   const uint32_t outputs = kRouterTileE * num_tokens;
   float* tile_parts = p.partials + static_cast<uint64_t>(expert_tile) * kSlices * kRouterTileE * kMaxTokens;
   float* my_part = warp_part + warp * kRouterTileE * kMaxTokens;
@@ -167,23 +182,26 @@ __global__ __launch_bounds__(kRouterWarps * 32, 1) void ergo_router_gemv_flat_ke
       for (uint32_t s = 0; s < kKSteps; ++s) {
         b_frag_t b;
         wmma::load_matrix_sync(
-            b, xs + t * kRouterTileT * kCtaK + j * kSliceK + warp * kWarpK + s * kRouterTileK, kCtaK);
+            b, xs + t * kRouterTileT * kXStride + j * kSliceK + warp * kWarpK + s * kRouterTileK, kXStride);
         wmma::mma_sync(c, a[j][s], b, c);
       }
-      wmma::store_matrix_sync(my_part + t * kRouterTileT, c, kMaxTokens, wmma::mem_row_major);
+      if constexpr (kTokenMajor) {
+        wmma::store_matrix_sync(my_part + t * kRouterTileT * kRouterTileE, c, kRouterTileE, wmma::mem_col_major);
+      } else {
+        wmma::store_matrix_sync(my_part + t * kRouterTileT, c, kMaxTokens, wmma::mem_row_major);
+      }
     }
     __syncthreads();
     // This slice's partial: its 8 warps summed in warp order from zero.
-    float* slice_part = tile_parts + (first_slice + j) * kRouterTileE * kMaxTokens;  // [32][kMaxTokens]
+    float* slice_part = tile_parts + (first_slice + j) * kRouterTileE * kMaxTokens;
     for (uint32_t i = threadIdx.x; i < outputs; i += kThreads) {
-      const uint32_t e = i / num_tokens;
-      const uint32_t m = i % num_tokens;
+      const uint32_t offset = kTokenMajor ? i : (i / num_tokens) * kMaxTokens + i % num_tokens;
       float s = 0.0f;
 #pragma unroll
       for (uint32_t w = 0; w < kRouterWarps; ++w) {
-        s += warp_part[(w * kRouterTileE + e) * kMaxTokens + m];
+        s += warp_part[w * kRouterTileE * kMaxTokens + offset];
       }
-      slice_part[e * kMaxTokens + m] = s;
+      slice_part[offset] = s;
     }
     if (j + 1 < kSlicesPerCta) __syncthreads();  // warp_part is reused by the next slice
   }
@@ -199,12 +217,13 @@ __global__ __launch_bounds__(kRouterWarps * 32, 1) void ergo_router_gemv_flat_ke
   }
   __threadfence();
   for (uint32_t i = threadIdx.x; i < outputs; i += kThreads) {
-    const uint32_t e = i / num_tokens;
-    const uint32_t m = i % num_tokens;
+    const uint32_t e = kTokenMajor ? i % kRouterTileE : i / num_tokens;
+    const uint32_t m = kTokenMajor ? i / kRouterTileE : i % num_tokens;
+    const uint32_t offset = kTokenMajor ? i : e * kMaxTokens + m;
     float s = 0.0f;
 #pragma unroll
     for (uint32_t r = 0; r < kSlices; ++r) {
-      s += __ldcg(tile_parts + (r * kRouterTileE + e) * kMaxTokens + m);
+      s += __ldcg(tile_parts + r * kRouterTileE * kMaxTokens + offset);
     }
     p.logits[static_cast<uint64_t>(m) * p.num_experts + expert_tile * kRouterTileE + e] = s;
   }
@@ -212,7 +231,14 @@ __global__ __launch_bounds__(kRouterWarps * 32, 1) void ergo_router_gemv_flat_ke
   PDLTriggerSecondary<kUsePDL>();
 }
 
-template <int64_t kK, int64_t kSlices, int64_t kSlicesPerCta, int64_t kMaxTokens, bool kStageW, bool kUsePDL>
+template <
+    int64_t kK,
+    int64_t kSlices,
+    int64_t kSlicesPerCta,
+    int64_t kMaxTokens,
+    bool kStageW,
+    bool kUsePDL,
+    bool kTokenMajor = false>
 struct ErgoRouterGemvFlatKernel {
   static constexpr auto kernel = ergo_router_gemv_flat_kernel<
       static_cast<uint32_t>(kK),
@@ -220,13 +246,15 @@ struct ErgoRouterGemvFlatKernel {
       static_cast<uint32_t>(kSlicesPerCta),
       static_cast<uint32_t>(kMaxTokens),
       kStageW,
-      kUsePDL>;
+      kUsePDL,
+      kTokenMajor>;
   static constexpr uint32_t kSmem = kRouterFlatDynSmem<
       static_cast<uint32_t>(kK),
       static_cast<uint32_t>(kSlices),
       static_cast<uint32_t>(kSlicesPerCta),
       static_cast<uint32_t>(kMaxTokens),
-      kStageW>;
+      kStageW,
+      kTokenMajor>;
 
   static void
   run(const tvm::ffi::TensorView x,

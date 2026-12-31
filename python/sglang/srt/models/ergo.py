@@ -9,6 +9,8 @@ from typing import Iterable
 
 import torch
 import torch.nn.functional as F
+from torch import nn
+
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.activation.activation import relu2
 from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
@@ -80,7 +82,6 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
     is_in_breakable_cuda_graph,
 )
 from sglang.srt.runtime_context import get_parallel
-from torch import nn
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +97,11 @@ if envs.SGLANG_OPT_ERGO_ROUTER_GEMV.get() and not _ROUTER_GEMV:
     )
 _ROUTER_GEMV_SLICES_PER_CTA = envs.SGLANG_OPT_ERGO_ROUTER_GEMV_FLAT_SLICES_PER_CTA.get()
 _ROUTER_GEMV_STAGE_W = envs.SGLANG_OPT_ERGO_ROUTER_GEMV_FLAT_STAGE_W.get()
+_ROUTER_GEMV_TOKEN_MAJOR = (
+    envs.SGLANG_OPT_ERGO_ROUTER_GEMV_TOKEN_MAJOR.get()
+    and _ROUTER_GEMV_STAGE_W
+    and _ROUTER_GEMV_SLICES_PER_CTA == 2
+)
 # SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM: the persistent experts layers' router beside the shared expert.
 _ROUTER_SIDE_STREAM = envs.SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM.get()
 # SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM_EP (+ _TOPK): all-reduce EP router beside the shared expert.
@@ -1592,6 +1598,15 @@ def _router_logits(x: torch.Tensor, gate_kernel: torch.Tensor) -> torch.Tensor:
         and x.dtype == gate_kernel.dtype == torch.bfloat16
         and router_gemv_covered(*x.shape, gate_kernel.shape[0])
     ):
+        if (
+            _ROUTER_GEMV_TOKEN_MAJOR
+            and x.shape[1] == 8192
+            and gate_kernel.shape == (256, 8192)
+            and current_arch().is_sm(10, 3)
+        ):
+            from sgl_nvidia_mega.ergo.router_gemv import token_major_router
+
+            return token_major_router(x.contiguous(), gate_kernel)
         return router_gemv(
             x.contiguous(),
             gate_kernel,
