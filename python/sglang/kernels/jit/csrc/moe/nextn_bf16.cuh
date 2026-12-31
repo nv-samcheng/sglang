@@ -82,7 +82,12 @@ __global__ void route8(
     key[i] = order_key(score[i] + b[i]);
   }
   int winner = 0;
+  // K is always eight. Unroll the same ordered top-k rounds in the C1 graph.
+#if SGLANG_GLM53_C1 && defined(SGL_NEXTN_ROUTE_UNROLL)
+#pragma unroll
+#else
 #pragma unroll 1
+#endif
   for (int round = 0; round < K; ++round) {
     unsigned best = 0;
 #pragma unroll

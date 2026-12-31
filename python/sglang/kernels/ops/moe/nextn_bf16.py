@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 
 import torch
@@ -44,6 +45,11 @@ def prepare_nextn_bf16(width=512):
         raise ValueError("Expected a GLM-5.3-Flash TP4, TP8 or TP16 BF16 expert shard")
     _verify_layout(width)
     flags = ["--use_fast_math"]
+    if C1 and os.environ.get("SGLANG_OPT_NEXTN_ROUTE_UNROLL") == "1":
+        flags.append("-DSGL_NEXTN_ROUTE_UNROLL")
+        logging.getLogger(__name__).info(
+            "NextN BF16 route8 C1 unroll enabled, intermediate width=%d", width
+        )
     if width != 512 or os.environ.get("SGLANG_OPT_NEXTN_TP4_M1_SCHEDULE") == "1":
         flags.append("-DSGL_NEXTN_TP4_M1_SCHEDULE")
     if width != 512:
