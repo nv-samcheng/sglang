@@ -97,6 +97,7 @@ enum H53DstSlot : int {
   dKPq,
   dKPsched,
   dKEffN,
+  dSinglePt1,
   dSlots
 };
 
@@ -497,7 +498,7 @@ __global__ void __launch_bounds__(kH53Threads) h53_stage_meta_kernel(const __gri
 // Never cache across replays. The same slot and length can have a new mapping.
 constexpr int kB1RptCtas = 64;
 
-template <int Mode>
+template <int Mode, bool SinglePt1 = false>
 __global__ void __launch_bounds__(kH53Threads) h53_b1_stage_meta_kernel(const __grid_constant__ H53Params p) {
   constexpr int rows = Mode == 0 ? 1 : 6;
   const int role = blockIdx.x;
@@ -624,6 +625,10 @@ __global__ void __launch_bounds__(kH53Threads) h53_b1_stage_meta_kernel(const __
   }
   auto* dst = h53_ptr<int32_t>(p, 0, dPt1);
   if (!dst) return;
+  // B1 verification and draft extension can read every row via the same
+  // live prefix. Refresh the entire prefix for each replay, even if the
+  // request index and length match those of the preceding replay.
+  constexpr int pt_rows = SinglePt1 ? 1 : rows;
   const int64_t pitch = h53_d(p, 0, dPt1S0);
   const int t = (role - 4 - kB1RptCtas) * kH53Threads + tid;
   const int step = int(p.v[kPageCtas]) * kH53Threads;
@@ -631,13 +636,13 @@ __global__ void __launch_bounds__(kH53Threads) h53_b1_stage_meta_kernel(const __
     for (int c = 4 * t; c < live; c += 4 * step) {
       const int4 v = __ldg(reinterpret_cast<const int4*>(src + c));
 #pragma unroll
-      for (int r = 0; r < rows; ++r) *reinterpret_cast<int4*>(dst + r * pitch + c) = v;
+      for (int r = 0; r < pt_rows; ++r) *reinterpret_cast<int4*>(dst + r * pitch + c) = v;
     }
   } else {
     for (int c = t; c < live; c += step) {
       const int v = __ldg(src + c);
 #pragma unroll
-      for (int r = 0; r < rows; ++r) dst[r * pitch + c] = v;
+      for (int r = 0; r < pt_rows; ++r) dst[r * pitch + c] = v;
     }
   }
 }
@@ -862,7 +867,10 @@ inline void h53_stage_meta(tvm::ffi::TensorView slots, tvm::ffi::TensorView anch
   const int64_t grid = 4 + p.v[kPageCtas];
   if (h53_use_b1(p)) {
     auto launch = LaunchKernel(static_cast<uint32_t>(grid + kB1RptCtas), kH53Threads, anchor.device());
+    const bool single_pt1 = p.v[kH53Base + dSinglePt1] == 1;
     if (p.v[kMode] == 0) launch(h53_b1_stage_meta_kernel<0>, p);
+    else if (single_pt1 && p.v[kMode] == 1) launch(h53_b1_stage_meta_kernel<1, true>, p);
+    else if (single_pt1) launch(h53_b1_stage_meta_kernel<2, true>, p);
     else if (p.v[kMode] == 1) launch(h53_b1_stage_meta_kernel<1>, p);
     else launch(h53_b1_stage_meta_kernel<2>, p);
     return;

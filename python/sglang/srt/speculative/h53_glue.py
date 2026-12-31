@@ -45,6 +45,7 @@ PAGE_CTAS = int(os.environ.get("SGLANG_OPT_DSA_STAGE_METADATA_KERNEL_PAGE_CTAS",
 # One request, one backend, GLM KPool 4 and MTP5. Zero keeps the general kernel.
 B1_STAGE = _on("SGLANG_OPT_DSA_B1_STAGE")
 BATCH_STAGE = not C1 and _on("SGLANG_OPT_DSA_BATCH_STAGE")
+B1_SINGLE_PT1 = _on("SGLANG_OPT_DSA_B1_SINGLE_PT1")
 
 MODE_DECODE, MODE_VERIFY, MODE_EXTEND = 0, 1, 2
 _MODE_NAME = {MODE_DECODE: "decode", MODE_VERIFY: "verify", MODE_EXTEND: "extend"}
@@ -59,7 +60,7 @@ _G = [
 _D = [
     "cache", "cu", "pt1", "pt1_s0", "rpt", "rpt_s0", "dsa", "dsa_cu", "sexp", "sched", "ctx", "ctx_s0", "ctx_s1",
     "pseq", "prpt", "prpt_s0", "prpt_cols", "psched", "k_req", "k_ws", "k_tls", "k_wloc", "k_wloc_s0", "k_ppq",
-    "k_pq", "k_psched", "k_effn",
+    "k_pq", "k_psched", "k_effn", "single_pt1",
 ]
 _GI = {k: i for i, k in enumerate(_G)}
 _DI = {k: i for i, k in enumerate(_D)}
@@ -378,6 +379,70 @@ def _common_checks(backend) -> Optional[str]:
     return None
 
 
+def bind_b1_page_view(backend, md, bs, forward_mode):
+    """Bind a read-only view at graph capture. All writers retain the dense backing.
+
+    For a single request every query uses the same token-to-slot map. The
+    live length, top-k results, schedules and KV data remain per query. Both
+    H53 and the normal replay populate row 0 to the full request length.
+    """
+    if not (B1_SINGLE_PT1 and ENABLED and B1_STAGE and not CHECK and bs == 1):
+        return md
+    from dataclasses import replace
+
+    from sglang.srt.presets.glm53_flash import TP4_C1, TP8_C1, TP16_C1
+
+    mode = MODE_VERIFY if forward_mode.is_target_verify() else (
+        MODE_EXTEND if forward_mode.is_draft_extend_v2() else None
+    )
+    t = md.page_table_1
+    if not (
+        (TP4_C1 or TP8_C1 or TP16_C1)
+        and mode is not None
+        and _MODE_NAME[mode] in STAGES
+        and backend.speculative_num_draft_tokens == 6
+        and backend.use_fused_topk
+        and backend.dsa_index_kpool == 4
+        and backend.dsa_index_topk == 2048
+        and backend.attn_dcp_size == 1
+        and backend.hisparse_coordinator is None
+        and not md.dcp_gathered_prefill
+        and md.indexer_page_table is None
+        and md.kpool_write_plan is not None
+        and md.kpool_write_plan.pool_topk_v2_plan is not None
+        and t is not None
+        and t.is_cuda and t.ndim == 2 and t.shape[0] == 6
+        and t.dtype == torch.int32 and t.stride(1) == 1
+        and t.stride(0) >= t.shape[1] and t.data_ptr() % 16 == 0
+        and torch.cuda.get_device_capability(t.device) == (10, 3)
+        and _common_checks(backend) is None
+    ):
+        return md
+    view = replace(md, page_table_1=t[:1].expand_as(t))
+    backend._h53_page_binding = md, mode, view
+    _log_once(f"page:{mode}", "%s: B1 single-row page_table_1 read view", _MODE_NAME[mode])
+    return view
+
+
+def _page_view(backend, md, mode):
+    binding = getattr(backend, "_h53_page_binding", None)
+    if binding is not None and binding[0] is md and binding[1] == mode:
+        return binding[2]
+    return md
+
+
+def fallback_page_view(backend, md, forward_mode):
+    """Stock fills all dense rows. Keep the same read view even if a
+    pre-capture H53 call fell back and H53 becomes eligible later.
+    """
+    if B1_SINGLE_PT1:
+        if forward_mode.is_target_verify():
+            return _page_view(backend, md, MODE_VERIFY)
+        if forward_mode.is_draft_extend_v2():
+            return _page_view(backend, md, MODE_EXTEND)
+    return md
+
+
 def _build(mode, backends, mds, bs, seq_lens, req_pool_indices, acc, add) -> Tuple[Optional[str], Optional[_Plan]]:
     b0 = backends[0]
     n = 1 if mode == MODE_DECODE else b0.speculative_num_draft_tokens
@@ -464,6 +529,7 @@ def _build(mode, backends, mds, bs, seq_lens, req_pool_indices, acc, add) -> Tup
             s[base + _DI[k]] = t.data_ptr()
         if "pt1" in d:
             s[base + _DI["pt1_s0"]] = d["pt1"][0].stride(0)
+            s[base + _DI["single_pt1"]] = int(_page_view(backends[j], mds[j], mode) is not mds[j])
         s[base + _DI["rpt_s0"]] = d["rpt"][0].stride(0)
         s[base + _DI["ctx_s0"]] = d["ctx"][0].stride(0)
         s[base + _DI["ctx_s1"]] = d["ctx"][0].stride(1)
@@ -492,6 +558,8 @@ def _get_plan(mode, backends, mds, bs, seq_lens, req_pool_indices, acc, add):
                         p.seqlens_per_q, p.pool_schedule_metadata, p.effective_n_per_batch]
     key = (mode, bs, add, tuple(id(b) for b in backends)) + tuple(
         (_ptr(t), None if t is None else (tuple(t.shape), tuple(t.stride()), t.dtype)) for t in tensors)
+    if B1_SINGLE_PT1:
+        key += tuple(_page_view(be, md, mode) is not md for be, md in zip(backends, mds))
     pl = _plans.get(key)
     if pl is None:
         err, pl = _build(mode, backends, mds, bs, seq_lens, req_pool_indices, acc, add)
@@ -775,7 +843,14 @@ def _stage_meta_apply_impl(backend, bs, req_pool_indices, seq_lens, forward_mode
     _launch(pl.slots, seq_lens)
     for f in pl.refresh:
         f()
-    backend.forward_metadata = md
+    backend.forward_metadata = _page_view(backend, md, mode)
+    if backend.forward_metadata is not md:
+        _log_once(
+            f"single:{mode}",
+            "%s: B1 single-row plan submitted, pitch=%d view_pitch=%d",
+            _MODE_NAME[mode], md.page_table_1.stride(0),
+            backend.forward_metadata.page_table_1.stride(0),
+        )
     _log_once(f"on:{mode}", "%s on (one launch)", _MODE_NAME[mode])
     return True
 

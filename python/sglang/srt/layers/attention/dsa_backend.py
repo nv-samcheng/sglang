@@ -2590,7 +2590,11 @@ class DeepseekSparseAttnBackend(
         )
         metadata = self._init_kpool_metadata_capture(metadata, bs, forward_mode)
         self.decode_cuda_graph_metadata[bs] = metadata
-        self.forward_metadata = metadata
+        from sglang.srt.speculative import h53_glue
+
+        self.forward_metadata = h53_glue.bind_b1_page_view(
+            self, metadata, bs, forward_mode
+        )
 
     def _apply_cuda_graph_metadata(
         self,
@@ -2927,7 +2931,9 @@ class DeepseekSparseAttnBackend(
                 )
             )
 
-        self.forward_metadata = metadata
+        self.forward_metadata = h53_glue.fallback_page_view(
+            self, metadata, forward_mode
+        )
         if h53_glue.CHECK:
             h53_glue.stage_meta_apply_check(
                 self, bs, req_pool_indices, seq_lens, forward_mode, spec_info
