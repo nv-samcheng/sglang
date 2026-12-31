@@ -17,7 +17,7 @@ from torch.nn.parameter import Parameter
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
-from sglang.srt.presets.glm53_flash import TP8_C1
+from sglang.srt.presets.glm53_flash import TP8_C1, TP16_C1
 from sglang.srt.layers.amx_utils import (
     CPUQuantMethod,
     _amx_process_weight_after_loading,
@@ -804,6 +804,98 @@ def _bf16_low_m_autotune(
     return output.view(*x.shape[:-1], weight.shape[0]) if taken else None
 
 
+_GLM_TP16_COMPACT = TP16_C1 and os.environ.get("SGLANG_OPT_GLM_TP16_SHARED_DOWN_COMPACT") == "1"
+
+
+def _glm_tp16_shared_down(layer, x, bias):
+    """Use the same FI split-1 tactic with only a smaller launch reservation."""
+    tuner = _flashinfer_autotuner
+    if tuner is None or _mm_bf16 is None:
+        return None
+    if tuner.is_tuning_mode:
+        layer._glm_tp16_down_plan = None
+        return None
+    weight = layer.weight
+    if (
+        not TP16_C1
+        or not _GLM_TP16_COMPACT
+        or not getattr(layer, "_glm_tp16_shared_down", False)
+        or bias is not None
+        or x.shape != (6, 128)
+        or weight.shape != (4096, 128)
+        or not x.is_cuda
+        or x.device != weight.device
+        or x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or weight.requires_grad
+        or not x.is_contiguous()
+        or not weight.is_contiguous()
+        or x.data_ptr() % 32
+        or weight.data_ptr() % 32
+        or not get_bf16_gemm_backend().is_cutedsl()
+        or not get_is_capture_mode()
+        or is_in_prefill_graph_scope()
+        or (_use_glm_tp4_tactics and (6, 4096, 128) in _BF16_GLM_TP4_WARP_SPLITK_TACTICS)
+    ):
+        return None
+
+    capture = torch.cuda.is_current_stream_capturing()
+    plan = getattr(layer, "_glm_tp16_down_plan", None)
+    if plan is False or (plan is None and capture) or (plan and not capture):
+        return None
+    from sglang.srt.layers.quantization import glm_shared_split1
+
+    out = x.new_empty((6, 4096))
+    if not capture:
+        layer._glm_tp16_down_plan = False
+        if not glm_shared_split1.compatible() or torch.cuda.get_device_capability(x.device) != (10, 3):
+            logger.warning("GLM TP16 shared down stock, unsupported FI build or GPU")
+            return None
+        choice = glm_shared_split1.shared_bf16_choice(x, weight, out, tuner)
+        if (
+            choice is None
+            or choice[0] != "CuteDSLSplitKBf16Runner"
+            or choice[1] not in ((64, 8, 1, 1), (64, 8, 1, 2))
+        ):
+            logger.info("GLM TP16 shared down stock, runner=%s", choice)
+            return None
+        stages = choice[1][3]
+        index = torch.arange(6 * 128, dtype=torch.float32, device=x.device).view(6, 128)
+        checks = []
+        for probe in (x, torch.sin(index * 0.121).to(x.dtype), torch.cos(index * 1.047).to(x.dtype)):
+            ref = _mm_bf16(probe, weight.T, None, pdl=True, out=None, backend="cute-dsl")
+            glm_shared_split1.down(probe, weight, out, stages)
+            equal = (ref.view(torch.int16) == out.view(torch.int16)).all()
+            checks.append(equal & torch.isfinite(ref).all())
+        if not torch.stack(checks).all().item():
+            logger.warning("GLM TP16 shared down stock, mismatch runner=%s", choice)
+            return None
+        layer._glm_tp16_down_plan = (weight.data_ptr(), tuner, stages)
+        logger.info(
+            "GLM TP16 shared down compact warmed M6 stage=%d smem=%d equal=3 runner=%s",
+            stages,
+            (21504, 39936)[stages - 1],
+            choice,
+        )
+        return None
+    ptr, expected_tuner, stages = plan
+    if ptr != weight.data_ptr() or tuner is not expected_tuner:
+        return None
+    choice = glm_shared_split1.shared_bf16_choice(x, weight, out, tuner)
+    if not choice or choice[:2] != ("CuteDSLSplitKBf16Runner", (64, 8, 1, stages)):
+        return None
+    result = glm_shared_split1.down(x, weight, out, stages)
+    if not getattr(layer, "_glm_tp16_down_reported", False):
+        logger.info(
+            "GLM TP16 shared down compact captured layer=%d M6 stage=%d smem=%d",
+            layer._glm_tp16_down_layer,
+            stages,
+            (21504, 39936)[stages - 1],
+        )
+        layer._glm_tp16_down_reported = True
+    return result
+
+
 def _glm_tp8_shared_down(layer, x, bias, out=None):
     """Change only the output tile of a tuned shared projection during graph capture."""
     if (
@@ -1440,6 +1532,10 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 # opaque op resolves it at runtime with concrete shapes,
                 # keeping the per-shape kernel choice.
                 return bf16_gemm_dispatch(x, layer.weight, bias)
+            if _GLM_TP16_COMPACT and getattr(layer, "_glm_tp16_shared_down", False):
+                result = _glm_tp16_shared_down(layer, x, bias)
+                if result is not None:
+                    return result
             if TP8_C1 and getattr(layer, "_glm_tp8_shared_down", False):
                 result = _glm_tp8_shared_down(layer, x, bias)
                 if result is not None:

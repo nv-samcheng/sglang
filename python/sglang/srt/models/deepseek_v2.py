@@ -1062,6 +1062,20 @@ class DeepseekV2MoE(nn.Module):
                 parallel_group="replicated" if _shared_expert_use_tp1 else "tp",
             )
             if (
+                TP16_C1
+                and self.tp_size == 16
+                and not self.is_nextn
+                and not _shared_expert_use_tp1
+                and getattr(config, "model_type", None) == "glm5_next_text"
+                and not (get_lora().enable_lora or get_lora().lora_paths)
+                and 3 <= self.layer_id <= 44
+                and config.hidden_size == 4096
+                and intermediate_size == 2048
+                and os.environ.get("SGLANG_OPT_GLM_TP16_SHARED_DOWN_COMPACT") == "1"
+            ):
+                self.shared_experts.down_proj._glm_tp16_shared_down = True
+                self.shared_experts.down_proj._glm_tp16_down_layer = self.layer_id
+            if (
                 TP8_C1
                 and self.tp_size == 8
                 and not self.is_nextn
