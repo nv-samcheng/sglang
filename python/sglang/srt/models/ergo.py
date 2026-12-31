@@ -1123,7 +1123,9 @@ class ErgoMoEFeedForward(nn.Module):
         up = self.shared_up_proj.weight.data
         down = self.shared_down_proj.weight.data
         if up.dtype != torch.bfloat16 or down.dtype != torch.bfloat16:
-            raise ValueError("SGLANG_ERGO_SP_REPLICATED_SHARED needs BF16 shared expert")
+            raise ValueError(
+                "SGLANG_ERGO_SP_REPLICATED_SHARED needs BF16 shared expert"
+            )
         # Column-parallel up: rank r holds output rows [r*si/W, (r+1)*si/W).
         self.shared_up_full.copy_(grp.all_gather(up.contiguous(), dim=0))
         # Row-parallel down: rank r holds input columns [r*si/W, (r+1)*si/W).
@@ -1397,7 +1399,9 @@ class ErgoMoEFeedForward(nn.Module):
             # reduce-scatter (zero padding rows stay zero through relu2).
             sh = F.linear(x, self.shared_up_full)
             sh = F.linear(relu2(sh, fast_math=False), self.shared_down_full)
-            if _SP_REPLICATED_SHARED_CHECK and not getattr(self, "_sp_rep_checked", False):
+            if _SP_REPLICATED_SHARED_CHECK and not getattr(
+                self, "_sp_rep_checked", False
+            ):
                 self._sp_rep_checked = True
                 ref = sp.row_parallel(
                     self.shared_down_proj,
@@ -1408,7 +1412,10 @@ class ErgoMoEFeedForward(nn.Module):
                 logger.info(
                     "SGLANG_ERGO_SP_REPLICATED_SHARED check: rows=%d max|diff|=%.3e "
                     "max|ref|=%.3e rel=%.3e",
-                    sh.shape[0], diff, scale, diff / max(scale, 1e-30),
+                    sh.shape[0],
+                    diff,
+                    scale,
+                    diff / max(scale, 1e-30),
                 )
             all_rows = sp.gather(x) if self.allreduce_ep else None
             return sh, self._seq_parallel_routed(x, all_rows, sp)
