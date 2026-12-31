@@ -328,10 +328,17 @@ class TargetVerifyExecutor:
         if hidden.shape[0] > n_real:
             hidden = hidden[:n_real]
         main = torch.cuda.current_stream()
+        # The verify's rows are TP-replicated; decided (and its gather buffer built) on
+        # the main stream, identically on every rank.
+        tp_columns = model.commit_proj_tp_columns_ready(hidden)
         side = self._commit_side_stream(hidden.device)
         side.wait_stream(main)
         with torch.cuda.stream(side), torch.inference_mode():
-            projected = model.project_target_hidden(hidden)
+            projected = (
+                model.project_target_hidden_tp_columns(hidden)
+                if tp_columns
+                else model.project_target_hidden(hidden)
+            )
             self._commit_proj_done.record(side)
         hidden.record_stream(side)
         self._pending_commit_hidden = projected

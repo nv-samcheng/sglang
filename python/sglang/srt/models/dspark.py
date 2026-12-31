@@ -573,6 +573,11 @@ class DSparkDraftMixin:
     # project_target_hidden may run before the target's SP gather on rank-local
     # rows, where the split fc's TP all-reduce does not apply.
     supports_fc_tp_split = False
+    # SGLANG_OPT_DSPARK_COMMIT_PROJ_TP_COLUMNS state (set in __init__); these defaults
+    # keep the replicated projection for subclasses that bypass the mixin's __init__.
+    _commit_proj_columns: Optional[Tuple[int, int]] = None
+    _commit_proj_gatherer: Optional[MultimemAllGatherer] = None
+    _commit_proj_columns_logged = False
     # Drafts whose base logits leave the vocab-parallel lm_head via a TP-sharded
     # VanillaMarkov step (per-shard candidates) or the multimem all-gather.
     supports_vocab_parallel_draft_logits = False
@@ -646,6 +651,80 @@ class DSparkDraftMixin:
         # out of range. DSv4 (MoE) drafts expose this via ``num_stages``; mirror
         # that convention for dense DSpark drafts.
         self.num_stages = int(config.num_hidden_layers)
+        # [start, end) fc output columns this rank projects for the verify commit, and
+        # their gatherer; None keeps the replicated projection.
+        self._commit_proj_columns, self._commit_proj_gatherer = (
+            self._resolve_commit_proj_tp_columns()
+        )
+        self._commit_proj_columns_logged = False
+
+    def _resolve_commit_proj_tp_columns(
+        self,
+    ) -> Tuple[Optional[Tuple[int, int]], Optional[MultimemAllGatherer]]:
+        hidden = int(self.config.hidden_size)
+        parallel = get_parallel()
+        if (
+            not envs.SGLANG_OPT_DSPARK_COMMIT_PROJ_TP_COLUMNS.get()
+            # Only the plain replicated BF16 fc (no quantized or column-parallel fc).
+            or type(self.fc) is not nn.Linear
+            or self.fc.out_features != hidden
+            or parallel.tp_size == 1
+            # The multimem all-gather stores 8 bf16 per thread.
+            or hidden % (parallel.tp_size * 8) != 0
+            # An attention-owning draft runs under a narrowed TP group.
+            or parallel.attn_dp_enabled
+            or parallel.attn_cp_size > 1
+        ):
+            return None, None
+        width = hidden // parallel.tp_size
+        gatherer = MultimemAllGatherer(
+            max_tokens=recommended_max_tokens(include_prefill=False, floor=512)
+        )
+        return (parallel.tp_rank * width, (parallel.tp_rank + 1) * width), gatherer
+
+    def commit_proj_tp_columns_ready(self, target_hidden: torch.Tensor) -> bool:
+        """SGLANG_OPT_DSPARK_COMMIT_PROJ_TP_COLUMNS: whether
+        ``project_target_hidden_tp_columns`` takes these TP-replicated rows. The first
+        call builds the gatherer's symmetric buffer, a collective: every rank calls this
+        at the same step, on the main stream, outside graph capture."""
+        gatherer = self._commit_proj_gatherer
+        if (
+            gatherer is None
+            or target_hidden.dim() != 2
+            or target_hidden.dtype != torch.bfloat16
+            or self.fc.weight.dtype != torch.bfloat16
+        ):
+            return False
+        start, end = self._commit_proj_columns
+        if gatherer.prebuild_pending:
+            if torch.cuda.is_current_stream_capturing():
+                return False
+            gatherer.prebuild(hidden_size=end - start, dtype=torch.bfloat16)
+        ready = gatherer.covers_rows(int(target_hidden.shape[0]), end - start)
+        if not self._commit_proj_columns_logged:
+            self._commit_proj_columns_logged = True
+            logger.info(
+                "DSpark verify commit projection: fc output columns [%d, %d) of %d on "
+                "this rank + multimem all-gather (SGLANG_OPT_DSPARK_COMMIT_PROJ_TP_"
+                "COLUMNS, first step: %s).",
+                start,
+                end,
+                int(self.config.hidden_size),
+                "on" if ready else "replicated fallback",
+            )
+        return ready
+
+    def project_target_hidden_tp_columns(
+        self, target_hidden: torch.Tensor
+    ) -> torch.Tensor:
+        """``project_target_hidden`` of TP-replicated rows once
+        ``commit_proj_tp_columns_ready``: this rank's output columns of the fc weight,
+        the multimem all-gather (no NCCL fallback), then ``hidden_norm``."""
+        start, end = self._commit_proj_columns
+        local = F.linear(target_hidden, self.fc.weight[start:end])
+        # The gathered rows are a view of the symmetric buffer; hidden_norm copies them
+        # out before the next gather can overwrite it.
+        return self.hidden_norm(self._commit_proj_gatherer(local))
 
     def attach_shared_modules(
         self, *, embed_tokens: nn.Module, lm_head: nn.Module

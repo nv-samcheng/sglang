@@ -664,6 +664,15 @@ class Envs:
     # when a green context cannot be created.
     SGLANG_OPT_DSPARK_COMMIT_PROJ_GREEN = EnvBool(False)
     SGLANG_DSPARK_COMMIT_PROJ_GREEN_SMS = EnvInt(24)
+    # With SGLANG_OPT_DSPARK_STATIC_COMMIT_PROJ_OVERLAP, dense DSpark draft, TP > 1: the
+    # side stream projects the verify's TP-replicated target hidden with this rank's
+    # hidden / tp output columns of the replicated fc weight (a view) and a multimem
+    # all-gather, so each rank reads 1 / tp of the weight. Every column is still one
+    # full-K BF16 GEMM with FP32 accumulation, but on another cuBLAS tactic: not
+    # bit-identical to the replicated fc. Every rank gets the same rows. Prefill and
+    # the inline commit keep the replicated fc; so does a step without multicast or
+    # with more rows than the gather buffer.
+    SGLANG_OPT_DSPARK_COMMIT_PROJ_TP_COLUMNS = EnvBool(False)
     # DSpark/DFlash verify target probs under top-p (no top-k): softmax(logits / T) on
     # FlashInfer's softmax and the top-p renorm on FlashInfer's one-launch cluster kernel
     # (#9598), launched from SGLang on compute capability 10.3 / 10.7 with the VR plan

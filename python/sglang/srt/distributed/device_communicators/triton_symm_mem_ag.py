@@ -539,6 +539,19 @@ class MultimemAllGatherer:
 
         return tensor_model_parallel_all_gather(x, dim=-1)
 
+    def covers_rows(self, num_rows: int, width: int) -> bool:
+        """True when a built state takes a contiguous, 16-byte aligned bf16
+        ``[num_rows, width]`` input on the multimem kernel, never the NCCL fallback
+        (for callers on a side stream, where an NCCL call could reorder against the
+        main stream's collectives)."""
+        state = self._state
+        return (
+            state is not None
+            and state is not self._UNINIT
+            and 0 < num_rows <= state.max_token_num
+            and width * state.world_size <= state.hidden_dim
+        )
+
     @property
     def prebuild_pending(self) -> bool:
         return self._state is self._UNINIT
