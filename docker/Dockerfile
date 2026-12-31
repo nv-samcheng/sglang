@@ -607,7 +607,7 @@ WORKDIR /src
 FROM scratch AS mega_source_1
 # Pin the runtime selector and the SM103 kernels together with the SGLang presets.
 ARG SGL_NVIDIA_MEGA_REPO="https://github.com/nv-samcheng/sgl-nvidia-mega.git"
-ARG GLM53_FLASH_AGENTX_MEGA_COMMIT=cf61c96560c0623f2229878a2237cb574e6b7ba2
+ARG GLM53_FLASH_AGENTX_MEGA_COMMIT=dea672abd64e36621de78c7bc64683d83dcee6e2
 ADD --keep-git-dir=true ${SGL_NVIDIA_MEGA_REPO}#${GLM53_FLASH_AGENTX_MEGA_COMMIT} /src/
 
 FROM mega_source_${ENABLE_SGL_NVIDIA_MEGA} AS mega_source

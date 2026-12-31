@@ -2,7 +2,7 @@
 
 ## GLM-5.3-Flash GB300 runtime profiles
 
-Use Mega `cf61c96560c0623f2229878a2237cb574e6b7ba2` for all four worker profiles. Both the Dockerfile and
+Use Mega `dea672abd64e36621de78c7bc64683d83dcee6e2` for all four worker profiles. Both the Dockerfile and
 `docker/mega-release-ref.txt` pin this commit. The build needs a Git remote
 that serves the commit. The default is the nv-samcheng fork. Set the
 `SGL_NVIDIA_MEGA_REPO` build argument if your copy is hosted elsewhere.
