@@ -10,7 +10,9 @@ import torch
 from sglang.srt.presets.glm53_flash import TP4_C1, TP8_C1, TP16_C1
 
 
-SOURCE = r"""
+_EARLY_RMS = (TP4_C1 or TP8_C1 or TP16_C1) and os.getenv("SGLANG_OPT_DSA_QA6_RMS_PDL") == "1"
+
+_HELPERS = r"""
 using u16 = unsigned short;
 using u32 = unsigned int;
 using u64 = unsigned long long;
@@ -53,7 +55,9 @@ __device__ __forceinline__ float4 mma(uint4 a, uint2 b, float4 d) {
                  :"r"(a.x),"r"(a.y),"r"(a.z),"r"(a.w),"r"(b.x),"r"(b.y));
     return d;
 }
-constexpr int A_BYTES = 131072, B_PITCH = 8208;
+"""
+
+SOURCE = _HELPERS + r"""constexpr int A_BYTES = 131072, B_PITCH = 8208;
 constexpr int B_BYTES = B_PITCH * 8, RED_BYTES = 4 * 32 * 16;
 constexpr int STEPS = 64 / UK, GROUP_BYTES = 512 * UK * 4;
 
@@ -173,6 +177,89 @@ void qa6_norm(const u16* __restrict__ raw, const u16* __restrict__ qw,
 """
 
 
+_RMS_SOURCE = _HELPERS + r"""// Six-row paired RMS. Every warp visits the same 512 columns as qa6_norm.
+// Use 32-byte I/O and two independent FP32 lanes for the even and odd sums.
+union __align__(16) W8 { u32 u[8]; u16 h[16]; };
+__device__ __forceinline__ W8 load8(const u16* in) {
+    W8 z;
+    asm volatile("ld.global.v8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+                 :"=r"(z.u[0]),"=r"(z.u[1]),"=r"(z.u[2]),"=r"(z.u[3]),
+                  "=r"(z.u[4]),"=r"(z.u[5]),"=r"(z.u[6]),"=r"(z.u[7])
+                 :"l"(in):"memory");
+    return z;
+}
+__device__ __forceinline__ void put8(u16* out, W8 y) {
+    asm volatile("st.global.v8.b32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
+                 ::"l"(out),"r"(y.u[0]),"r"(y.u[1]),"r"(y.u[2]),"r"(y.u[3]),
+                   "r"(y.u[4]),"r"(y.u[5]),"r"(y.u[6]),"r"(y.u[7]):"memory");
+}
+union F2 { float f[2]; u64 l; };
+__device__ __forceinline__ F2 pair(float a, float b) {
+    F2 z;
+    z.f[0]=a;
+    z.f[1]=b;
+    return z;
+}
+extern "C" __global__ __launch_bounds__(128)
+void qa6_rms(const u16* __restrict__ raw, const u16* __restrict__ qw,
+             const u16* __restrict__ kw, u16* __restrict__ q,
+             u16* __restrict__ k, float epsq, float epsk) {
+    __shared__ float partial[3];
+    const int t=threadIdx.x, w=t>>5, l=t&31, r=blockIdx.x;
+    const bool kv=w==3;
+    const int col=(kv ? l:t)*16;
+    const u16* weights=(kv ? kw:qw)+col;
+    u16* out=kv ? k+r*512+col:q+r*1536+col;
+    W8 g=load8(weights), y;
+    // The next GEMM can fetch weights now. Its activation loader waits for
+    // this grid to finish. Do not read raw until the upstream grid finishes.
+    pdl_done();
+    pdl_wait();
+    W8 a=load8(raw+r*2048+t*16);
+    F2 acc=pair(0.f,0.f);
+    #pragma unroll
+    for(int j=0;j<16;j+=2) {
+        const F2 x=pair(f32(a.h[j]),f32(a.h[j+1]));
+        asm("fma.rn.f32x2 %0,%1,%1,%0;":"+l"(acc.l):"l"(x.l));
+    }
+    float s=acc.f[0]+acc.f[1];
+    #pragma unroll
+    for(int i=16;i>0;i>>=1) s+=__shfl_xor_sync(0xffffffffu,s,i);
+    // Only the three Q warps share sums. The KV warp is independent.
+    if(!kv && l==0) partial[w]=s;
+    if(!kv) asm volatile("bar.sync 1, 96;":::"memory");
+    if(!kv) s=(partial[0]+partial[1])+partial[2];
+    float inv=rsqrtf(s*(kv?1.f/512.f:1.f/1536.f)+(kv?epsk:epsq));
+    #pragma unroll
+    for(int j=0;j<16;j+=2) {
+        F2 x=pair(f32(a.h[j]),f32(a.h[j+1]));
+        const F2 scale=pair(f32(g.h[j]),f32(g.h[j+1]));
+        const F2 z=pair(inv,inv);
+        asm("mul.rn.f32x2 %0,%1,%2;":"=l"(x.l):"l"(x.l),"l"(scale.l));
+        asm("mul.rn.f32x2 %0,%1,%2;":"=l"(x.l):"l"(x.l),"l"(z.l));
+        asm("cvt.rn.bf16x2.f32 %0,%1,%2;":"=r"(y.u[j/2]):"f"(x.f[1]),"f"(x.f[0]));
+    }
+    put8(out,y);
+}
+"""
+
+
+@lru_cache(None)
+def _early_rms_kernel():
+    import hashlib
+    import logging
+
+    from sgl_nvidia_mega.common import jit
+
+    cubin = jit.compile_source(_RMS_SOURCE, "qa6_rms", "sm_103a", ("-std=c++17",))
+    kernel = jit.load(cubin, "qa6_rms", (128, 1, 1), 0)
+    logging.getLogger(__name__).warning(
+        "GLM SM103 verify qa6_rms early PDL built, cubin SHA256 %s",
+        hashlib.sha256(cubin).hexdigest(),
+    )
+    return kernel
+
+
 def pack(w, uk):
     assert w.shape == (2048,4096) and w.dtype == torch.bfloat16
     # [block,im,il,w,step,u,kh,kl,pair] -> [block,step,w,u,il,kl,kh,im,pair].
@@ -203,7 +290,13 @@ def pair_norm(raw, qw, kw, epsq=1e-6, epsk=1e-6):
     from sgl_nvidia_mega.common import jit
     q=raw.new_empty((6,1536))
     k=raw.new_empty((6,512))
-    jit.launch(kernels(8)[1],(6,1,1),[jit.pointer(t) for t in (raw,qw,kw,q,k)]
+    # The original path admits 16-byte alignment. Only the vector kernel
+    # requires the stricter 32-byte alignment for all five pointers.
+    if _EARLY_RMS and all(t.data_ptr() % 32 == 0 for t in (raw, qw, kw, q, k)):
+        kernel = _early_rms_kernel()
+    else:
+        kernel = kernels(8)[1]
+    jit.launch(kernel,(6,1,1),[jit.pointer(t) for t in (raw,qw,kw,q,k)]
                +[ctypes.c_float(epsq),ctypes.c_float(epsk)],torch.cuda.current_stream().cuda_stream)
     return q,k
 
@@ -282,6 +375,8 @@ def prepare_model(model, mode):
         ):
             continue
         kernels(8)
+        if _EARLY_RMS:
+            _early_rms_kernel()
         uk = 0 if mode == "norm" else int(mode)
         if uk:
             kernels(uk)
