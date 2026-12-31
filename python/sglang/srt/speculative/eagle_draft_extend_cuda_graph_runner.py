@@ -722,6 +722,10 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 max_numel=65536,
                 pdl_kwargs=h88_glue.pdl_kwargs(),
             )
+            if h88_hidden:
+                h88_glue.stats["hidden_elements"] += (
+                    forward_batch.spec_info.hidden_states.numel()
+                )
         if not h88_hidden:
             _grouped_foreach_copy_(copy_dsts, copy_srcs)
 

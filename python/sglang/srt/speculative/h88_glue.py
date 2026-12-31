@@ -64,7 +64,15 @@ def pdl_kwargs() -> dict:
     return {"launch_pdl": True} if pdl() else {}
 
 
-stats = {"flushes": 0, "deferred": 0, "fallback": 0, "early_flush": 0, "substituted": 0}
+stats = {
+    "flushes": 0,
+    "deferred": 0,
+    "fallback": 0,
+    "early_flush": 0,
+    "substituted": 0,
+    "folded_fields": 0,
+    "hidden_elements": 0,
+}
 _logged = set()
 
 
@@ -221,6 +229,8 @@ def flush() -> None:
         from sglang.kernels.ops.memory.small_copy import try_small_copy
 
         done = try_small_copy(dsts, srcs)
+        if done:
+            stats["folded_fields"] += len(dsts)
     if not done:
         stats["fallback"] += len(dsts) >= 2
         for d, s in zip(dsts, srcs):
