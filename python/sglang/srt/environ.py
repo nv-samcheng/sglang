@@ -3342,6 +3342,18 @@ class Envs:
     # own rows, with no broadcast of the routed output to every rank. Without it,
     # megamoe extends stay replicated whatever SGLANG_ERGO_PREFILL_SEQ_PARALLEL is.
     SGLANG_ERGO_MEGA_MOE_SEQ_PARALLEL = EnvBool(False)
+    # Sequence-parallel extend with --enable-shared-experts-attn-tp: every rank also
+    # keeps full BF16 copies of the shared expert's up and down weights (all-gathered
+    # from the TP shards after loading) and runs the shared expert on its own rows in
+    # sequence-parallel EXTEND passes, which removes that block's all-gather and
+    # reduce-scatter. Decode, target verify, CUDA-graph and replicated passes keep the
+    # TP-sharded shared expert. Costs 2 * hidden * shared_intermediate BF16 per MoE
+    # layer per rank. Same dtypes and GEMM accumulation; not bit-exact with the sharded
+    # path (one full-K GEMM instead of TP partial sums reduce-scattered in FP32).
+    SGLANG_ERGO_SP_REPLICATED_SHARED = EnvBool(False)
+    # Debug for the above: each MoE layer's first sequence-parallel extend also runs
+    # the TP-sharded shared expert and logs the max difference (one extra collective).
+    SGLANG_ERGO_SP_REPLICATED_SHARED_CHECK = EnvBool(False)
     # Which MegaMoE implementation `--moe-a2a-backend megamoe` runs for Ergo: only
     # "deepgemm" (DeepGEMM's MegaMoE via layers/moe/ergo_mega_moe.py), the default;
     # any other value is a startup error.

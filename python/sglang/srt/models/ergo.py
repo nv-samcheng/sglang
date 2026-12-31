@@ -104,6 +104,9 @@ _ROUTER_GEMV_TOKEN_MAJOR = (
 )
 # SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM: the persistent experts layers' router beside the shared expert.
 _ROUTER_SIDE_STREAM = envs.SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM.get()
+# Debug: on each layer's first sequence-parallel extend, also run the TP-sharded
+# shared expert and log its difference from the full-copy result.
+_SP_REPLICATED_SHARED_CHECK = envs.SGLANG_ERGO_SP_REPLICATED_SHARED_CHECK.get()
 # SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM_EP (+ _TOPK): all-reduce EP router beside the shared expert.
 _ROUTER_SIDE_STREAM_EP = envs.SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM_EP.get()
 _ROUTER_SIDE_STREAM_EP_TOPK = (
@@ -484,6 +487,8 @@ class ErgoForCausalLM(nn.Module):
             elif isinstance(module, ErgoMoEFeedForward):
                 if module.persistent_experts is not None:
                     pe_layers.append(module)
+                if module.sp_replicated_shared:
+                    module.build_sp_replicated_shared()
         for module in pe_layers:
             module.persistent_experts.finalize(
                 output_norm_scale=module.expert_output_norm.scale.data
@@ -1090,6 +1095,39 @@ class ErgoMoEFeedForward(nn.Module):
         d_kw = {"prefix": pf("shared_down_proj"), "use_dp_attention_reduce": sh_tp}
         self.shared_down_proj = _lin.RowParallelLinear(si, h, **d_kw, **s_kw)
         self.shared_expert_output_norm = ErgoNormScale((h,))
+        # SGLANG_ERGO_SP_REPLICATED_SHARED: full copies of the TP-sharded shared
+        # expert for sequence-parallel extends, allocated here so the KV cache is
+        # sized without them and filled by `build_sp_replicated_shared` after loading.
+        self.sp_replicated_shared = (
+            sh_tp
+            and envs.SGLANG_ERGO_SP_REPLICATED_SHARED.get()
+            and _sp.seq_parallel_requested()
+        )
+        if self.sp_replicated_shared:
+            self.register_buffer(
+                "shared_up_full",
+                torch.empty(si, h, dtype=torch.bfloat16),
+                persistent=False,
+            )
+            self.register_buffer(
+                "shared_down_full",
+                torch.empty(h, si, dtype=torch.bfloat16),
+                persistent=False,
+            )
+
+    @torch.no_grad()
+    def build_sp_replicated_shared(self) -> None:
+        """Fill the full shared-expert copies from every attention TP rank's shards
+        (a collective over the group: every rank calls it in the same order)."""
+        grp = get_parallel().attn_tp_group
+        up = self.shared_up_proj.weight.data
+        down = self.shared_down_proj.weight.data
+        if up.dtype != torch.bfloat16 or down.dtype != torch.bfloat16:
+            raise ValueError("SGLANG_ERGO_SP_REPLICATED_SHARED needs BF16 shared expert")
+        # Column-parallel up: rank r holds output rows [r*si/W, (r+1)*si/W).
+        self.shared_up_full.copy_(grp.all_gather(up.contiguous(), dim=0))
+        # Row-parallel down: rank r holds input columns [r*si/W, (r+1)*si/W).
+        self.shared_down_full.copy_(grp.all_gather(down.contiguous(), dim=1))
 
     def forward(self, x: torch.Tensor, fb, sp=None) -> torch.Tensor:
         if sp is not None:
@@ -1354,6 +1392,26 @@ class ErgoMoEFeedForward(nn.Module):
     def seq_parallel_parts(self, x: torch.Tensor, sp):
         """The shared expert's output before its norm and the routed experts'
         sum on this rank's rows of a sequence-parallel extend, both [rows, h]."""
+        if self.sp_replicated_shared:
+            # Full shared-expert copies on this rank's rows: no all-gather or
+            # reduce-scatter (zero padding rows stay zero through relu2).
+            sh = F.linear(x, self.shared_up_full)
+            sh = F.linear(relu2(sh, fast_math=False), self.shared_down_full)
+            if _SP_REPLICATED_SHARED_CHECK and not getattr(self, "_sp_rep_checked", False):
+                self._sp_rep_checked = True
+                ref = sp.row_parallel(
+                    self.shared_down_proj,
+                    relu2(self.shared_up_proj(sp.gather(x))[0], fast_math=False),
+                )
+                diff = (sh.float() - ref.float()).abs().max().item()
+                scale = ref.float().abs().max().item()
+                logger.info(
+                    "SGLANG_ERGO_SP_REPLICATED_SHARED check: rows=%d max|diff|=%.3e "
+                    "max|ref|=%.3e rel=%.3e",
+                    sh.shape[0], diff, scale, diff / max(scale, 1e-30),
+                )
+            all_rows = sp.gather(x) if self.allreduce_ep else None
+            return sh, self._seq_parallel_routed(x, all_rows, sp)
         # The TP-sharded shared expert and all-reduce EP's experts see every token.
         all_rows = (
             sp.gather(x) if self.shard_shared_expert or self.allreduce_ep else None
