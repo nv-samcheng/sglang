@@ -46,6 +46,7 @@ UV = MVC and _UV_MODE in (1, 2) and not (FLAGS & 8)
 UV_MERGE_FLAGS = 4096 if (UV and _UV_MODE == 2) else 0
 # SM103 TP4, six query rows, 17 KV splits. Share W_UV across 2 or 3 rows.
 _DIRECT = os.environ.get("SGLANG_OPT_DSA_TP4_DIRECT", "0") == "1"
+_MUV_R6 = C1 and os.environ.get("SGLANG_OPT_DSA_PACKED_MUV_R6", "0") == "1"
 _MUV_WARP = os.environ.get("SGLANG_OPT_DSA_MUV_WARP", "0") == "1"
 _MUV_ROWS = int(os.environ.get("SGLANG_OPT_DSA_MUV_ROWS", "1"))
 if _MUV_ROWS not in (1, 2, 3):
@@ -85,8 +86,12 @@ def _module():
     import sglang
     from sglang.kernels.jit.utils import load_jit
 
+    if _MUV_R6:
+        logger.info("H67 compact packed MUV R6 JIT requested for SM103a")
     return load_jit(
         "h67_smla",
+        cuda_arch_policy="specific" if _MUV_R6 else None,
+        extra_cuda_cflags=["-DSGLANG_GLM53_MUV_R6=1"] if _MUV_R6 else [],
         cuda_files=[str(Path(__file__).with_suffix(".cuh"))],
         cuda_wrappers=[
             ("run", "h67_smla::Binding::run"),
@@ -362,6 +367,10 @@ def consume(attn_output, w_vc, out, packed_w_vc=None):
                 logger.info("H67 TP16 packed MUV heads=%d rows=%d slice=%d", w_vc.shape[0], rows, vs)
         _module().muv(partial, stats, w_vc, out, rows, splits, bmm2, sl, flags, vs)
         if flags & (2097152 | 4194304):
+            if rows == 6 and _MUV_R6:
+                log_dispatch_once(
+                    "h67_packed_muv_compact_r6", __file__, heads=w_vc.shape[0], splits=splits, vs=vs
+                )
             log_dispatch_once(
                 f"h67_packed_muv_r{rows}", __file__, heads=w_vc.shape[0], splits=splits, vs=vs
             )

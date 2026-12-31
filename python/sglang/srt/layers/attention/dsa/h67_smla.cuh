@@ -1186,10 +1186,17 @@ __device__ __forceinline__ float tp4_fold(const MuvParams& p, int base, int d, f
 #else
   const float2 st = lane < S ? p.stats[base + lane*NH] : make_float2(-INFINITY, 0.f);
 #endif
+#if defined(SGLANG_GLM53_MUV_R6) && defined(__CUDA_ARCH_FEAT_SM103_ALL)
+  // Each lane holds one split maximum or -inf. Only the maximum is
+  // reassigned. Both ordered FP32 accumulations below are unchanged.
+  float mx;
+  asm("redux.sync.max.f32 %0, %1, 0xffffffff;" : "=f"(mx) : "f"(st.x));
+#else
   float mx = st.x;
 #pragma unroll
   for (int bit = 1; bit < 32; bit *= 2)
     mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, bit));
+#endif
   const float scale = st.x == -INFINITY ? 0.f : ex2((st.x - mx) * p.scale_log2);
   float den = 0.f;
   float2 a = make_float2(0.f, 0.f), b = a;
@@ -1245,7 +1252,12 @@ h67_reg_muv(const __grid_constant__ MuvParams p) {
 #if SGLANG_GLM53_TP_C1 == 8
   static_assert((NH == 8 || NH == 16) && (S == 17 || (S == 9 && Merge == 1)));
 #endif
-  __shared__ __align__(128) __nv_bfloat16 a[R+1][kUvAPitch];
+#if defined(SGLANG_GLM53_MUV_R6) && defined(__CUDA_ARCH_FEAT_SM103_ALL)
+  constexpr bool Compact = R == 3 && Merge == 1;
+#else
+  constexpr bool Compact = false;
+#endif
+  __shared__ __align__(128) __nv_bfloat16 a[Compact ? R : R+1][kUvAPitch];
   const int j = blockIdx.x, h = blockIdx.y, r = blockIdx.z * R;
   const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
   const int row = tid / 128, x = tid % 128;
@@ -1263,7 +1275,9 @@ h67_reg_muv(const __grid_constant__ MuvParams p) {
                    : "l"(w + k * 32) : "memory");
     }
   }
-  if (tid < kUvAPitch / 8) *reinterpret_cast<uint4*>(&a[R][8 * tid]) = make_uint4(0,0,0,0);
+  if constexpr (!Compact) {
+    if (tid < kUvAPitch / 8) *reinterpret_cast<uint4*>(&a[R][8 * tid]) = make_uint4(0,0,0,0);
+  }
   pdl_wait();
   if (row < R) {
 #if SGLANG_GLM53_TP_C1 == 4
@@ -1295,8 +1309,9 @@ h67_reg_muv(const __grid_constant__ MuvParams p) {
   __syncthreads();
   if (warp >= VS / 8) return;
   // Full-warp matrix loads. The first R rows contain merged latents.
-  // The remaining rows map to the same read-only zero row.
-  const int mi = lane / 8, lr = lane % 8, ar = min((mi & 1) * 8 + lr, R);
+  // No inactive row contributes to any stored MMA element.
+  const int mi = lane / 8, lr = lane % 8;
+  const int ar = Compact ? min(lr, R - 1) : min((mi & 1) * 8 + lr, R);
   float sx=0.f, sy=0.f;
 #pragma unroll
   for (int c=0; c<kDim / kChunk; ++c) {
@@ -1304,11 +1319,22 @@ h67_reg_muv(const __grid_constant__ MuvParams p) {
 #pragma unroll
     for (int i=0; i<kChunk/32; ++i) {
       const int k = c*(kChunk/32)+i;
-      uint32_t a0[4], a1[4];
-      ldsm_x4_p(a0, smem_addr(&a[ar][32*k + (mi >> 1)*8]));
-      ldsm_x4_p(a1, smem_addr(&a[ar][32*k + (mi >> 1)*8 + 16]));
-      mma_bf16(acc, a0, b[k].x, b[k].y);
-      mma_bf16(acc, a1, b[k].z, b[k].w);
+      if constexpr (Compact) {
+        // One x4 load gives K=0,8,16,24 for the upper 8 rows. The
+        // bottom 8 rows of both MMAs have no live output elements.
+        uint32_t f[4];
+        ldsm_x4_p(f, smem_addr(&a[ar][32*k + mi*8]));
+        const uint32_t a0[4] = {f[0], 0, f[1], 0};
+        const uint32_t a1[4] = {f[2], 0, f[3], 0};
+        mma_bf16(acc, a0, b[k].x, b[k].y);
+        mma_bf16(acc, a1, b[k].z, b[k].w);
+      } else {
+        uint32_t a0[4], a1[4];
+        ldsm_x4_p(a0, smem_addr(&a[ar][32*k + (mi >> 1)*8]));
+        ldsm_x4_p(a1, smem_addr(&a[ar][32*k + (mi >> 1)*8 + 16]));
+        mma_bf16(acc, a0, b[k].x, b[k].y);
+        mma_bf16(acc, a1, b[k].z, b[k].w);
+      }
     }
     sx += acc[0];
     sy += acc[1];
