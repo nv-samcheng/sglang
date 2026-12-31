@@ -65,6 +65,12 @@ def _jit_module_local(pdl: int = 0, raw: bool = False) -> Module:
     # _jit_module_fast; raw (SGLANG_OPT_ERGO_PE_RAW_TAIL): its ERGO_PE_RAW_TAIL build (own names, run_local_raw only)
     kind, fn = ("raw", "run_local_raw") if raw else ("local", "run_local")
     arch, arch_flags = _arch_build()
+    if raw and pdl == 1 and arch == "_sm103":
+        from sglang.srt.environ import envs
+
+        if envs.SGLANG_OPT_ERGO_PE_PRUNE_FC2.get():
+            arch += "_prune_fc2"
+            arch_flags.append("-DERGO_PE_PRUNE_FC2=1")
     return load_jit(
         "ergo_persistent_experts_fast_" + kind + ("_pdl" if pdl else "") + arch,
         cuda_files=["moe/ergo_persistent_experts.cuh"],

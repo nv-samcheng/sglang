@@ -70,6 +70,9 @@
 #ifndef ERGO_PE_RAW_TAIL
 #define ERGO_PE_RAW_TAIL 0
 #endif
+#if defined(ERGO_PE_PRUNE_FC2) && !(ERGO_PE_SM103 && ERGO_PE_PDL && ERGO_PE_RAW_TAIL)
+#error "ERGO_PE_PRUNE_FC2 requires the sm_103 raw-tail PDL build"
+#endif
 #if ERGO_PE_RAW_TAIL && !ERGO_PE_LOCAL
 #error "ERGO_PE_RAW_TAIL is an option of the ERGO_PE_LOCAL build"
 #endif
@@ -1685,10 +1688,13 @@ __device__ __forceinline__ void fc2Epilogue(Params const& p, uint8_t* ms, float 
         __stcg(p.ssq + (static_cast<size_t>(slot) * kTok + et) * kFc2Tiles + tile, s);
     }
     namedSync(1, 128);
+    // Raw-tail consumers wait for the grid. Only finalUnit polls yFlag.
+#if !defined(ERGO_PE_PRUNE_FC2)
     if (et == 0)
     {
         publish(p.yFlag + slot * kFc2Tiles + tile, epoch);
     }
+#endif
 }
 
 __device__ __forceinline__ void epilogueLoop(Params const& p, uint8_t* ms, uint32_t barBase, uint32_t tmem, Cut const& c,

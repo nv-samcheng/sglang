@@ -3187,6 +3187,8 @@ class Envs:
     # forms the routed partial from the experts' outputs after the experts' grid completes. Same arithmetic and order
     # as the kernel's final units: bit-identical outputs.
     SGLANG_OPT_ERGO_PE_RAW_TAIL = EnvBool(False)
+    # Skip unused FC2 work in the sm_103 raw-tail PDL build only.
+    SGLANG_OPT_ERGO_PE_PRUNE_FC2 = EnvBool(False)
 
     # ===================================================================
     # MiniMax M3
