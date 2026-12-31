@@ -162,6 +162,34 @@ logger = logging.getLogger(__name__)
 _FUSE_DRAFT_DSA_SEED = C1 and os.environ.get("SGLANG_OPT_FUSE_DRAFT_DSA_SEED") == "1"
 
 
+def _prebuild_chain_topp_finish(vocab: int) -> None:
+    """Populate the sampled verify JIT cache without launching or advancing the RNG."""
+    from sglang.kernels.arch import current_arch
+    from sglang.kernels.jit.utils import is_arch_support_pdl
+    from sglang.kernels.ops.speculative.verify_topp_chain import (
+        THREADS,
+        _finish_module,
+        items_for,
+    )
+    from sglang.srt.speculative.spec_utils import SIMULATE_ACC_LEN
+
+    if THREADS != 1024 or vocab != 154880 or not current_arch().is_sm(10, 3):
+        return
+    # Use the same positional cache_once key as verify_topp_chain_finish.
+    items = items_for(vocab, 1024)
+    raw = SIMULATE_ACC_LEN > 0
+    pdl = is_arch_support_pdl()
+    started = time.perf_counter()
+    _finish_module(items, raw, pdl)
+    logger.info(
+        "Prebuilt chain top-p finish items=%d raw=%d pdl=%d elapsed_ms=%.3f",
+        items,
+        raw,
+        pdl,
+        (time.perf_counter() - started) * 1000,
+    )
+
+
 def _select_spec_graph_runner_cls(
     *,
     builtin_runner_cls: Callable[[], Optional[type]],
@@ -1890,6 +1918,18 @@ class EAGLEWorkerV2(BaseSpecWorker):
         self._speculative_runtime_hooks = bind_eagle_runtime_hooks(
             self.target_worker, supports_sharded_verify=self.topk == 1
         )
+        if (
+            C1
+            and _is_cuda
+            and os.environ.get("SGLANG_OPT_SPEC_CHAIN_TOPP_PREBUILD") == "1"
+            and self._draft_worker is not None
+            and self.topk == 1
+            and self.speculative_num_draft_tokens == 6
+            and envs.SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING.get()
+            and envs.SGLANG_OPT_SPEC_CHAIN_TOPP_FINISH.get()
+            and not envs.SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING_CHECK.get()
+        ):
+            _prebuild_chain_topp_finish(self.target_worker.model_config.vocab_size)
         # not in __init__, which the standalone and frozen-KV workers do not run
         if (
             self._draft_worker is not None
