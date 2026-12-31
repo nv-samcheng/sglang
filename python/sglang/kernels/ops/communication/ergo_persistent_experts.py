@@ -65,9 +65,14 @@ def _jit_module_local(pdl: int = 0, raw: bool = False) -> Module:
     # _jit_module_fast; raw (SGLANG_OPT_ERGO_PE_RAW_TAIL): its ERGO_PE_RAW_TAIL build (own names, run_local_raw only)
     kind, fn = ("raw", "run_local_raw") if raw else ("local", "run_local")
     arch, arch_flags = _arch_build()
+    mega = False
     if raw and pdl == 1 and arch == "_sm103":
         from sglang.srt.environ import envs
 
+        mega = envs.SGLANG_OPT_ERGO_PE8_MEGA.get()
+        if mega:
+            arch += "_mega_scale"
+            arch_flags.append("-DERGO_PE_MEGA_SCALE=1")
         if envs.SGLANG_OPT_ERGO_PE_PRUNE_FC2.get():
             arch += "_prune_fc2"
             arch_flags.append("-DERGO_PE_PRUNE_FC2=1")
@@ -78,7 +83,7 @@ def _jit_module_local(pdl: int = 0, raw: bool = False) -> Module:
             (
                 fn,
                 "ErgoPersistentExpertsFast%s%s::%s"
-                % (kind.title(), "Pdl" if pdl else "", fn),
+                % (kind.title(), "PdlMega" if mega else "Pdl" if pdl else "", fn),
             )
         ],
         extra_cuda_cflags=["-DERGO_PE_LOCAL=1", "-DERGO_PE_PDL=%d" % (1 if pdl else 0)]

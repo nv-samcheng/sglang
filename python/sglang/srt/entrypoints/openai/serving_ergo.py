@@ -195,7 +195,7 @@ _SPEAKER_LABELS = dict(zip(_SPK_K, _SPK_V))
 # encode_messages tokenizes each message text on its own, so the cached ids of a text
 # are exactly those a fresh encode gives. LRU keyed by (tokenizer path, text), bounded
 # by total cached tokens (SGLANG_ERGO_TOKEN_CACHE_MAX_TOKENS; 0 disables it).
-_TOKEN_CACHE_MIN_CHARS = 512
+_TOKEN_CACHE_MIN_CHARS = max(64, envs.SGLANG_ERGO_TOKEN_CACHE_MIN_CHARS.get())
 _TOKEN_CACHE: OrderedDict[tuple[str, str], list[int]] = OrderedDict()
 _TOKEN_CACHE_TOKENS = 0
 _TOKEN_CACHE_LOCK = threading.Lock()

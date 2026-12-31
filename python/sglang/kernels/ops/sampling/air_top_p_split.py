@@ -110,4 +110,23 @@ def top_p_renorm_probs_split_apply(
     return out
 
 
-__all__ = ["top_p_renorm_probs_split_apply"]
+def prebuild_top_p_renorm_split_apply() -> bool:
+    """Build and load the split apply module now, so the first call does not pay
+    FlashInfer's JIT build (about 10 s on GB300; with speculative verify this is the first
+    batch above the cluster kernel's 320 rows, a stall of every running request mid-window).
+    Same module and flags as the lazy path. A failed build is not kept: ``_module`` caches
+    None, so this clears the cache and the first call retries exactly as without the
+    prebuild. Returns whether the module is available; never raises."""
+    try:
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return False
+        if _module() is not None:
+            return True
+        _module.cache_clear()  # only after a failure: keep today's lazy attempt
+    except Exception:  # noqa: BLE001
+        logger.warning("AIR top-p split apply prebuild raised.", exc_info=True)
+    logger.warning("AIR top-p split apply prebuild failed; the first call retries.")
+    return False
+
+
+__all__ = ["top_p_renorm_probs_split_apply", "prebuild_top_p_renorm_split_apply"]

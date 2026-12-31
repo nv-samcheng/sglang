@@ -401,6 +401,7 @@ class PrimsTSVerifyAttention:
         # rows past batch * q_len (the eager MLP-sync padding) runs its real rows;
         # the pad rows of the output are zero.
         self.padded_rows = padded_rows
+        self.packed_draft = None
         self.device = torch.device(device)
         self.page_size = page_size
         self.max_kv_len = max_kv_len
@@ -532,6 +533,11 @@ class PrimsTSVerifyAttention:
         if self._workspace_bound or max_batch_size < 1 or q_len < 1:
             return
         sizes = [0]
+        packed = self.packed_draft
+        if packed is not None and packed.covers("swa", min(max_batch_size, 64), q_len):
+            sizes.append(
+                packed.configure(self, min(max_batch_size, 64), q_len, size_only=True)
+            )
         for name, fam in list(self.families.items()):
             if not self._family_fits(fam, q_len):
                 continue
@@ -615,6 +621,11 @@ class PrimsTSVerifyAttention:
                     q_len,
                 )
             return None
+        packed = self.packed_draft
+        if packed is not None and packed.covers(name, batch_size, q_len):
+            wrapper = packed.configure(self, batch_size, q_len, size_only=False)
+            self._wrappers[key] = wrapper
+            return wrapper
         splits = fam.splits_for(batch_size, q_len)
         q_dtype, kv_dtype = self._dtypes(fam)
         t0 = time.perf_counter()
@@ -728,6 +739,7 @@ class PrimsTSVerifyAttention:
         window_left: int,
         softmax_scale,
         output_scale,
+        packed_segments=None,
     ) -> Optional[torch.Tensor]:
         """Attention output [batch * q_len, heads, head_dim], or None when
         this call is not served (the caller then runs trtllm-gen)."""
@@ -779,14 +791,28 @@ class PrimsTSVerifyAttention:
         capturing = torch.cuda.is_current_stream_capturing()
         # Validate the first eager launch of each family once (it reads the
         # metadata back to the host): bindings, strides and lengths.
-        validate = not capturing and name not in self._validated
+        validate_key = name
+        options = {}
+        if self.packed_draft is not None:
+            if self.packed_draft.covers(name, batch_size, q_len) != (
+                packed_segments is not None
+            ):
+                raise RuntimeError("Prims-TS packed draft metadata mismatch")
+            if packed_segments is not None:
+                validate_key = "swa_packed"
+                offsets, seq_lens, page_table = packed_segments
+                options["qo_indptr"] = offsets
+        validate = not capturing and validate_key not in self._validated
         full_out = None
         if pad_rows:
             full_out = self._padded_output(
                 name, q, rows, pad_rows, batch_size, q_len, num_qo_heads, head_dim
             )
             q = q[:rows]
-        q = q.reshape(batch_size, q_len, num_qo_heads, head_dim)
+        if packed_segments is None:
+            q = q.reshape(batch_size, q_len, num_qo_heads, head_dim)
+        else:
+            q = q.reshape(rows, num_qo_heads, head_dim)
         if not q.is_contiguous():
             q = q.contiguous()
         out = (
@@ -804,6 +830,7 @@ class PrimsTSVerifyAttention:
                 output_scale=float(output_scale),
                 out=out,
                 validate=validate,
+                **options,
             )
         except Exception as e:  # noqa: BLE001 - experimental API
             if capturing:
@@ -811,7 +838,7 @@ class PrimsTSVerifyAttention:
             self.disable(name, f"run(batch={batch_size}, q_len={q_len}) failed: {e!r}")
             return None
         if validate:
-            self._validated.add(name)
+            self._validated.add(validate_key)
         if full_out is not None:
             return full_out
         return out.view(-1, num_qo_heads, head_dim)

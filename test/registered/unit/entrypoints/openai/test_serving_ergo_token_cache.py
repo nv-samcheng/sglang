@@ -135,6 +135,22 @@ def test_token_cache_skips_short_texts_and_can_be_disabled(
 
 def test_token_cache_default_matches_the_release():
     assert envs.SGLANG_ERGO_TOKEN_CACHE_MAX_TOKENS.default == 8_000_000
+    assert envs.SGLANG_ERGO_TOKEN_CACHE_MIN_CHARS.default == 512
+
+
+def test_short_message_cache_boundary(tokenizer, fresh_token_cache, monkeypatch):
+    monkeypatch.setattr(serving_ergo, "_TOKEN_CACHE_MIN_CHARS", 64)
+    texts = ["abcdef " * 9, "abcdef " * 9 + "x"]
+    messages = [
+        {"role": "system", "content": texts[0]},
+        {"role": "user", "content": texts[1]},
+    ]
+    with envs.SGLANG_ERGO_TOKEN_CACHE_MAX_TOKENS.override(0):
+        expected = _encode(tokenizer, messages)
+    assert not serving_ergo._TOKEN_CACHE
+    assert _encode(tokenizer, messages) == expected
+    assert list(serving_ergo._TOKEN_CACHE) == [(tokenizer.name_or_path, texts[1])]
+    assert _encode(tokenizer, messages) == expected
 
 
 if __name__ == "__main__":

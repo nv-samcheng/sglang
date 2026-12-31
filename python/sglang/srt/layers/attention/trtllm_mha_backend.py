@@ -376,6 +376,8 @@ class TRTLLMMHAMetadata:
     # full->SWA translated out_cache_loc (SWA KV-store write target)
     swa_out_cache_loc: torch.Tensor = None
     is_ragged_verify: bool = False
+    # Per-forward packed query offsets, KV lengths and cropped page table.
+    packed_draft: Optional[tuple] = None
     # ENCODER_ONLY target-verify (bidirectional attention over the window):
     # bs*L single-token decode rows whose kv length spans the whole window,
     # so each token attends the full window despite the causal decode kernel.
@@ -1130,6 +1132,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 "SGLANG_TRTLLM_MHA_PRIMS_TS_* ignored (trtllm-gen verify): %r", e
             )
             return None
+        if draft and (minimum := envs.SGLANG_OPT_DSPARK_PACKED_Q_MIN_BATCH.get()):
+            from sglang.srt.layers.attention.trtllm_mha_prims_ts_draft import (
+                PackedDraft,
+            )
+
+            prims_ts.packed_draft = PackedDraft(prims_ts, minimum)
         print_info_once(
             (
                 "TRTLLM MHA draft verify attention on Prims-TS (BF16, "
@@ -1527,6 +1535,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 for lo, hi in self._swa_tg_ranges_for(layer.tp_k_head_num)
             ):
                 return None  # trtllm-gen persistent kernel (SWA_TG_BS)
+        packed = self._prims_ts.packed_draft
+        segments = None
+        if packed is not None and packed.covers(
+            family, metadata.cache_seqlens_int32.shape[0], metadata.max_seq_len_q
+        ):
+            segments = packed.metadata(metadata, page_table)
         return self._prims_ts.run(
             family,
             q,
@@ -1540,6 +1554,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             window_left=layer.sliding_window_size,
             softmax_scale=bmm1_scale,
             output_scale=bmm2_scale,
+            packed_segments=segments,
         )
 
     def _finalize_nvfp4_output(
@@ -2162,6 +2177,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 self._encoder_only_page_table(metadata)[metadata.encoder_row_map]
             )
 
+        # This object is reused across warmups and graph capture. Always
+        # record segment generation after the current metadata update.
+        metadata.packed_draft = None
         self.forward_metadata = metadata
 
     def update_verify_buffers_to_fill_after_draft(

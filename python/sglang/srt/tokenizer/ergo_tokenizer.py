@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -8,8 +10,38 @@ import msgspec
 import sentencepiece as spm
 from transformers.utils import cached_file
 
+from sglang.srt.environ import envs
+
 _CTRL_K = "open_id close_id reasoning_open_id reasoning_close_id function_open_id function_close_id"
 _CTRL_V = "<ctrl0> <ctrl100> <ctrl1> <ctrl2> <ctrl3> <ctrl4>"
+
+# Amazon-FMR/Ergo 6c3135eb42. Only this BPE model has been checked for
+# independent splits. Normalization is identity except space -> U+2581,
+# without a dummy prefix or whitespace removal. No vocabulary piece contains
+# a non-initial U+2581 or LF except a run of that character alone. Thus no
+# user-defined symbol or BPE merge can cross the start of such a run.
+_SPLIT_MODEL_SHA256 = "8146667a1240dd1078cb744fed064230b0d86fdfeda5321d749cb9109a9e5431"
+_SPLIT_BEFORE = re.compile(r"(?<![ \u2581]) |(?<!\n)\n")
+_MIN_CHARS_PER_PART = 8192
+
+
+def _encode_long_text(sp, text: str, threads: int) -> list[int]:
+    count = min(threads, len(text) // _MIN_CHARS_PER_PART)
+    start, parts = 0, []
+    for i in range(1, count):
+        pos = i * len(text) // count
+        match = _SPLIT_BEFORE.search(text, pos, pos + 1024)
+        if match is not None:
+            parts.append(text[start : match.start()])
+            start = match.start()
+    if not parts:
+        return sp.encode(text, out_type=int)
+    parts.append(text[start:])
+    chunks = sp.encode(parts, out_type=int, num_threads=len(parts))
+    ids = []
+    for chunk in chunks:
+        ids.extend(chunk)
+    return ids
 
 
 class ErgoControlProtocol(msgspec.Struct, frozen=True, kw_only=True):
@@ -39,6 +71,13 @@ class ErgoTokenizer:
     def __init__(self, tokenizer_path: str, model_vocab_size: int | None = None):
         self.name_or_path, self.model_vocab_size = tokenizer_path, model_vocab_size
         sp = self.sp_model = spm.SentencePieceProcessor(model_file=tokenizer_path)
+        threads = envs.SGLANG_ERGO_LONG_TEXT_THREADS.get()
+        self._long_text_threads = 1
+        if threads > 1 and (
+            hashlib.sha256(sp.serialized_model_proto()).hexdigest()
+            == _SPLIT_MODEL_SHA256
+        ):
+            self._long_text_threads = min(threads, 8)
         p = self.control_protocol = ErgoControlProtocol.from_sentencepiece(sp)
         v = self.vocab_size = sp.vocab_size()
         ids = (sp.bos_id(), sp.eos_id(), sp.pad_id(), sp.unk_id())
@@ -71,7 +110,14 @@ class ErgoTokenizer:
         return {"input_ids": enc}
 
     def encode(self, text: str, add_special_tokens: bool = False, **_) -> list[int]:
-        ids = self.sp_model.encode(text, out_type=int)
+        if (
+            self._long_text_threads > 1
+            and isinstance(text, str)
+            and len(text) >= 2 * _MIN_CHARS_PER_PART
+        ):
+            ids = _encode_long_text(self.sp_model, text, self._long_text_threads)
+        else:
+            ids = self.sp_model.encode(text, out_type=int)
         return [self.bos_token_id, *ids] if add_special_tokens else ids
 
     def decode(self, token_ids, skip_special_tokens: bool = False, **_) -> str:

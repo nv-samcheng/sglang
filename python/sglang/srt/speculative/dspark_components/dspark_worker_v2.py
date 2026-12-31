@@ -653,6 +653,27 @@ class DSparkWorkerV2(BaseSpecWorker):
                 self.draft_model.prune_to_ctx_kv_injection()
         self._publish_draft_weight_update_restriction()
         self._bind_runtime()
+        if (
+            envs.SGLANG_OPT_SPEC_VERIFY_FAST_PROBS.get()
+            and envs.SGLANG_OPT_ERGO_PREBUILD_TOP_P_CLUSTER.get()
+        ):
+            # Move the cluster top-p JIT build out of the first verify step (see
+            # prebuild_top_p_renorm_cluster); captures keep their current path.
+            from sglang.kernels.ops.sampling.top_p_renorm_cluster import (
+                prebuild_top_p_renorm_cluster,
+            )
+
+            prebuild_top_p_renorm_cluster(self.device)
+        if (
+            envs.SGLANG_OPT_AIR_TOP_P_SPLIT_APPLY.get()
+            and envs.SGLANG_OPT_ERGO_PREBUILD_AIR_TOP_P_SPLIT.get()
+        ):
+            # Same for the AIR split apply module (see prebuild_top_p_renorm_split_apply).
+            from sglang.kernels.ops.sampling.air_top_p_split import (
+                prebuild_top_p_renorm_split_apply,
+            )
+
+            prebuild_top_p_renorm_split_apply()
 
     def _publish_draft_weight_update_restriction(self):
         from sglang.srt.model_executor.model_runner_components.weight_updater import (

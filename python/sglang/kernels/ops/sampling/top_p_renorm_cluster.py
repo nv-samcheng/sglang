@@ -131,4 +131,35 @@ def top_p_renorm_probs_cluster(
     return out
 
 
-__all__ = ["top_p_renorm_probs_cluster"]
+def prebuild_top_p_renorm_cluster(device: Optional[torch.device] = None) -> bool:
+    """Build and load the cluster top-p module of ``device`` now, so the first eligible
+    serving call does not pay FlashInfer's JIT build (about 10 s on GB300, observed as a
+    stall at the start of every timed AgentX window). Only the build moves earlier: the
+    capability is not added to ``_built`` here, so a later CUDA-graph capture still takes
+    the AIR path exactly as before, and the first eager call marks it built as today.
+    It must request the same ``_module`` key as ``top_p_renorm_probs_cluster``. A failed
+    build is not kept: ``_module`` caches None, so this clears the cache and the first
+    eligible call retries the build exactly as without the prebuild.
+    Returns whether the module is available; never raises."""
+    try:
+        if not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
+            return False
+        if device is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        elif not isinstance(device, torch.device):
+            device = torch.device(device)
+        capability = _capability(device)
+        if capability not in _ARCHES:
+            return False
+        if _module(capability, _SM103_PLAN) is not None:
+            return True
+        _module.cache_clear()  # only after a failure: keep today's lazy attempt
+    except Exception:  # noqa: BLE001
+        logger.warning("Cluster top-p renorm prebuild raised.", exc_info=True)
+    logger.warning(
+        "Cluster top-p renorm prebuild failed; the first eligible call retries."
+    )
+    return False
+
+
+__all__ = ["top_p_renorm_probs_cluster", "prebuild_top_p_renorm_cluster"]

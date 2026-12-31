@@ -681,6 +681,10 @@ class Envs:
     # the probs are within ~4e-6 relative of torch's, and the kept set can differ from
     # AIR's only at the nucleus boundary (AIR's float32 masses vs exact fixed-point ones).
     SGLANG_OPT_SPEC_VERIFY_FAST_PROBS = EnvBool(False)
+    # With SGLANG_OPT_SPEC_VERIFY_FAST_PROBS: build the cluster top-p JIT module at worker
+    # start instead of in the first verify step (about 10 s on GB300). Startup only; CUDA
+    # graph captures keep their current path and no arithmetic changes.
+    SGLANG_OPT_ERGO_PREBUILD_TOP_P_CLUSTER = EnvBool(False)
     # With FAST_PROBS on GB300 (10.3): rows <= 9 of the cluster top-p take launch config 3.
     SGLANG_OPT_ERGO_TOP_P_SM103_PLAN = EnvBool(False)
     # Deterministic AIR top-p renorm (FlashInfer top_p_renorm_probs, is_deterministic):
@@ -688,6 +692,10 @@ class Envs:
     # many CTAs (kernels/ops/sampling/csrc/air_top_p_split_apply.cu, FlashInfer JIT).
     # Bit-identical output; ~-78 us a call at vocab 262144 on GB300.
     SGLANG_OPT_AIR_TOP_P_SPLIT_APPLY = EnvBool(False)
+    # With SGLANG_OPT_AIR_TOP_P_SPLIT_APPLY: build its JIT module at worker start instead of
+    # at the first call (about 10 s on GB300; at C64 the first verify batch above the cluster
+    # kernel's 320 rows). Startup only; same kernel and no arithmetic changes.
+    SGLANG_OPT_ERGO_PREBUILD_AIR_TOP_P_SPLIT = EnvBool(False)
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)
@@ -839,6 +847,8 @@ class Envs:
     # below 1 count as 1, which admits by the projection as is.
     SGLANG_DECODE_PROJECTION_HEADROOM = EnvFloat(1.0)
     SGLANG_MAX_NEW_TOKENS_LIMIT = EnvInt(None)
+    # Report final non-streaming Ergo native evaluation token budgets without text.
+    SGLANG_LOG_ERGO_NATIVE_LIMITS = EnvBool(False)
     SGLANG_DYNAMIC_CHUNKING_SMOOTH_FACTOR = EnvFloat(0.75)
     # Window for the token-weighted recent cache-hit rate used to estimate
     # waiting-queue prefill load.
@@ -1703,6 +1713,8 @@ class Envs:
     # 16-row Q tiles, 6 KV stages, standalone reducer. Any plan/validation failure,
     # or a call it does not cover, falls back to trtllm-gen.
     SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_DRAFT = EnvBool(False)
+    # GB300 DSpark packed Q32. Zero disables it. Threshold uses graph batch.
+    SGLANG_OPT_DSPARK_PACKED_Q_MIN_BATCH = EnvInt(0)
     # Any Prims-TS verify family that would fall back to trtllm-gen (a plan or run
     # failure, an uncovered call, a CUDA graph captured without a plan, a family
     # that cannot be served here) raises instead: gates and recipes that require
@@ -2218,6 +2230,9 @@ class Envs:
     # 2 * hidden row (32 KiB at hidden 8192) must also fit the push slot, checked per
     # batch: 64 rows on GB300 (2 MiB slot), 128 on VR (4 MiB).
     SGLANG_OPT_ERGO_AR_NORM_FUSION_MAX_TOKENS = EnvInt(16)
+    # MegaMoE keeps routed rows local. Count one BF16 H row when every MoE
+    # layer uses MegaMoE without all-reduce EP. Keep the configured token cap.
+    SGLANG_OPT_ERGO_AR_NORM_MEGA_ROWS = EnvBool(False)
     # The attention boundary's 2-shot push from this many rows up (0 = never): each
     # row's owner rank (row % world) sums the ranks' partials in rank order and returns
     # the bf16 sum, so every rank runs the norms on the 1-shot kernel's bits (only the
@@ -2576,6 +2591,10 @@ class Envs:
     # Ergo chat prompt encoder: per-message token cache (message text -> ids),
     # bounded by total cached tokens per process; 0 disables it.
     SGLANG_ERGO_TOKEN_CACHE_MAX_TOKENS = EnvInt(8_000_000)
+    # Smaller values retain more distinct short messages within the same token cap.
+    SGLANG_ERGO_TOKEN_CACHE_MIN_CHARS = EnvInt(512)
+    # CPU threads per long Ergo field. One keeps serial SentencePiece encoding.
+    SGLANG_ERGO_LONG_TEXT_THREADS = EnvInt(1)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 
@@ -3198,6 +3217,9 @@ class Envs:
     SGLANG_OPT_ERGO_PE_RAW_TAIL = EnvBool(False)
     # Skip unused FC2 work in the sm_103 raw-tail PDL build only.
     SGLANG_OPT_ERGO_PE_PRUNE_FC2 = EnvBool(False)
+    # TP8 MegaMoE with persistent experts on short decode and verify batches.
+    # Requires SM103, raw PDL, the FP32 push boundary and two windows.
+    SGLANG_OPT_ERGO_PE8_MEGA = EnvBool(False)
 
     # ===================================================================
     # MiniMax M3
@@ -3354,6 +3376,11 @@ class Envs:
     # Debug for the above: each MoE layer's first sequence-parallel extend also runs
     # the TP-sharded shared expert and logs the max difference (one extra collective).
     SGLANG_ERGO_SP_REPLICATED_SHARED_CHECK = EnvBool(False)
+    # Positive values enable direct TP8 attention peer writes on sequence-parallel
+    # prefill of at least this many tokens. Replicated BF16 Wqkv and Wo cost
+    # 18 GiB per rank on Ergo-64L. A full-K Wo changes rounding relative to
+    # combining eight BF16 partials. Zero retains the original sharded path.
+    SGLANG_ERGO_SP_ATTN_PEER_MIN_TOKENS = EnvInt(0)
     # Which MegaMoE implementation `--moe-a2a-backend megamoe` runs for Ergo: only
     # "deepgemm" (DeepGEMM's MegaMoE via layers/moe/ergo_mega_moe.py), the default;
     # any other value is a startup error.
@@ -3502,6 +3529,8 @@ class Envs:
     # only, so a no-op on VR (sm_107), whose rows are cluster split-K (which keeps
     # its trigger at exit).
     SGLANG_OPT_ERGO_UP_RELU2_EARLY_TRIGGER = EnvBool(False)
+    # GB300 1024 x 8192 shared up: use the 16-row warp tactic at exactly M=16.
+    SGLANG_OPT_ERGO_UP_RELU2_TP8_M16 = EnvBool(False)
     # sm_103: add the attention-TP-4 shared-expert up shard (2048 x 8192) to the
     # up+relu2 epilogue tactic table (BF16; TEP4/TP4 stacks ran cuBLAS + relu2 there).
     # Default off (changes kernels of existing TEP4 stacks).
