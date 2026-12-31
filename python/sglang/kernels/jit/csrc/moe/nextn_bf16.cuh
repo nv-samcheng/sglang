@@ -264,12 +264,18 @@ void gate_mma(const __grid_constant__ Params p) {
   const bool shared = slot >= rows * K;
   const int token = shared ? slot - rows * K : slot / K;
 #endif
+#if defined(SGL_NEXTN_WAIT_INPUTS)
+  // Synchronize every slot before reading x or the route IDs.
+  PDLWaitPrimary<true>();
+  PDLTriggerSecondary<true>();
+#else
   // When Early=true the dense slot launches first. The common x is
   // independent of route8, which waits on the earlier gate projection.
   if (!(Early && shared)) {
     PDLWaitPrimary<true>();
     PDLTriggerSecondary<true>();
   }
+#endif
   const int expert = shared ? 0 : p.ids[slot];
   const bf16_t* up = shared ? p.shared13 + (row + I) * H + k : p.w13 + expert * (2 * I * H) + phys * 64 + k;
   const bf16_t* gate = shared ? up - I * H : up + 8 * 64;
@@ -283,11 +289,13 @@ void gate_mma(const __grid_constant__ Params p) {
     dot64(c, load16(up + i * stride), load16(gate + i * stride), load16(p.x + token * H + i * 64 + k));
 #endif
   }
+#if !defined(SGL_NEXTN_WAIT_INPUTS)
   if (Early && shared) {
     // Down must see the route IDs before starting its W2 prefetch.
     PDLWaitPrimary<true>();
     PDLTriggerSecondary<true>();
   }
+#endif
   __shared__ float2 part[W][8];
   if ((lane & 3) == 0) part[warp][group] = {c[0], c[2]};
   __syncthreads();
@@ -339,6 +347,10 @@ __global__ __launch_bounds__(DownGroups * 32 * S) void down_rows_mma(const __gri
 #else
   const bool shared = slot >= (gridDim.y / Slots) * K;
 #endif
+#if defined(SGL_NEXTN_WAIT_INPUTS)
+  // The route IDs select W2 before the first activation load.
+  PDLWaitPrimary<true>();
+#endif
   const int expert = shared ? 0 : p.ids[slot];
   const auto* w = shared ? p.shared2 + r * I + k : p.w2 + expert * (H * I) + phys * 64 + k;
   const int stride = shared ? 64 : H * 64;
@@ -361,7 +373,9 @@ __global__ __launch_bounds__(DownGroups * 32 * S) void down_rows_mma(const __gri
     b[t] = load16(w + j * stride + I);
 #endif
   }
+#if !defined(SGL_NEXTN_WAIT_INPUTS)
   PDLWaitPrimary<true>();
+#endif
   const auto* x = p.act + slot * I + k;
   float c[4] = {};
 #pragma unroll
