@@ -50,6 +50,14 @@ def prepare_nextn_bf16(width=512):
         logging.getLogger(__name__).info(
             "NextN BF16 route8 C1 unroll enabled, intermediate width=%d", width
         )
+        if (
+            os.environ.get("SGLANG_OPT_NEXTN_ROUTE_WINDOW") == "1"
+            and (TP16_C1 and width == 128)
+        ):
+            flags.append("-DSGL_NEXTN_ROUTE_WINDOW")
+            logging.getLogger(__name__).info(
+                "NextN BF16 route8 exact key window enabled, intermediate width=%d", width
+            )
     if width != 512 or os.environ.get("SGLANG_OPT_NEXTN_TP4_M1_SCHEDULE") == "1":
         flags.append("-DSGL_NEXTN_TP4_M1_SCHEDULE")
     if width != 512:

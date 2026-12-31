@@ -82,6 +82,80 @@ __global__ void route8(
     key[i] = order_key(score[i] + b[i]);
   }
   int winner = 0;
+#if SGLANG_GLM53_C1 && defined(SGL_NEXTN_ROUTE_WINDOW) && defined(SGL_NEXTN_ROUTE_UNROLL)
+  // Every unselected key lies in [0x007fffff, 0xff800000].
+  // A distance < 2^23 from the maximum fits alongside the full 9-bit ID.
+  // The original FP32 scores remain live for normalization.
+  unsigned lane_best = 0;
+#pragma unroll
+  for (int i = 0; i < n; ++i) lane_best = max(lane_best, key[i]);
+  const unsigned peak = __reduce_max_sync(Mask, lane_best);
+  const unsigned edge = peak - 0x007fffffu;
+  // Require eight distinct eligible lanes. This sufficient condition
+  // guarantees at least eight eligible candidates including ties.
+  const bool fast = __popc(__ballot_sync(Mask, lane_best >= edge)) >= K;
+  if (fast) {
+    unsigned pair[n];
+#pragma unroll
+    for (int i = 0; i < n; ++i) {
+      const unsigned id = lane + i * 32;
+      const unsigned packed = ~(((peak - key[i]) << 9) | id);
+      pair[i] = key[i] >= edge ? packed : 0u;
+    }
+    // Order the first eight candidates with a fixed 19-comparator network.
+    { const unsigned a = pair[0], b = pair[1]; pair[0] = max(a,b); pair[1] = min(a,b); }
+    { const unsigned a = pair[2], b = pair[3]; pair[2] = max(a,b); pair[3] = min(a,b); }
+    { const unsigned a = pair[4], b = pair[5]; pair[4] = max(a,b); pair[5] = min(a,b); }
+    { const unsigned a = pair[6], b = pair[7]; pair[6] = max(a,b); pair[7] = min(a,b); }
+    { const unsigned a = pair[0], b = pair[2]; pair[0] = max(a,b); pair[2] = min(a,b); }
+    { const unsigned a = pair[1], b = pair[3]; pair[1] = max(a,b); pair[3] = min(a,b); }
+    { const unsigned a = pair[4], b = pair[6]; pair[4] = max(a,b); pair[6] = min(a,b); }
+    { const unsigned a = pair[5], b = pair[7]; pair[5] = max(a,b); pair[7] = min(a,b); }
+    { const unsigned a = pair[1], b = pair[2]; pair[1] = max(a,b); pair[2] = min(a,b); }
+    { const unsigned a = pair[5], b = pair[6]; pair[5] = max(a,b); pair[6] = min(a,b); }
+    { const unsigned a = pair[0], b = pair[4]; pair[0] = max(a,b); pair[4] = min(a,b); }
+    { const unsigned a = pair[3], b = pair[7]; pair[3] = max(a,b); pair[7] = min(a,b); }
+    { const unsigned a = pair[1], b = pair[5]; pair[1] = max(a,b); pair[5] = min(a,b); }
+    { const unsigned a = pair[2], b = pair[6]; pair[2] = max(a,b); pair[6] = min(a,b); }
+    { const unsigned a = pair[1], b = pair[4]; pair[1] = max(a,b); pair[4] = min(a,b); }
+    { const unsigned a = pair[3], b = pair[6]; pair[3] = max(a,b); pair[6] = min(a,b); }
+    { const unsigned a = pair[2], b = pair[4]; pair[2] = max(a,b); pair[4] = min(a,b); }
+    { const unsigned a = pair[3], b = pair[5]; pair[3] = max(a,b); pair[5] = min(a,b); }
+    { const unsigned a = pair[3], b = pair[4]; pair[3] = max(a,b); pair[4] = min(a,b); }
+    // Insert the ninth key, then pop one lane winner on each of K rounds.
+#pragma unroll
+    for (int i = K - 1; i > 0; --i) pair[i] = max(pair[i], min(pair[i - 1], pair[K]));
+    pair[0] = max(pair[0], pair[K]);
+#pragma unroll
+    for (int round = 0; round < K; ++round) {
+      const unsigned selected = __reduce_max_sync(Mask, pair[0]);
+      const bool pop = selected == pair[0];
+#pragma unroll
+      for (int i = 0; i < K - 1; ++i)
+        if (pop) pair[i] = pair[i + 1];
+      if (lane == round) winner = (~selected) & 511u;
+    }
+  } else {
+    // Fall back to all eight G01 rounds when the window is too narrow.
+#pragma unroll
+    for (int round = 0; round < K; ++round) {
+      unsigned best = 0;
+#pragma unroll
+      for (int i = 0; i < n; ++i)
+        best = max(best, key[i]);
+      const unsigned top = __reduce_max_sync(Mask, best);
+      int id = E;
+#pragma unroll
+      for (int i = n - 1; i >= 0; --i)
+        if (key[i] == top) id = lane + i * 32;
+      const int selected = __reduce_min_sync(Mask, id);
+#pragma unroll
+      for (int i = 0; i < n; ++i)
+        if (selected == lane + i * 32) key[i] = 0;
+      if (lane == round) winner = selected;
+    }
+  }
+#else
   // K is always eight. Unroll the same ordered top-k rounds in the C1 graph.
 #if SGLANG_GLM53_C1 && defined(SGL_NEXTN_ROUTE_UNROLL)
 #pragma unroll
@@ -104,6 +178,7 @@ __global__ void route8(
       if (selected == lane + i * 32) key[i] = 0;
     if (lane == round) winner = selected;
   }
+#endif
   float s = 0;
 #pragma unroll
   for (int i = 0; i < n; ++i) {
