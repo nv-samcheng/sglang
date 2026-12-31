@@ -2,11 +2,14 @@
 
 ## GLM-5.3-Flash GB300 runtime profiles
 
-Use Mega `ffc4fd0ee43ab6f54ec93c7b7dd4dbc95df11cac` for all four worker profiles. Both the Dockerfile and
+Use Mega `cf61c96560c0623f2229878a2237cb574e6b7ba2` for all four worker profiles. Both the Dockerfile and
 `docker/mega-release-ref.txt` pin this commit. The build needs a Git remote
 that serves the commit. The default is the nv-samcheng fork. Set the
 `SGL_NVIDIA_MEGA_REPO` build argument if your copy is hosted elsewhere.
 Verify the installed revision in `/sgl-workspace/sgl-nvidia-mega.commit`.
+
+For local-only AgentX releases, the default remote may lack the commit.
+Use the paired source bundle and the private image build recipe in the handoff.
 
 ## Branch `agentx/glm53-flash-unified-20261230`
 
