@@ -20,6 +20,13 @@ TABLE_SOURCE = r"""
 static_assert(W == 16 && KS == 1024, "requires TP16 projected H98");
 constexpr int splits = 5, shard = 9680, features = HID / W;
 
+#ifdef H98_OPT
+// Keep the CA-v2 sender and CTA order. One multimem store replaces sixteen peer stores.
+__device__ __forceinline__ u64 partial_offset(const Params& p, int c, int rank, int feature) {
+  return (u64)rank*p.slot_bytes + c*32 + feature*16;
+}
+#endif
+
 // Same FP32 FMA, XOR and four-warp sum order as norm_rows(TP4_M1=0).
 __device__ __forceinline__ void normalize4096(
     const u16* x, const u16* weight, float eps, u16* out) {
@@ -132,7 +139,7 @@ __device__ __forceinline__ u32 ordinal(u32 b) {
   return (b & 32767u) > 0x7f80u ? sentinel : key;
 }
 
-__device__ __forceinline__ void offer(const Params& p, u64 base, int split) {
+__device__ __forceinline__ void offer(const Params& p, u64 base, int split, u64 push_mc) {
   __shared__ u32 best[8];
   const int t = threadIdx.x, i = split*BLK + t*8;
   u32 key = 0;
@@ -151,10 +158,17 @@ __device__ __forceinline__ void offer(const Params& p, u64 base, int split) {
   __syncthreads();
   if (t < 32) {
     key = __reduce_max_sync(0xffffffffu, t < 8 ? best[t] : 0u);
+#ifdef H98_OPT
+    // Preserve the same padded-split sentinel as the peer-store path.
+    if (!t) {
+      const u64 addr = push_mc + base + (u64)p.rank*p.slot_bytes + split*4;
+      asm volatile("multimem.st.relaxed.sys.global.u32 [%0], %1;" :: "l"(addr), "r"(max(key,1u)) : "memory");
+#else
     if (t < W) {
       const u64 addr = p.ws[t] + base + (u64)p.rank*p.slot_bytes + split*4;
       // Zero means "not written". Use 1 for an entirely padded split.
       asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(addr), "r"(max(key,1u)) : "memory");
+#endif
     }
   }
 }
@@ -195,7 +209,13 @@ __device__ __forceinline__ void collect(const Params& p, u64 base, u32 tag) {
 
 // 5 candidate CTAs + one reader + 128 hidden projection CTAs. H143
 // sees the same early trigger as the original one-row H98 graph.
+#ifdef H98_OPT
+extern "C" __global__ void __launch_bounds__(NT) draft_hop_table16_x1(
+    const __grid_constant__ Params p, u64 push_mc) {
+#else
 extern "C" __global__ void __launch_bounds__(NT) draft_hop_table16(const __grid_constant__ Params p) {
+  constexpr u64 push_mc = 0;
+#endif
   extern __shared__ __align__(16) uint4 sm[];
   const int t = threadIdx.x, lane = t&31, warp = t/32;
   const int c = (int)blockIdx.x - (splits+1);
@@ -218,7 +238,7 @@ extern "C" __global__ void __launch_bounds__(NT) draft_hop_table16(const __grid_
   if (c < 0) {
     if (p.logits) {
       if (c == -1) collect(p, base, tag);
-      else offer(p, base, blockIdx.x);
+      else offer(p, base, blockIdx.x, push_mc);
     }
   } else {
     __shared__ float part[8];
@@ -243,12 +263,24 @@ extern "C" __global__ void __launch_bounds__(NT) draft_hop_table16(const __grid_
     // The next warp fetches the cached embedding concurrently.
     if (warp == 0) {
       const int peer = lane>>1, feature = lane&1;
+#ifdef H98_OPT
+      const u64 off = base + AR_OFF + partial_offset(p, c, p.rank, feature);
+#else
       const u64 off = base + AR_OFF + (c*2+feature)*16;
       const u64 dst = p.ws[peer] + off + (u64)p.rank*p.slot_bytes;
+#endif
       const float* a4 = part + 4*feature;
+#ifdef H98_OPT
+      if (lane < 2) {
+        asm volatile("multimem.st.relaxed.sys.global.v4.f32 [%0], {%1,%2,%3,%4};" ::
+            "l"(push_mc + off), "f"(a4[0]), "f"(a4[1]), "f"(a4[2]), "f"(a4[3]) : "memory");
+      }
+      const u64 src = p.ws[p.rank] + base + AR_OFF + partial_offset(p, c, peer, feature);
+#else
       st4_sys(dst, __float_as_uint(a4[0]), __float_as_uint(a4[1]),
                    __float_as_uint(a4[2]), __float_as_uint(a4[3]));
       const u64 src = p.ws[p.rank] + off + (u64)peer*p.slot_bytes;
+#endif
       u32 a,b,d,e;
       int spin_ = 0;
       do {
@@ -290,7 +322,7 @@ extern "C" __global__ void __launch_bounds__(NT) draft_hop_table16(const __grid_
 
 
 class HopState16:
-    def __init__(self, source, full, emb, enorm, eps, vocab, rank, early, plane):
+    def __init__(self, source, full, emb, enorm, eps, vocab, rank, early, plane, push_mc=None):
         assert plane.world == 16 and plane.rank == rank and len(plane.ptrs) == 16
         assert plane.slot_bytes % 16 == 0 and plane.slot_bytes >= 65536 + 256 * 16
         assert all(ptr and ptr % 16 == 0 for ptr in plane.ptrs)
@@ -310,15 +342,20 @@ class HopState16:
             and t.data_ptr() % 16 == 0 for t in (full, emb, enorm)
         )
         self.vocab = vocab
+        enabled = push_mc is not None
+        self.exchange = int(enabled)
+        symbol = "draft_hop_table16_x1" if enabled else "draft_hop_table16"
+        flags = ("-DH98_OPT",) if enabled else ()
+        self.extra_args = [ctypes.c_uint64(push_mc)] if enabled else []
         self.kernels = []
         for trig in range(1 + int(early)):
             code = jit.compile_source(
                 source + TABLE_SOURCE, f"h98_table16_{trig}", "sm_103a",
                 ("-std=c++17", "-DTP4_M1=0", "-DW=16", "-DKS=1024",
-                 f"-DH143_TRIG={trig}",
+                 *flags, f"-DH143_TRIG={trig}",
                  f"-DSPINMAX={int(os.getenv('SGLANG_OPT_NEXTN_DRAFT_HOP_SPINMAX', '0'))}"),
             )
-            self.kernels.append(jit.load(code, "draft_hop_table16", (256, 1, 1), 3 * 8192))
+            self.kernels.append(jit.load(code, symbol, (256, 1, 1), 3 * 8192))
         norm = jit.load(code, "embed_norm", (256, 1, 1), 0)
         project = jit.load(code, "embed_project", (256, 1, 1), 0)
         self.wslice = full[rank*256:(rank+1)*256, 4096:].contiguous()
@@ -335,4 +372,4 @@ class HopState16:
 
     def launch(self, params, trig):
         params.emb = self.table.data_ptr()
-        jit.launch(self.kernels[trig], (134, 1, 1), [params], torch.cuda.current_stream().cuda_stream)
+        jit.launch(self.kernels[trig], (134, 1, 1), [params, *self.extra_args], torch.cuda.current_stream().cuda_stream)

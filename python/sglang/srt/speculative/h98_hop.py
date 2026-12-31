@@ -82,6 +82,28 @@ def _is_tp4_eh_shard(eh, group) -> bool:
     )
 
 
+def _table_multicast(group, plane, flag):
+    """Validate the existing CA-v2 push plane once, before graph capture."""
+    tp = group.world_size
+    if not C1 or os.getenv(flag) != "1":
+        return None
+    if (
+        plane.world != tp or plane.rank != group.rank_in_group or len(plane.ptrs) != tp
+        or plane.slot_bytes % 16 or not 65536 + 4096 <= plane.slot_bytes < 2**32
+        or not all(p and p % 16 == 0 for p in plane.ptrs)
+    ):
+        raise RuntimeError("Invalid H98 CA-v2 push plane")
+    data = group.ca_comm._lease.data
+    mc = data.push_mc
+    if not mc or mc % 16 or any(
+        slot.shape != (2 * tp, plane.slot_bytes) or slot.dtype != torch.uint8
+        or not slot.is_contiguous() or slot.data_ptr() != ptr
+        for slot, ptr in zip(data.push_slots, plane.ptrs, strict=True)
+    ):
+        raise RuntimeError("H98 requires an aligned CA-v2 multicast push mapping")
+    return mc
+
+
 def state_for(model) -> Optional[object]:
     """The HopState of a DeepseekModelNextN, built on first use outside graph capture; None when not applicable."""
     key = id(model)
@@ -119,8 +141,12 @@ def state_for(model) -> Optional[object]:
                         k.SOURCE, w.detach(), emb.weight, model.enorm.weight,
                         model.enorm.variance_epsilon, int(model.vocab_size),
                         group.rank_in_group, k._H143_HOP_TRIG, plane,
+                        push_mc=_table_multicast(group, plane, "SGLANG_OPT_NEXTN_EH_TABLE16_FAST"),
                     )
-                    _log_once("table16", "using TP16 projected embedding table for one-row draft decode")
+                    _log_once(
+                        "table16", "using TP16 projected embedding table for one-row draft decode (exchange=%d)",
+                        st.exchange,
+                    )
                 else:
                     st = _kernels().HopState(
                         w.detach(), plane, group.rank_in_group, group.world_size, tp4_shard=tp4_shard
