@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import threading
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -44,6 +46,27 @@ def _encode_long_text(sp, text: str, threads: int) -> list[int]:
     return ids
 
 
+# SGLANG_OPT_ERGO_BATCH_ENCODE_THREADS=N encodes every uncached field of one chat
+# request together on N CPU threads. 0 or 1 keeps the per-field path.
+_BATCH_THREADS = int(os.environ.get("SGLANG_OPT_ERGO_BATCH_ENCODE_THREADS", "0"))
+_BATCH_MIN_PART = 4096
+_batch_lock = threading.Lock()
+_batch_active = 0
+
+
+def _split_text(text: str, size: int) -> list[str]:
+    count = max(1, round(len(text) / size))
+    start, parts = 0, []
+    for i in range(1, count):
+        pos = i * len(text) // count
+        match = _SPLIT_BEFORE.search(text, pos, pos + 1024)
+        if match is not None and match.start() > start:
+            parts.append(text[start : match.start()])
+            start = match.start()
+    parts.append(text[start:])
+    return parts
+
+
 class ErgoControlProtocol(msgspec.Struct, frozen=True, kw_only=True):
     open_id: int
     close_id: int
@@ -73,11 +96,13 @@ class ErgoTokenizer:
         sp = self.sp_model = spm.SentencePieceProcessor(model_file=tokenizer_path)
         threads = envs.SGLANG_ERGO_LONG_TEXT_THREADS.get()
         self._long_text_threads = 1
-        if threads > 1 and (
+        self.batch_threads = 1
+        if (threads > 1 or _BATCH_THREADS > 1) and (
             hashlib.sha256(sp.serialized_model_proto()).hexdigest()
             == _SPLIT_MODEL_SHA256
         ):
-            self._long_text_threads = min(threads, 8)
+            self._long_text_threads = max(1, min(threads, 8))
+            self.batch_threads = max(1, min(_BATCH_THREADS, 32))
         p = self.control_protocol = ErgoControlProtocol.from_sentencepiece(sp)
         v = self.vocab_size = sp.vocab_size()
         ids = (sp.bos_id(), sp.eos_id(), sp.pad_id(), sp.unk_id())
@@ -119,6 +144,42 @@ class ErgoTokenizer:
         else:
             ids = self.sp_model.encode(text, out_type=int)
         return [self.bos_token_id, *ids] if add_special_tokens else ids
+
+    def encode_many(self, texts: Sequence[str]) -> list[list[int]]:
+        """Same ids as [self.encode(t) for t in texts], computed in parallel."""
+        global _batch_active
+        total = sum(len(t) for t in texts)
+        with _batch_lock:
+            _batch_active += 1
+            # Concurrent requests in this process share the thread budget.
+            threads = max(2, self.batch_threads // _batch_active)
+        try:
+            size = max(_BATCH_MIN_PART, total // (3 * threads))
+            parts, owner = [], []
+            for i, t in enumerate(texts):
+                p = _split_text(t, size) if len(t) > size * 3 // 2 else [t]
+                parts.extend(p)
+                owner.extend([i] * len(p))
+            # Longest first, so no thread starts a long piece last.
+            order = sorted(range(len(parts)), key=lambda k: -len(parts[k]))
+            done = self.sp_model.encode(
+                [parts[k] for k in order],
+                out_type=int,
+                num_threads=min(threads, len(parts)),
+            )
+        finally:
+            with _batch_lock:
+                _batch_active -= 1
+        chunks = [None] * len(parts)
+        for k, ids in zip(order, done):
+            chunks[k] = ids
+        out = [None] * len(texts)
+        for i, ids in zip(owner, chunks):
+            if out[i] is None:
+                out[i] = ids
+            else:
+                out[i].extend(ids)
+        return out
 
     def decode(self, token_ids, skip_special_tokens: bool = False, **_) -> str:
         ids = [token_ids] if isinstance(token_ids, int) else token_ids
