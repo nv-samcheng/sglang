@@ -3424,6 +3424,13 @@ class Envs:
     # padding rows to no expert), so --cuda-graph-max-bs-prefill can cover large
     # extends. Off: graph passes keep the replicated path.
     SGLANG_OPT_ERGO_SP_PREFILL_GRAPH = EnvBool(False)
+    # Target-verify passes of at least this many token rows take the
+    # sequence-parallel row layout above, eager and in decode CUDA graphs: norms
+    # and MegaMoE on each rank's ceil(T / tp) rows, the TP-sharded shared expert,
+    # multimem reduce-scatters and all-gathers instead of all-reduces, no routed
+    # broadcast. Needs SGLANG_ERGO_SEQ_PARALLEL_MULTIMEM. 0 keeps every target
+    # verify replicated. Not bit-exact with the all-reduce path.
+    SGLANG_OPT_ERGO_VERIFY_SEQ_PARALLEL_MIN_ROWS = EnvInt(0)
 
     # ===================================================================
     # Symmetric memory

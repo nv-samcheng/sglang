@@ -534,10 +534,14 @@ class ErgoModel(nn.Module):
         return lease.get_communicator()
 
     def _seq_shard(self, forward_batch, num_tokens: int) -> _sp.SeqShard | None:
-        """This pass's rows under a sequence-parallel extend, else None."""
+        """This pass's rows under a sequence-parallel extend or target verify
+        (SGLANG_OPT_ERGO_VERIFY_SEQ_PARALLEL_MIN_ROWS), else None."""
         if not self.seq_parallel:
             return None
-        return _sp.prefill_seq_shard(forward_batch, num_tokens, self.config.hidden_size)
+        h = self.config.hidden_size
+        if forward_batch.forward_mode.is_target_verify():
+            return _sp.verify_seq_shard(forward_batch, num_tokens, h)
+        return _sp.prefill_seq_shard(forward_batch, num_tokens, h)
 
     def _embed(self, input_ids, input_embeds, sp) -> torch.Tensor:
         """The fp32 residual stream's first rows: this rank's rows under `sp`,
@@ -1691,7 +1695,9 @@ class ErgoMoEFeedForward(nn.Module):
     def seq_parallel_parts(self, x: torch.Tensor, sp):
         """The shared expert's output before its norm and the routed experts'
         sum on this rank's rows of a sequence-parallel extend, both [rows, h]."""
-        if self.sp_replicated_shared:
+        # A verify step reads every weight once per step: the replicated copies
+        # would read eight times the TP-sharded bytes.
+        if self.sp_replicated_shared and not sp.verify:
             # Full shared-expert copies on this rank's rows: no all-gather or
             # reduce-scatter (zero padding rows stay zero through relu2).
             sh = F.linear(x, self.shared_up_full)
@@ -1723,8 +1729,18 @@ class ErgoMoEFeedForward(nn.Module):
         if self.shard_shared_expert:
             # Sharded along the intermediate dim: its partial sums are
             # reduce-scattered onto the rows.
-            sh, _ = self.shared_up_proj(all_rows)
-            sh = sp.row_parallel(self.shared_down_proj, relu2(sh, fast_math=False))
+            if sp.verify:
+                # The decode path's up+relu2 epilogue tactics (the TP8 MID rows
+                # included) on the gathered verify rows.
+                sh = _up_relu2(
+                    self.shared_up_proj,
+                    all_rows,
+                    _UP_RELU2_EARLY_TRIGGER,
+                    tp8_side_route=self.attn_tp_size == 8,
+                )
+            else:
+                sh = relu2(self.shared_up_proj(all_rows)[0], fast_math=False)
+            sh = sp.row_parallel(self.shared_down_proj, sh)
         else:
             sh, _ = self.shared_up_proj(x)
             sh, _ = self.shared_down_proj(relu2(sh, fast_math=False))

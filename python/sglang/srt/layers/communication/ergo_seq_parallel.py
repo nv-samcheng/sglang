@@ -287,8 +287,12 @@ class SeqShard:
         hidden_size: int,
         multimem: Optional[MultimemPlane] = None,
         num_token_non_padded: Optional[torch.Tensor] = None,
+        verify: bool = False,
     ) -> None:
         self.group = group
+        # A target-verify pass (SGLANG_OPT_ERGO_VERIFY_SEQ_PARALLEL_MIN_ROWS): it
+        # keeps the TP-sharded shared expert even with replicated copies loaded.
+        self.verify = verify
         self.num_tokens = num_tokens
         self.rows = -(-num_tokens // group.world_size)
         self.padded_tokens = self.rows * group.world_size
@@ -487,5 +491,56 @@ def prefill_seq_shard(
                 min_tokens(),
                 get_moe_a2a_backend().is_megamoe(),
                 seq_shard.multimem is not None,
+            )
+    return seq_shard
+
+
+_verify_logged: set[int] = set()
+
+
+def verify_seq_shard(
+    forward_batch, num_tokens: int, hidden_size: int
+) -> Optional[SeqShard]:
+    """The rows of a target-verify pass of at least
+    SGLANG_OPT_ERGO_VERIFY_SEQ_PARALLEL_MIN_ROWS token rows, or None to keep the
+    replicated path. Eager passes and decode CUDA graphs (capture and replay) take
+    the same layout; ``forward_batch.num_token_non_padded`` (the live global row
+    count of a padded graph bucket) bounds the rows MegaMoE routes. Only with the
+    multimem plane, so every hidden-wide collective is a multimem kernel. Call only
+    when `seq_parallel_requested()`; every rank of the group decides alike."""
+    min_rows = envs.SGLANG_OPT_ERGO_VERIFY_SEQ_PARALLEL_MIN_ROWS.get()
+    if (
+        min_rows <= 0
+        or num_tokens < min_rows
+        or not forward_batch.forward_mode.is_target_verify()
+        or is_in_breakable_cuda_graph()
+        or is_in_tc_piecewise_cuda_graph()
+    ):
+        return None
+    group = get_parallel().attn_tp_group
+    plane = get_multimem_plane(hidden_size)
+    padded = -(-num_tokens // group.world_size) * group.world_size
+    if plane is None or not plane.fits(padded, hidden_size):
+        return None
+    live = forward_batch.num_token_non_padded
+    seq_shard = SeqShard(
+        num_tokens,
+        group,
+        hidden_size=hidden_size,
+        multimem=plane,
+        num_token_non_padded=live if isinstance(live, torch.Tensor) else None,
+        verify=True,
+    )
+    if num_tokens not in _verify_logged:
+        _verify_logged.add(num_tokens)
+        if group.rank_in_group == 0:
+            logger.info(
+                "Ergo target-verify sequence parallelism: %d rows -> %d per rank "
+                "(min %d, graph capture %s, live bound %s)",
+                num_tokens,
+                seq_shard.rows,
+                min_rows,
+                torch.cuda.is_current_stream_capturing(),
+                seq_shard.live_rows is not None,
             )
     return seq_shard
