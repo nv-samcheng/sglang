@@ -682,13 +682,21 @@ class DSparkDraftMixin:
             # The multimem all-gather stores 8 bf16 per thread.
             or hidden % (parallel.tp_size * 8) != 0
             # An attention-owning draft runs under a narrowed TP group.
-            or parallel.attn_dp_enabled
+            or (
+                parallel.attn_dp_enabled
+                and not (
+                    envs.SGLANG_OPT_ERGO_DP_FAST_PATHS.get()
+                    and parallel.tp_group is parallel.attn_tp_group
+                )
+            )
             or parallel.attn_cp_size > 1
         ):
             return None, None
         width = hidden // parallel.tp_size
         gatherer = MultimemAllGatherer(
-            max_tokens=recommended_max_tokens(include_prefill=False, floor=512)
+            max_tokens=recommended_max_tokens(include_prefill=False, floor=512),
+            # The buffer is built later; keep it on the group the columns follow.
+            group=parallel.tp_group if parallel.attn_dp_enabled else None,
         )
         return (parallel.tp_rank * width, (parallel.tp_rank + 1) * width), gatherer
 

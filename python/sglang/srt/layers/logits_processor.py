@@ -1595,6 +1595,23 @@ class LogitsProcessor(nn.Module):
                 "tp_logits_gather_enter", logits_shape=tuple(logits.shape)
             )
             if self.use_attn_tp_group:
+                # SGLANG_OPT_ERGO_DP_FAST_PATHS: the same deferral inside the
+                # attention-TP group (the gather exists only with that flag).
+                if (
+                    self._dspark_defer_min_rows
+                    and logits.shape[0] >= self._dspark_defer_min_rows
+                    and logits.dtype == torch.float32
+                    and self._nvlink_gather_fits(logits)
+                    and self._nvlink_logits_gather.cols_fits(logits)
+                    and logits_metadata.forward_mode.is_target_verify()
+                    and use_logits_buffer
+                    and torch.cuda.is_current_stream_capturing()
+                ):
+                    logger.info(
+                        "Capturing Ergo deferred verify logits for %d rows",
+                        logits.shape[0],
+                    )
+                    return logits
                 logits = self._gather_attn_tp_logits(logits)
             elif self._can_use_tp_lm_head_all_to_all(
                 logits, local_hidden_states, lm_head, logits_metadata

@@ -465,8 +465,11 @@ class MultimemAllGatherer:
         *,
         enabled: bool = True,
         skip_entry_sync: bool = False,
+        group=None,
     ):
         self._max_tokens = int(max_tokens)
+        # A fixed GroupCoordinator; None takes the TP group current at each call.
+        self._group = group
         self._skip_entry_sync = skip_entry_sync
         # None => always NCCL; _UNINIT => build on first eager call.
         if not get_platform().is_cuda:
@@ -488,7 +491,7 @@ class MultimemAllGatherer:
                 in_the_same_node_as,
             )
 
-            tp_group = get_tp_group()
+            tp_group = get_tp_group() if self._group is None else self._group
             # Only probe node topology when the deployment can actually span
             # nodes. Check world_size first so a TP=1 gatherer short-circuits
             # before reading the parallel config (which may be unpublished on
@@ -581,7 +584,7 @@ class MultimemAllGatherer:
         try:
             from sglang.srt.distributed.parallel_state import get_tp_group
 
-            tp_group = get_tp_group()
+            tp_group = get_tp_group() if self._group is None else self._group
             if tp_group.world_size <= 1:
                 return None
             state = create_state(

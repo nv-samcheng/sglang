@@ -903,6 +903,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     megakernel_agree(
                         tail.arm_draft(self._draft_sampler),
                         what="Ergo owner tail draft exchange",
+                        group=tail.group,
                     )
                 self._proposer.attach_draft_sampler(self._draft_sampler)
             deferred_draft_kv = self._deferred_draft_kv
