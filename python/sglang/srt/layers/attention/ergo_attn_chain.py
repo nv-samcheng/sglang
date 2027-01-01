@@ -40,10 +40,7 @@ def _env(name):
 
 # Module globals are read at every forward, so a capture-time override can switch them.
 STAGES = _parse(_env(""))
-try:
-    from sglang.srt import g13_cross as _cross  # A/B harness only
-except ImportError:
-    _cross = None
+_cross = None
 # The A/B harness installs the hooks with no stage on and switches STAGES per captured graph.
 EXPERIMENT = _cross is not None and _cross.ENABLED
 ENABLED = bool(STAGES) or EXPERIMENT
