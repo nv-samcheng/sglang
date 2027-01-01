@@ -321,7 +321,7 @@ def forward_ergo_mega_moe(
             hidden_states[first : min(first + chunk, num_tokens)],
             global_view=(
                 (hidden_states[:num_tokens], first, rows_per_rank)
-                if rows_per_rank <= capacity
+                if _EP8_REPLICAS_ENABLED and rows_per_rank <= capacity
                 else None
             ),
         )
@@ -450,7 +450,11 @@ class ErgoMegaMoeSideRoute:
                 buf,
                 rows,
                 launch_rows=rows_per_rank,
-                global_view=(hidden_states[:num_tokens], first, rows_per_rank),
+                global_view=(
+                    (hidden_states[:num_tokens], first, rows_per_rank)
+                    if _EP8_REPLICAS_ENABLED
+                    else None
+                ),
             )
         # Only the side stream reads the rows: keep their memory until it has.
         hidden_states.record_stream(side)
@@ -534,7 +538,7 @@ def _try_fused_gate_dispatch(
         buf.topk_weights,
         launch_rows,
         num_token_non_padded=count,
-        phys_ids=phys_ids,
+        **({"phys_ids": phys_ids} if phys_ids is not None else {}),
     )
     return True
 
