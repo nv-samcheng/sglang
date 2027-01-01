@@ -2999,4 +2999,9 @@ def _precompile_dense_gemm_kernels(model: ErgoForCausalLM) -> None:
             )
 
 
+if __import__("os").environ.get("SGLANG_OPT_ERGO_XSP_MIN_TOKENS", "0") not in ("", "0"):
+    from sglang.srt.layers.communication import ergo_xsp as _xsp
+
+    _xsp.install(__import__("sys").modules[__name__])
+
 EntryClass = ErgoForCausalLM
