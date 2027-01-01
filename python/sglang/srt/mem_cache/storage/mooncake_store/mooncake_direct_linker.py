@@ -7,6 +7,7 @@ import time
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from copy import deepcopy
+from dataclasses import replace
 from queue import Empty, Queue
 
 import numpy as np
@@ -141,6 +142,10 @@ def _restorable_prefixes(transfer: PoolTransfer, page_exists: list[bool]) -> lis
 
 class MooncakeDirectLinker(UnifiedCacheLinker):
     supports_batched_lookup = True
+    prefetch_chunk_pages = 0
+    offload_chunk_pages = 0
+    swa_tail_pages = 0
+    trace = False
 
     def __init__(
         self,
@@ -180,6 +185,18 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.load_threads = max(
             1, int(extra_config.get("linker_load_threads", DEFAULT_LOAD_THREADS))
         )
+        # Bound the pages per whole-object Mooncake call (0 keeps one call).
+        # Prefetch chunks of every pool then run concurrently on the I/O threads.
+        self.prefetch_chunk_pages = int(
+            extra_config.get("linker_prefetch_chunk_pages", 0)
+        )
+        self.offload_chunk_pages = int(
+            extra_config.get("linker_offload_chunk_pages", 0)
+        )
+        # Store only this many trailing SWA pages of each offloaded node; a
+        # restore ending at the node reads one window. 0 stores every page.
+        self.swa_tail_pages = int(extra_config.get("linker_swa_tail_pages", 0))
+        self.trace = bool(extra_config.get("linker_trace", False))
         self.load_mode = extra_config.pop("load_mode", "layer_wise")
         self.prefetch_async_lookup = extra_config.pop("prefetch_async_lookup", False)
         # TODO: unlike `HiCacheController._generate_storage_config`, this sets no
@@ -441,8 +458,16 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         page_keys = list(kv.keys)
         if not page_keys:
             return []
+        start = time.perf_counter()
         result = self.storage.batch_exists_v2(page_keys, expanded)
         restorable = result.restorable_prefix_pages or []
+        if self.trace:
+            logger.info(
+                "linker_trace lookup pages=%d hit=%d ms=%.2f",
+                len(page_keys),
+                restorable[-1] if restorable else 0,
+                (time.perf_counter() - start) * 1e3,
+            )
         self._record_lookup(rid, restorable)
         return restorable
 
@@ -484,6 +509,25 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         return future
 
     def load_all_layers(self, transfers: list[PoolTransfer]) -> bool:
+        if not self.trace:
+            return self._load_all_layers(transfers)
+        start = time.perf_counter()
+        landed = self._load_all_layers(transfers)
+        logger.info(
+            "linker_trace prefetch %s ok=%s chunk=%d ms=%.2f",
+            " ".join(f"{t.name}={len(t.keys)}" for t in transfers),
+            landed,
+            self.prefetch_chunk_pages,
+            (time.perf_counter() - start) * 1e3,
+        )
+        return landed
+
+    def _read_whole_objects(self, keys, ptrs, sizes) -> bool:
+        received = self.storage._get_batch_zero_copy_impl(keys, ptrs, sizes)
+        # Require every byte of every layer, including short reads.
+        return list(received) == [sum(s) if isinstance(s, list) else s for s in sizes]
+
+    def _load_all_layers(self, transfers: list[PoolTransfer]) -> bool:
         if self.staging is not None:
             batches = {
                 t.name: (
@@ -506,23 +550,38 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             finally:
                 self.storage.store.batch_get_session_end(keys)
             return True
-        for transfer in transfers:
-            keys, multiplier = self.storage._get_hybrid_page_component_keys(
-                list(transfer.keys), transfer
-            )
-            keys = self.storage._tag_keys(keys)
-            ptrs, sizes = self.storage._build_pool_buffer_meta(
-                self.pools[transfer.name],
-                transfer.host_indices,
-                keys,
-                multiplier,
-                None,
-            )
-            received = self.storage._get_batch_zero_copy_impl(keys, ptrs, sizes)
-            # Require every byte of every layer, including short reads.
-            if list(received) != [sum(s) if isinstance(s, list) else s for s in sizes]:
-                return False
-        return True
+        futures: list[Future] = []
+        try:
+            for transfer in transfers:
+                keys, multiplier = self.storage._get_hybrid_page_component_keys(
+                    list(transfer.keys), transfer
+                )
+                keys = self.storage._tag_keys(keys)
+                ptrs, sizes = self.storage._build_pool_buffer_meta(
+                    self.pools[transfer.name],
+                    transfer.host_indices,
+                    keys,
+                    multiplier,
+                    None,
+                )
+                step = self.prefetch_chunk_pages
+                if step <= 0:
+                    if not self._read_whole_objects(keys, ptrs, sizes):
+                        return False
+                    continue
+                for i in range(0, len(keys), step):
+                    futures.append(
+                        self.load_io_executor.submit(
+                            self._read_whole_objects,
+                            keys[i : i + step],
+                            ptrs[i : i + step],
+                            sizes[i : i + step],
+                        )
+                    )
+            return all([future.result() for future in futures])
+        finally:
+            # The caller may release the destination rows once this returns.
+            wait(futures)
 
     def cancel_queued_load(self, rid: str) -> bool:
         return self.pending_loads.pop(rid, None) is not None
@@ -935,6 +994,20 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         # A rank that writes none of these pools still ACKs through the queue,
         # so completions stay in offload order on every rank.
         expanded = [t for t in expanded if t.name in self.offload_pools]
+        tail = self.swa_tail_pages
+        if tail > 0:
+            expanded = [
+                (
+                    replace(
+                        t,
+                        keys=t.keys[-tail:],
+                        host_indices=t.host_indices[-tail * self.page_size :],
+                    )
+                    if t.name == PoolName.SWA and len(t.keys) > tail
+                    else t
+                )
+                for t in expanded
+            ]
         kv = next(transfer for transfer in transfers if transfer.name == PoolName.KV)
         tokens = len(kv.keys) * self.page_size
         ready = self.record_transfer_ready()
@@ -956,10 +1029,20 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 )
                 # A shard rank may own none of the pages; it still ACKs in order.
                 expanded = [transfer for transfer in expanded if transfer.keys]
-                results = (
-                    self.storage.batch_set_v2(expanded, extra_info) if expanded else {}
-                )
-                success = all(all(pool_results) for pool_results in results.values())
+                start = time.perf_counter()
+                success = True
+                for batch in self._offload_batches(expanded):
+                    results = self.storage.batch_set_v2(batch, extra_info)
+                    success &= all(
+                        all(pool_results) for pool_results in results.values()
+                    )
+                if self.trace:
+                    logger.info(
+                        "linker_trace offload %s ok=%s ms=%.2f",
+                        " ".join(f"{t.name}={len(t.keys)}" for t in expanded),
+                        success,
+                        (time.perf_counter() - start) * 1e3,
+                    )
                 if success:
                     self.stats["offload"] += 1
                     if self.stats["offload"] == 1:
@@ -970,6 +1053,32 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 self.offload_results.put(False)
             finally:
                 self.offload_queue.task_done()
+
+    def _offload_batches(
+        self, transfers: list[PoolTransfer]
+    ) -> list[list[PoolTransfer]]:
+        if not transfers:
+            return []
+        step = self.offload_chunk_pages
+        if step <= 0 or all(len(t.keys) <= step for t in transfers):
+            return [transfers]
+        batches = []
+        longest = max(len(t.keys) for t in transfers)
+        for i in range(0, longest, step):
+            batch = []
+            for t in transfers:
+                if i >= len(t.keys):
+                    continue
+                span = self.pools[t.name].page_size
+                batch.append(
+                    replace(
+                        t,
+                        keys=t.keys[i : i + step],
+                        host_indices=t.host_indices[i * span : (i + step) * span],
+                    )
+                )
+            batches.append(batch)
+        return batches
 
     def num_completed_offloads(self) -> int:
         return self.offload_results.qsize()
