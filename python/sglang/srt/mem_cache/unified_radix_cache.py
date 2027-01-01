@@ -1868,10 +1868,24 @@ class UnifiedRadixCache(BasePrefixCache):
             is_bigram=self.tree_core.is_eagle,
         )
 
+        # Finishing during prefill skips the usual unfinished checkpoint.
+        # Retire its private rows before inserting the final chunk so older
+        # SWA rows do not displace the live windows of cached prefixes.
+        trim_finished_prefill = (
+            is_finished
+            and envs.SGLANG_OPT_TRIM_FINISHED_PREFILL_SWA.get()
+            and self.supports_swa()
+            and not self.is_mamba_enabled
+            and not self.request_mamba_only
+            and not self.enable_session_radix_cache
+            and not self.decoder_swa_bounded_replay
+            and req.bidir_prefix_len < 0
+            and req.swa_branching_seqlen is None
+            and up_to == req.kv.kv_committed_len == len(req.origin_input_ids)
+        )
         if (
-            not is_finished
-            and envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
-        ):
+            not is_finished or trim_finished_prefill
+        ) and envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get():
             # The frontier lands a page below page_floor(pre_len + 1), which has to
             # be where the insert stops, or the leaf it creates keeps less than a
             # sliding window of live SWA and the match after the insert rejects it.
