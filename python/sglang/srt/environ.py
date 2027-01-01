@@ -1106,6 +1106,26 @@ class Envs:
     # Base token count for each MLA/DSA dedup broadcast chunk.
     SGLANG_MLA_DEDUP_CHUNK_TOKENS = EnvInt(2048)
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
+    # Checkpoint-aware retention for a write-back HiCache on hybrid-SWA models
+    # (mem_cache/kv_retention.py). KEEP_BACK > 0 drops a window on write-back
+    # once a later request extended more than that many tokens past it.
+    SGLANG_OPT_KV_RETAIN_KEEP_BACK = EnvInt(0)
+    # Windows shallower than this many tokens are not retained.
+    SGLANG_OPT_KV_RETAIN_MIN_LEN = EnvInt(0)
+    # The first window in each span of this many tokens of a chain is kept as
+    # an anchor (0 = none).
+    SGLANG_OPT_KV_RETAIN_SPARSE = EnvInt(0)
+    # On an aggregated server, cache only prompt KV and retire out-of-window
+    # SWA rows of requests that finish during prefill, as PD prefill does.
+    SGLANG_OPT_KV_RETAIN_PROMPT_ONLY = EnvBool(False)
+    SGLANG_OPT_KV_RETAIN_LOG_EVERY = EnvInt(2000)
+    # > 0 sizes the host draft KV pool at this fraction of the host FULL pool
+    # and stores only the draft windows behind checkpoints. Set it on PD decode
+    # workers too, where it guards prefix reuse.
+    SGLANG_OPT_HICACHE_DRAFT_WINDOW_RATIO = EnvFloat(0.0)
+    SGLANG_OPT_HICACHE_DRAFT_WINDOW_GUARD = EnvInt(2048)
+    SGLANG_OPT_HICACHE_DRAFT_KEEP_BACK = EnvInt(8192)
+    SGLANG_OPT_HICACHE_DRAFT_SECONDARY = EnvInt(65536)
     SGLANG_HICACHE_DECODE_OFFLOAD_STRIDE = EnvInt(None)
     SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM = EnvBool(False)
     # gfx950: override --hicache-ratio for Mamba states in ratio mode; a cached KV

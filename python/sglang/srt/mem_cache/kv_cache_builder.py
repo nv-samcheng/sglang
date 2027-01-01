@@ -224,6 +224,12 @@ def maybe_register_hicache_draft(
     specs, entries = build_hicache_draft_sidecars(
         draft_device_pools=draft_plan.device_pools,
         tree_cache=tree_cache,
+        **(
+            {"window_pages": draft_plan.window_pages}
+            if tree_cache.kv_retention is not None
+            and tree_cache.kv_retention.cfg.draft_ratio > 0
+            else {}
+        ),
     )
     for spec, entry in zip(specs, entries, strict=True):
         tree_cache.register_sidecar_pool(spec, entry)
@@ -601,6 +607,19 @@ def build_kv_cache(
                 tree_cache=tree_cache,
                 draft_plan=hicache_draft_plan,
             )
+
+    if (
+        envs.SGLANG_OPT_KV_RETAIN_KEEP_BACK.get() > 0
+        or envs.SGLANG_OPT_HICACHE_DRAFT_WINDOW_RATIO.get() > 0
+        or envs.SGLANG_OPT_KV_RETAIN_PROMPT_ONLY.get()
+    ):
+        from sglang.srt.mem_cache.kv_retention import finish_setup
+
+        finish_setup(
+            tree_cache,
+            hicache_draft_plan,
+            getattr(tp_worker.model_runner, "forward_stream", None),
+        )
 
     if retraction_backup == "host_pool":
         if not isinstance(tree_cache, UnifiedRadixCache):

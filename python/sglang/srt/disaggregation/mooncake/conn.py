@@ -152,6 +152,13 @@ FAILED_SESSION_RECOVERIES = Counter(
 )
 
 
+def _draft_window_guarded() -> bool:
+    """A decode worker guarding its prefix reuse needs only the draft window."""
+    from sglang.srt.mem_cache import kv_retention
+
+    return kv_retention.PD_ROLE == "decode"
+
+
 @dataclasses.dataclass
 class FailedSessionProbe:
     """Probe schedule of one blacklisted session, in time.monotonic()."""
@@ -1006,6 +1013,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         kv_layout_mismatch = self._kv_layout_mismatch(decode_kv_args)
         fully_checked, state_mismatch = self._validate_peer_state_layout(decode_kv_args)
         mismatch = kv_layout_mismatch or state_mismatch
+        if mismatch is None and getattr(decode_kv_args, "dst_needs_full_draft_kv", True):
+            from sglang.srt.mem_cache import kv_retention
+
+            mismatch = kv_retention.peer_mismatch()
         self.check_peer_aux_buffer_count(
             mooncake_session_id, len(decode_kv_args.dst_aux_ptrs)
         )
@@ -4228,7 +4239,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             dst_dcp_rank=self.dcp_rank,
             dst_draft_rows_dcp_collapsed=self.kv_args.draft_rows_dcp_collapsed,
             num_draft_entries=self.kv_args.num_draft_entries,
-            dst_needs_full_draft_kv=self.decode_enable_radix_cache,
+            dst_needs_full_draft_kv=self.decode_enable_radix_cache
+            and not _draft_window_guarded(),
             staging_base_ptr=staging_base_ptr,
             staging_total_size=staging_total_size,
             staging=StagingRegisterInfo(
