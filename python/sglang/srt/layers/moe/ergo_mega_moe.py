@@ -27,6 +27,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 import torch
@@ -37,7 +38,7 @@ from sglang.srt.layers.moe.mega_moe import (
     _destroy_mega_moe_localizer,
     _mega_moe_mma_type,
 )
-from sglang.srt.utils import is_sm100_supported
+from sglang.srt.utils import is_sm100_supported, temp_set_env
 
 if TYPE_CHECKING:
     from deep_gemm.mega import SymmBuffer
@@ -49,6 +50,8 @@ logger = logging.getLogger(__name__)
 _SYMM_BUFFERS: dict = {}
 _SMALL_M_FLAGS = envs.SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M.get()
 _SMALL_M_MAX_ROWS = envs.SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M_MAX_ROWS.get()
+_PREFILL_BM128_ROWS = envs.SGLANG_OPT_ERGO_PREFILL_BM128_ROWS.get()
+_SP_PREFILL_BM128_ROWS = envs.SGLANG_OPT_ERGO_SP_PREFILL_BM128_ROWS.get()
 _small_m_configured = False
 # DeepGEMM patch 0003 (small-M bit 16, "mailbox_dispatch"): each rank pushes its
 # rows into the other ranks' mailboxes and builds its expert lists locally (no
@@ -202,6 +205,36 @@ def get_ergo_mega_moe_buffer(module: ErgoMoEFeedForward) -> SymmBuffer:
     return buf
 
 
+def _prefill_tiles(buf, output_rows, broadcast_y):
+    """Scope the optional tile to the host launch during prefill capture."""
+    selected = _PREFILL_BM128_ROWS if broadcast_y else _SP_PREFILL_BM128_ROWS
+    if not selected:
+        return nullcontext()
+    from sglang.kernels.arch import current_arch
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+        is_in_breakable_cuda_graph,
+    )
+
+    # A replicated output has eight equal slices. An SP output is already local.
+    rows, tail = divmod(output_rows, 8 if broadcast_y else 1)
+    if (
+        tail
+        or str(rows) not in selected
+        or rows not in (112, 128, 144, 160, 176, 192, 208, 224)
+        or not is_in_breakable_cuda_graph()
+        or buf.group.size() != 8
+        or buf.mma_type != "fp8xfp4"
+        or buf.num_experts != 256
+        or buf.num_topk != 8
+        or buf.hidden != 8192
+        or buf.num_max_tokens_per_rank != 3840
+        or "DG_MEGA_MOE_TILES" in os.environ
+        or not current_arch().is_sm(10, 3)
+    ):
+        return nullcontext()
+    return temp_set_env(DG_MEGA_MOE_TILES="2,128,32,128,2")
+
+
 def _launch(
     module: ErgoMoEFeedForward,
     buf: SymmBuffer,
@@ -215,7 +248,10 @@ def _launch(
     import deep_gemm
 
     experts = module.experts
-    with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+    with (
+        _configure_mega_moe_deep_gemm_num_sms(deep_gemm),
+        _prefill_tiles(buf, y.shape[0], broadcast_y),
+    ):
         deep_gemm.fp8_fp4_mega_moe(
             y,
             experts.mega_l1_weights,

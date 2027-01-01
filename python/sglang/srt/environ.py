@@ -2136,6 +2136,10 @@ class Envs:
     # rows/rank; 19 vs 3 a further -2.3 to -4.3 us at 1-16 rows/rank.
     SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M = EnvInt(0)
     SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M_MAX_ROWS = EnvInt(16)
+    # Physical rows per rank for replicated and sequence-parallel TP8
+    # breakable prefill graphs. Empty retains DeepGEMM's heuristic.
+    SGLANG_OPT_ERGO_PREFILL_BM128_ROWS = EnvTuple(())
+    SGLANG_OPT_ERGO_SP_PREFILL_BM128_ROWS = EnvTuple(())
     # Ergo MoE layers on DeepGEMM MegaMoE, decode / target verify with this rank's
     # slice in one launch: the routing front (router, top-k, MegaMoE pre-dispatch
     # quant into the symmetric buffer) on a side stream forked at the MoE input,
