@@ -79,6 +79,7 @@ class SplitKTactic:
     mma_n: int
     split_k: int
     ab_stages: int
+    vector_mailbox: bool = False
 
 
 def _align_up(value: int, alignment: int) -> int:
@@ -451,6 +452,7 @@ class SplitKDenseGemmKernel:
         self.cta_k = _CTA_K
         self.num_ab_stage = tactic.ab_stages
         self.split_k = tactic.split_k
+        self.vector_mailbox = tactic.vector_mailbox
         self.use_pdl = use_pdl
         self.has_bias = has_bias
         self.epilogue_mode = epilogue_mode
@@ -965,6 +967,15 @@ class SplitKDenseGemmKernel:
             values_per_peer = cutlass.const_expr(
                 self.epilog_threads * values_per_thread
             )
+            # The optional layout puts adjacent lanes' FP32 vectors together
+            # inside each peer's slice. The sender and owner use the same
+            # permutation. The count and addition order of partials stay fixed.
+            lane_stride = cutlass.const_expr(
+                4 if self.vector_mailbox else values_per_thread
+            )
+            vector_stride = cutlass.const_expr(
+                self.epilog_threads * 4 if self.vector_mailbox else 4
+            )
             if split_rank != OWNER_RANK:
                 for value_idx in cutlass.range_constexpr(0, values_per_thread, 4):
                     _store_shared_remote_v4(
@@ -974,8 +985,8 @@ class SplitKDenseGemmKernel:
                         rAcc[value_idx + 3],
                         mailbox.iterator
                         + (split_rank - Int32(1)) * values_per_peer
-                        + epi_tid * values_per_thread
-                        + value_idx,
+                        + epi_tid * lane_stride
+                        + (value_idx // 4) * vector_stride,
                         bar_reduce,
                         Int32(OWNER_RANK),
                     )
@@ -991,8 +1002,9 @@ class SplitKDenseGemmKernel:
                             rAcc[value_idx]
                             + mailbox[
                                 peer * values_per_peer
-                                + epi_tid * values_per_thread
-                                + value_idx
+                                + epi_tid * lane_stride
+                                + (value_idx // 4) * vector_stride
+                                + value_idx % 4
                             ]
                         )
 

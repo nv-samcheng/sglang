@@ -82,7 +82,7 @@ from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
 )
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 
 logger = logging.getLogger(__name__)
 
@@ -833,6 +833,7 @@ _VERIFY_QK_ROPE_KV_MIN_ROWS = max(
     0, envs.SGLANG_OPT_ERGO_VERIFY_QK_ROPE_KV_MIN_ROWS.get()
 )
 _VERIFY_QK_ROPE_KV_ROWS = max(1, envs.SGLANG_OPT_ERGO_VERIFY_QK_ROPE_KV_ROWS.get())
+_SWA_VERIFY_PRELOAD = envs.SGLANG_OPT_ERGO_SWA_VERIFY_PRELOAD.get()
 
 
 def _sp_peer_linear(x, weight):
@@ -849,6 +850,7 @@ class ErgoAttention(nn.Module):
         kw = {"bias": False, "parallel_group": "attn_tp"}
         wp, op = add_prefix("wqkv", prefix), add_prefix("wo", prefix)
         self.wqkv = _lin.QKVParallelLinear(h, hd, nh, nkv, prefix=wp, **kw)
+        self._vector_qkv = None
         wo_kw = {"prefix": op, "use_dp_attention_reduce": True, **kw}
         self.wo = _lin.RowParallelLinear(nh * hd, h, **wo_kw)
         self.q_norm, self.k_norm = ErgoRMSNorm(hd, eps), ErgoRMSNorm(hd, eps)
@@ -929,7 +931,7 @@ class ErgoAttention(nn.Module):
                     if before_wo
                     else self.wo(out, skip_all_reduce=skip_all_reduce)[0]
                 )
-        qkv = self._project_qkv(hidden_states, sp)
+        qkv = self._project_qkv(hidden_states, sp, forward_batch)
         qs, kvs = self.wqkv.q_proj_shard_size, self.wqkv.kv_proj_shard_size
         if (
             _PREFILL_QK_ROPE_KV
@@ -969,7 +971,7 @@ class ErgoAttention(nn.Module):
         out = self.attn(q, k, v, forward_batch)
         return out if before_wo else self._project_out(out, sp, skip_all_reduce)
 
-    def _project_qkv(self, hidden_states, sp) -> torch.Tensor:
+    def _project_qkv(self, hidden_states, sp, forward_batch=None) -> torch.Tensor:
         """wqkv of every token of the pass. Under a sequence-parallel extend
         `hidden_states` is this rank's rows: the heads in between see every
         token. The peer path projects local rows first, then writes each head
@@ -990,6 +992,22 @@ class ErgoAttention(nn.Module):
                     )
                 return qkv
             hidden_states = sp.gather(hidden_states)[: sp.num_tokens]
+        elif forward_batch is not None and self._vector_qkv is not None:
+            m = hidden_states.shape[0]
+            if (
+                m in self._vector_qkv
+                and forward_batch.forward_mode.is_target_verify()
+                and forward_batch.ragged_verify_layout is None
+                and m == 8 * forward_batch.batch_size
+                and not get_forward().sp_active
+                and hidden_states.shape == (m, 8192)
+                and hidden_states.dtype == torch.bfloat16
+                and hidden_states.is_contiguous()
+                and hidden_states.data_ptr() % 32 == 0
+            ):
+                return _run_vector_qkv(
+                    hidden_states, self.wqkv.weight, self._vector_qkv[m]
+                )
         return self.wqkv(hidden_states)[0]
 
     def _project_out(self, attn_out, sp, skip_all_reduce=False) -> torch.Tensor:
@@ -1049,6 +1067,36 @@ class ErgoAttention(nn.Module):
             return None
         rope, qn = self.rotary_emb, self.q_norm
         qs, kvs = self.wqkv.q_proj_shard_size, self.wqkv.kv_proj_shard_size
+        if (
+            _SWA_VERIFY_PRELOAD
+            and rope is not None
+            and forward_batch.forward_mode.is_target_verify()
+            and forward_batch.ragged_verify_layout is None
+            and qkv.shape[0] == 8 * forward_batch.batch_size
+            and self.attn.sliding_window_size == 511
+            and self.head_dim == kvs == 128
+            and qs == 1024
+        ):
+            from sglang.kernels.ops.layernorm.ergo_swa_qk import try_swa_verify_qk
+
+            result = try_swa_verify_qk(
+                qkv,
+                qn.weight,
+                self.k_norm.weight,
+                qn.eps,
+                k_cache=target.k_cache,
+                v_cache=target.v_cache,
+                cache_loc=target.cache_loc,
+                positions=positions,
+                cos_sin_cache=rope.cos_sin_cache,
+            )
+            if result is not None:
+                if self.attn.layer_id == 0 and torch.cuda.is_current_stream_capturing():
+                    logger.info(
+                        "Ergo SWA QK preload captured rows=%d heads=8 kv=1",
+                        qkv.shape[0],
+                    )
+                return result
         if (
             _VERIFY_QK_ROPE_KV_MIN_ROWS
             and qkv.shape[0] >= _VERIFY_QK_ROPE_KV_MIN_ROWS
@@ -1176,9 +1224,7 @@ class ErgoAttention(nn.Module):
             or vc.stride(1) != 1
         ):
             return None
-        from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk import (
-            WarpSplitKTactic,
-        )
+        from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk import WarpSplitKTactic
         from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk_qkv import (
             qkv_epilogue_compile_key,
             qkv_epilogue_compiled,
@@ -2243,9 +2289,7 @@ def _precompile_qkv_epilogue(model: nn.Module) -> int:
     table = _qkv_epilogue_table()
     if not table:
         return 0
-    from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk import (
-        WarpSplitKTactic,
-    )
+    from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk import WarpSplitKTactic
     from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk_qkv import (
         HEAD_DIM,
         precompile_qkv_epilogue,
@@ -2362,6 +2406,61 @@ def _register_gb_wide_rows() -> dict:
     table = _gb_wide_rows_table()
     register_bf16_wide_splitk_tactics(table)
     return table
+
+
+def _run_vector_qkv(x, weight, tactic):
+    from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_epilogue import (
+        run_splitk_dense,
+    )
+
+    out = x.new_empty((x.shape[0], weight.shape[0]))
+    return run_splitk_dense(x, weight.T, None, out, True, tactic, max_m=64)
+
+
+def _precompile_vector_qkv(model):
+    """Keep the stock wide dispatch for the draft, prefill and other linears."""
+    if not (
+        envs.SGLANG_OPT_ERGO_GB_QKV_VECTOR_MAILBOX.get()
+        and get_parallel().attn_tp_size == 8
+    ):
+        return
+    from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_epilogue import (
+        SplitKTactic,
+    )
+
+    layers = [
+        mod
+        for mod in model.modules()
+        if isinstance(mod, ErgoAttention)
+        and type(mod.wqkv) is _lin.QKVParallelLinear
+        and type(mod.wqkv.quant_method) is UnquantizedLinearMethod
+        and not mod.wqkv.gather_output
+        and mod.wqkv.bias is None
+        and mod.wqkv.weight.shape == (1280, 8192)
+        and mod.wqkv.weight.dtype == torch.bfloat16
+        and mod.wqkv.weight.is_contiguous()
+        and mod.wqkv.weight.data_ptr() % 32 == 0
+    ]
+    if not layers:
+        return
+    weight = layers[0].wqkv.weight
+    tactics = {}
+    for m in range(24, 65, 8):
+        # Keep the K partition and reduction order of the registered row.
+        base = model.gb_wide_rows.get((m, 1280, 8192))
+        if base != ((64, 32, 4, 6) if m <= 32 else (64, 32, 2, 9)):
+            continue
+        tactic = SplitKTactic(*base[:3], max(8, base[3]), vector_mailbox=True)
+        _run_vector_qkv(weight.new_zeros((m, 8192)), weight, tactic)
+        tactics[m] = tactic
+    torch.cuda.synchronize()
+    for layer in layers:
+        layer._vector_qkv = tactics
+    logger.info(
+        "Ergo GB300 target Wqkv vector mailbox on %d layers, rows %s",
+        len(layers),
+        sorted(tactics),
+    )
 
 
 # SGLANG_OPT_ERGO_UP_RELU2_EPILOGUE: relu2(shared_up_proj(x)) as one GEMM with the
@@ -2623,6 +2722,7 @@ def _precompile_dense_gemm_kernels(model: ErgoForCausalLM) -> None:
             )
     if model.gb_wide_rows:
         if precompile_splitk_tactics(keys=model.gb_wide_rows):
+            _precompile_vector_qkv(model)
             logger.info(
                 "Ergo GB300 dense split-K rows on (SGLANG_OPT_ERGO_GB_WIDE_ROWS): %s",
                 {
