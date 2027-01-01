@@ -939,7 +939,7 @@ def ergo_pe32_raw_moe_out_all_reduce_norm_residual_norm(
     if not (
         trigger_after_push
         and shared.shape[0] == pe_raw["rows"]
-        and shared.shape[0] in (18, 21, 24, 28, 30, 32)
+        and 9 <= shared.shape[0] <= 32
         and pe_raw["y"].numel() == 64 * 32 * 8192
     ):
         raise ValueError(

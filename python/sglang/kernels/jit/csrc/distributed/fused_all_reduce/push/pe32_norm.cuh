@@ -269,7 +269,7 @@ void ergo_pe32_raw_moe_out_all_reduce_norm_residual_norm(
   const auto rows = shape.get_num_tokens();
   if constexpr (kPreload < 8) {
     static_assert(kTokens == 32 && kUsePDL && kTriggerAfterPush && kMixed);
-    CHECK_HOST(rows == 18 || rows == 21 || rows == 24 || rows == 28 || rows == 30 || rows == 32);
+    CHECK_HOST(rows >= 9 && rows <= 32);
   }
   const int64_t bytes = rows * kHiddenSize * (sizeof(bf16_t) + sizeof(float));
   CHECK_HOST(rows > 0 && plane.world_size == kWorldSize && bytes <= plane.slot_bytes);

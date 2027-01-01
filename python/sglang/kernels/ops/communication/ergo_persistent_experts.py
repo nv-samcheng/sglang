@@ -283,9 +283,12 @@ def ergo_persistent_experts_local_raw(
     push MoE boundary's `ErgoPeRawPackLoad` prologue, which forms the same routed partial."""
     w = workspace
     rows = x.shape[0]
-    width = 8 if rows <= 8 else (16 if rows <= 16 else 32)
+    # the workspace decides the layout: rows 9..32 with the 32-row workspace take the wide kernel
+    # (SGLANG_OPT_ERGO_PE_WIDE_ALL routes 9..16 there too)
+    width = 8 if rows <= 8 else (32 if w["meta"].numel() == 32 * 8 * 4 else 16)
     if (
-        not (1 <= rows <= 16 or rows in (18, 21, 24, 28, 30, 32))
+        not (1 <= rows <= width)
+        or (width == 16 and rows > 16)
         or w["meta"].numel() != width * 8 * 4
     ):
         raise ValueError("Persistent expert row count does not match its raw workspace")

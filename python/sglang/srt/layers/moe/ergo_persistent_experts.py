@@ -527,13 +527,16 @@ def forward_ergo_persistent_experts_raw(
     rt = _RUNTIME
     x = hidden_states.contiguous()
     rows = x.shape[0]
+    wide_all = envs.SGLANG_OPT_ERGO_PE_WIDE_ALL.get()
     if rows <= 8:
         w = rt.workspace
-    elif rows <= 16:
+    elif rows <= 16 and not wide_all:
         w = rt.workspace16
     else:
         w = rt.workspace32
-    if w is None or not (1 <= rows <= 16 or rows in (18, 21, 24, 28, 30, 32)):
+    if w is None or not (
+        1 <= rows <= 16 or rows in (18, 21, 24, 28, 30, 32) or (wide_all and rows <= 32)
+    ):
         raise ValueError("Unsupported persistent expert row count")
     ergo_persistent_experts_local_raw(
         wimg_ptrs=weights.wimg_ptrs,

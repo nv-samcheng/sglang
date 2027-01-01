@@ -3284,6 +3284,9 @@ class Envs:
     # Opt in to TP8/EP8 physical T32 on selected DSpark target verification
     # batches. The value must match --speculative-dspark-block-size.
     SGLANG_OPT_ERGO_PE_T32_DEPTH = EnvInt(0)
+    # claude-13: every 9..32-row target verification takes the wide (T32) kernel and its push boundary,
+    # including 9..16 rows (faster than the T16 build at equal slots). Needs PE_T16 and PE_T32_DEPTH set.
+    SGLANG_OPT_ERGO_PE_WIDE_ALL = EnvBool(False)
 
     # ===================================================================
     # MiniMax M3

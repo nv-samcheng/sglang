@@ -172,6 +172,12 @@ _PE_T32_DEPTH = envs.SGLANG_OPT_ERGO_PE_T32_DEPTH.get()
 _PE_T32_ROWS = {0: (), 5: (18, 24, 30), 6: (21, 28), 7: (24, 32)}.get(_PE_T32_DEPTH)
 if _PE_T32_ROWS is None:
     raise ValueError("PE T32 depth must be disabled (0) or match DSpark 5, 6 or 7")
+_PE_WIDE_ALL = envs.SGLANG_OPT_ERGO_PE_WIDE_ALL.get()
+if _PE_WIDE_ALL:
+    if not (_PE_T16 and _PE_T32_DEPTH):
+        raise ValueError("PE_WIDE_ALL requires PE_T16 and PE_T32_DEPTH (the wide workspace)")
+    # every 9..32-row target verification on the wide kernel (9 rows: DSpark 8 at B1)
+    _PE_T32_ROWS = tuple(range(9, 33))
 _PE_PEAK_ROWS = max(_PE_T32_ROWS, default=_PE_LIMIT)
 # MegaMoE layers: the shared expert's all-reduce split around MegaMoE, a push-only
 # kernel beside it and the reduce + MoE boundary norms after it, in decode and target

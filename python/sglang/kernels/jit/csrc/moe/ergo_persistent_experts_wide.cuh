@@ -2240,7 +2240,7 @@ private:
         TensorMatcher({em::kExperts}).with_dtype<fp32_t>().with_device<kDLCUDA>(device).verify(bias);
         TensorMatcher({-1, em::kHidden}).with_dtype<fp32_t>().with_device<kDLCUDA>(device).verify(gain);
         int64_t const t = T.unwrap();
-        CHECK_HOST(t == 18 || t == 21 || t == 24 || t == 28 || t == 30 || t == 32) << "ergo_persistent_experts: expected 18, 21, 24, 28, 30 or 32 rows, got " << t;
+        CHECK_HOST(t >= 9 && t <= 32) << "ergo_persistent_experts: expected 9..32 rows, got " << t;
         // every domain streams its own units: each needs CTAs
         CHECK_HOST(n_dom0 >= 1 && n_dom1 >= 1 && n_dom0 <= em::kMaxCtaDom && n_dom1 <= em::kMaxCtaDom)
             << "ergo_persistent_experts: domain sizes " << n_dom0 << ", " << n_dom1;
