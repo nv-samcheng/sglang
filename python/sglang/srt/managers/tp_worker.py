@@ -60,6 +60,7 @@ from sglang.srt.model_executor.graph_memory_usage import (
     merge_graph_time_usage,
 )
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
+from sglang.srt.model_executor.runner_utils import fused_verify as _fused_verify
 from sglang.srt.runtime_context import (
     get_device,
     get_exec,
@@ -745,10 +746,20 @@ class TpModelWorker(BaseTpWorker):
         )
 
         if self.pp_group.is_last_rank:
-            out = self.model_runner.forward(
-                forward_batch,
-                pp_proxy_tensors=pp_proxy_tensors,
+            fused = (
+                _fused_verify.pending_prefill(self.model_runner, forward_batch)
+                if _fused_verify.current is not None
+                else None
             )
+            if fused is not None:
+                out = _fused_verify.run_prefill_forward(
+                    fused, self.model_runner, forward_batch
+                )
+            else:
+                out = self.model_runner.forward(
+                    forward_batch,
+                    pp_proxy_tensors=pp_proxy_tensors,
+                )
             logits_output, can_run_cuda_graph = out.logits_output, out.can_run_graph
             if folded is not None:
                 from sglang.srt.model_executor.encoder_swa_replay import (

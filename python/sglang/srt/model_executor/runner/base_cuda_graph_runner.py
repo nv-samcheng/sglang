@@ -25,7 +25,10 @@ from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Tuple
 from sglang.srt.configs.model_config import is_deepseek_dsa
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.layers.cp.cp_decode_attn_tp import can_defer_cp_decode_attn_tp
-from sglang.srt.layers.dp_attention import get_cuda_graph_batch_size_alignment
+from sglang.srt.layers.dp_attention import (
+    ergo_dp_any_bucket,
+    get_cuda_graph_batch_size_alignment,
+)
 from sglang.srt.model_executor.runner.base_runner import BaseRunner
 from sglang.srt.runtime_context import (
     get_exec,
@@ -96,6 +99,8 @@ def get_batch_sizes_to_capture(
     # padding to CP width only creates dummy requests (e.g. bs=4 for one
     # six-token verify at CP8). Keep the original constraint elsewhere.
     decode_uses_tp_rows = False
+    if ergo_dp_any_bucket():
+        gathered_buffer_required = False
     if can_defer_cp_decode_attn_tp():
         hf_config = model_runner.model_config.hf_config
         decode_uses_tp_rows = (

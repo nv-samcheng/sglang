@@ -230,5 +230,27 @@ def test_top_k_renorm_probs_is_deterministic(batch_size, vocab_size, k):
     torch.testing.assert_close(fast, ref, rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.parametrize("rows", [1, 7, 8, 9])
+def test_top_p_cluster_gb300_plan_matches_stock(rows):
+    """SGLANG_OPT_ERGO_TOP_P_SM103_PLAN changes only the launch shape of rows <= 9."""
+    if is_hip() or torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("GB300 cluster top-p plan")
+    from sglang.kernels.ops.sampling.top_p_renorm_cluster import _module
+
+    stock, planned = _module((10, 3), False), _module((10, 3), True)
+    assert stock is not None and planned is not None and stock is not planned
+    gen = torch.Generator(device="cuda").manual_seed(1303 + rows)
+    flat = _flat_distribution(rows, 262144)
+    logits = torch.randn((rows, 262144), device="cuda", generator=gen) * 2.5
+    logits[:, :3] += torch.tensor([16.0, 13.0, 12.0], device="cuda")
+    for probs in (flat, torch.softmax(logits, dim=-1)):
+        for top_p in (0.5, 0.95, 0.99, 1.0):
+            top_ps = torch.full((rows,), top_p, device="cuda", dtype=torch.float32)
+            expected, actual = torch.empty_like(probs), torch.empty_like(probs)
+            stock.top_p_renorm_cluster(probs, top_ps, expected)
+            planned.top_p_renorm_cluster(probs, top_ps, actual)
+            assert torch.equal(expected.view(torch.int32), actual.view(torch.int32))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

@@ -754,6 +754,11 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         leaves every locked prefix held."""
         return [() for _ in nodes]
 
+    def hidden_load_back_span(self, req: Req, result: MatchResult) -> int:
+        """Prefix tokens `init_load_back` adds for ``result`` beyond its
+        ``host_hit_length``."""
+        return 0
+
     def path_device_indices(self, node: Any) -> torch.Tensor:
         """Device KV indices on the path from the root to ``node``; valid until
         the next allocation or eviction unless the path is locked."""

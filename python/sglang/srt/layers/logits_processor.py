@@ -713,6 +713,7 @@ class LogitsProcessor(nn.Module):
         # SGLANG_OPT_LOGITS_NVLINK_GATHER: set by `enable_nvlink_logits_gather`.
         self._nvlink_logits_gather = None
         self._nvlink_logits_gather_dtype = None
+        self._dspark_defer_min_rows = 0
 
         chunking_group = None
         if (
@@ -785,10 +786,17 @@ class LogitsProcessor(nn.Module):
         TP group; call on every rank before the symmetric workspaces are finalized
         (before graph capture). ``dtype`` is the lm_head output dtype. True when the
         NVLink gather is in place."""
+        # SGLANG_OPT_ERGO_DP_FAST_PATHS: a DP lm_head gathers inside its
+        # attention-TP group, where every shard is vocab_size / attn_tp_size wide.
+        in_attn_tp = (
+            self.use_attn_tp_group
+            and envs.SGLANG_OPT_ERGO_DP_FAST_PATHS.get()
+            and self.vocab_size == local_width * self.attn_tp_size
+        )
         if not (
             envs.SGLANG_OPT_LOGITS_NVLINK_GATHER.get()
             and self.do_tensor_parallel_all_gather
-            and not self.use_attn_tp_group
+            and (in_attn_tp or not self.use_attn_tp_group)
             and not self.do_tensor_parallel_all_gather_dp_attn
             and not self.use_tp_lm_head_all_to_all
             and not self.final_logit_softcapping
@@ -797,17 +805,21 @@ class LogitsProcessor(nn.Module):
             return False
         from sglang.srt.distributed.device_communicators.vocab_gather import (
             NVLinkVocabGather,
+            owner_tail_rows,
         )
 
         dtype = self._logits_dtype(dtype)
+        parallel = get_parallel()
         gather = make_vocab_gather(
-            get_parallel().tp_group,
+            parallel.attn_tp_group if in_attn_tp else parallel.tp_group,
             local_width=local_width,
             dtype=dtype,
             prefer_nvlink=True,
             symm_rows=0,
             # SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS: verify logits past the push slot.
-            cols_rows=max(0, envs.SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS.get()),
+            cols_rows=owner_tail_rows(
+                max(0, envs.SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS.get()), draft=False
+            ),
             cols_graph_alias=envs.SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS_GRAPH_ALIAS.get(),
         )
         if not isinstance(gather, NVLinkVocabGather):
@@ -1583,6 +1595,23 @@ class LogitsProcessor(nn.Module):
                 "tp_logits_gather_enter", logits_shape=tuple(logits.shape)
             )
             if self.use_attn_tp_group:
+                # SGLANG_OPT_ERGO_DP_FAST_PATHS: the same deferral inside the
+                # attention-TP group (the gather exists only with that flag).
+                if (
+                    self._dspark_defer_min_rows
+                    and logits.shape[0] >= self._dspark_defer_min_rows
+                    and logits.dtype == torch.float32
+                    and self._nvlink_gather_fits(logits)
+                    and self._nvlink_logits_gather.cols_fits(logits)
+                    and logits_metadata.forward_mode.is_target_verify()
+                    and use_logits_buffer
+                    and torch.cuda.is_current_stream_capturing()
+                ):
+                    logger.info(
+                        "Capturing Ergo deferred verify logits for %d rows",
+                        logits.shape[0],
+                    )
+                    return logits
                 logits = self._gather_attn_tp_logits(logits)
             elif self._can_use_tp_lm_head_all_to_all(
                 logits, local_hidden_states, lm_head, logits_metadata
@@ -1590,7 +1619,39 @@ class LogitsProcessor(nn.Module):
                 logits = self._tp_lm_head_all_to_all(logits)
                 used_tp_lm_head_all_to_all = True
             elif self._nvlink_gather_fits(logits):
-                logits = self._nvlink_logits_gather(logits)
+                # Only a static DSpark executor can arm this. The worker exchanges
+                # the actual unpadded rows, before any sampling stage sees them.
+                if (
+                    self._dspark_defer_min_rows
+                    and logits.shape[0] >= self._dspark_defer_min_rows
+                    and logits.dtype == torch.float32
+                    and self._nvlink_logits_gather.cols_fits(logits)
+                    and logits.shape[1] * self._nvlink_logits_gather.world_size
+                    == self.vocab_size
+                    and logits_metadata.forward_mode.is_target_verify()
+                    and use_logits_buffer
+                    and torch.cuda.is_current_stream_capturing()
+                ):
+                    logger.info(
+                        "Capturing Ergo deferred verify logits for %d rows",
+                        logits.shape[0],
+                    )
+                    return logits
+                gather = self._nvlink_logits_gather
+                if (
+                    use_logits_buffer
+                    and not keeps_lm_head_dtype
+                    and self.vocab_size == 262144
+                    and logits.dtype == torch.float32
+                    and logits_metadata.forward_mode.is_target_verify()
+                    and logits_metadata.next_token_logits_buffer is not None
+                    and gather.try_ergo_tp8_push_into(
+                        logits, logits_metadata.next_token_logits_buffer
+                    )
+                ):
+                    logits = logits_metadata.next_token_logits_buffer
+                else:
+                    logits = gather(logits)
             else:
                 logits = self._logits_gatherer(logits)
             _trace_e2e_logits(
@@ -1826,7 +1887,15 @@ class LogitsProcessor(nn.Module):
                     sm12x_fp32_lm_head_applies,
                 )
 
-                if sm12x_fp32_lm_head_applies(hidden_states, lm_head.weight, out):
+                wsk_head = getattr(lm_head, "ergo_warp_splitk_head", None)
+                wsk_logits = (
+                    None
+                    if wsk_head is None
+                    else wsk_head(hidden_states, lm_head.weight, torch.float32, out)
+                )
+                if wsk_logits is not None:
+                    logits = wsk_logits
+                elif sm12x_fp32_lm_head_applies(hidden_states, lm_head.weight, out):
                     logits = sm12x_fp32_lm_head(hidden_states, lm_head.weight, out)
                 elif out is None and _gfx1250_lmhead_applies(
                     hidden_states, lm_head.weight
@@ -1913,6 +1982,9 @@ class LogitsProcessor(nn.Module):
         return hidden_states, hidden_states
 
     def _gather_attn_tp_logits(self, logits: torch.Tensor) -> torch.Tensor:
+        # Set only with SGLANG_OPT_ERGO_DP_FAST_PATHS, over the attention-TP group.
+        if self._nvlink_gather_fits(logits):
+            return self._nvlink_logits_gather(logits)
         if self.vocab_size % self.attn_tp_size == 0:
             global_logits = torch.empty(
                 (

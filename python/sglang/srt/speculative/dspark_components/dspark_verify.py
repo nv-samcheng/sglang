@@ -46,6 +46,7 @@ from sglang.srt.managers.overlap_utils import (
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.runner_utils import fused_verify as _fused_verify
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -58,6 +59,7 @@ from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResu
 from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
     TargetHiddenKvInjector,
 )
+from sglang.srt.speculative.dspark_components import ergo_owner_tail as _tail
 from sglang.srt.speculative.dspark_components.dspark_planner import VerifyWindow
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
@@ -80,6 +82,7 @@ _VERIFY_DRAFT_PROBS = Invariant("dspark.verify.draft_probs", Bucket.GUARD, NotNa
 _PADDING_LOGIT = -1.0e4
 # SGLANG_OPT_DSPARK_SIM_BONUS_FROM_ACCEPT_PROBS (see environ.py).
 _SIM_BONUS_FROM_ACCEPT_PROBS = envs.SGLANG_OPT_DSPARK_SIM_BONUS_FROM_ACCEPT_PROBS.get()
+_SIDE_GLUE = envs.SGLANG_OPT_ERGO_SIDE_GLUE.get()
 
 
 def target_model_type(target_worker) -> Optional[str]:
@@ -138,6 +141,7 @@ def candidate_request_length_bound(
 
 class TargetVerifyExecutor:
     _rejection_noise = None
+    _owner_tail = None
 
     def __init__(
         self,
@@ -187,6 +191,8 @@ class TargetVerifyExecutor:
         # rows the side stream computed for this step's eager commit.
         self._pending_commit_hidden: Optional[torch.Tensor] = None
         self._num_commit_hidden_overlapped = 0
+        # SGLANG_OPT_ERGO_SIDE_GLUE: the fused write's K/V projection of those rows.
+        self._pending_bundle_kv: Optional[torch.Tensor] = None
         # SGLANG_OPT_DSPARK_COMMIT_PROJ_GREEN: the green-context side stream (False once
         # creating it failed).
         self._commit_proj_green_stream = None
@@ -216,6 +222,9 @@ class TargetVerifyExecutor:
         not the plain eager DSpark one."""
         self._pending_commit_kv = None
         self._pending_commit_hidden = None
+        self._pending_bundle_kv = None
+        if self._pre_projected(logits_output.hidden_states):
+            return
         if (
             run_compact
             or self.kv_injector is None
@@ -290,6 +299,18 @@ class TargetVerifyExecutor:
                 "accept (first step)."
             )
 
+    def _pre_projected(self, hidden) -> bool:
+        """Whether a verify step that rode a prefill pass came back with its
+        context rows already projected (SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS)."""
+        if (
+            hidden is None
+            or self.kv_injector is None
+            or not envs.SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS.get()
+        ):
+            return False
+        width = getattr(self.kv_injector.draft_model, "target_hidden_width", None)
+        return width is not None and hidden.shape[-1] != width
+
     def _begin_commit_hidden_projection(
         self,
         *,
@@ -328,11 +349,34 @@ class TargetVerifyExecutor:
         if hidden.shape[0] > n_real:
             hidden = hidden[:n_real]
         main = torch.cuda.current_stream()
+        # The verify's rows are TP-replicated; decided (and its gather buffer built) on
+        # the main stream, identically on every rank.
+        tp_columns = model.commit_proj_tp_columns_ready(hidden)
+        if tp_columns and _tail.ENABLED:
+            tp_columns = bool(_tail.CFG.cols)
+        # Only the column split leaves slack beside the accept. Built on the main
+        # stream, like the other lazily cached weights.
+        kv_project = (
+            model.commit_kv_projector(pool) if _SIDE_GLUE and tp_columns else None
+        )
         side = self._commit_side_stream(hidden.device)
         side.wait_stream(main)
         with torch.cuda.stream(side), torch.inference_mode():
-            projected = model.project_target_hidden(hidden)
-            self._commit_proj_done.record(side)
+            projected = (
+                model.project_target_hidden_tp_columns(hidden)
+                if tp_columns
+                else model.project_target_hidden(hidden)
+            )
+            if kv_project is None:
+                self._commit_proj_done.record(side)
+        if kv_project is not None:
+            # An ordinary stream keeps the GEMM tactic of the inline projection.
+            kv_side = self._commit_side_stream(hidden.device, allow_green=False)
+            kv_side.wait_stream(side)
+            projected.record_stream(kv_side)
+            with torch.cuda.stream(kv_side), torch.inference_mode():
+                self._pending_bundle_kv = kv_project(projected)
+                self._commit_proj_done.record(kv_side)
         hidden.record_stream(side)
         self._pending_commit_hidden = projected
         self._num_commit_hidden_overlapped += 1
@@ -398,6 +442,7 @@ class TargetVerifyExecutor:
         prefix_lens: torch.Tensor,
         draft_tokens: torch.Tensor,
         simulate_bonus_sampling_info=None,
+        owned_rows: bool = False,
     ) -> BlockAccept:
         """Produce the per-request accept outcome after target verify.
 
@@ -420,19 +465,27 @@ class TargetVerifyExecutor:
             and not sampling_info.facts.any_greedy
             else None
         )
-        correct_len, bonus, cap_trim_lens = accept_draft_tokens(
-            candidates=verify_ids_2d,
-            target_logits=target_logits,
-            draft_block=draft_block,
-            sampling_info=sampling_info,
-            draft_input=draft_input,
-            gamma=self.gamma,
-            verify_num_draft_tokens=self.verify_num_draft_tokens,
-            cutoff_layout=layout,
-            block_verification=self._block_verification,
-            rejection_noise=self._rejection_noise,
-            target_probs_out=accept_target_probs,
-        )
+        simulated_len = self._simulated_num_correct_drafts
+        if owned_rows:
+            # SGLANG_OPT_ERGO_OWNER_TAIL: the owners already applied the simulated length.
+            correct_len, bonus, cap_trim_lens = self._owner_tail.accept(
+                verify_ids_2d, target_logits, draft_block, sampling_info
+            )
+            simulated_len = None
+        else:
+            correct_len, bonus, cap_trim_lens = accept_draft_tokens(
+                candidates=verify_ids_2d,
+                target_logits=target_logits,
+                draft_block=draft_block,
+                sampling_info=sampling_info,
+                draft_input=draft_input,
+                gamma=self.gamma,
+                verify_num_draft_tokens=self.verify_num_draft_tokens,
+                cutoff_layout=layout,
+                block_verification=self._block_verification,
+                rejection_noise=self._rejection_noise,
+                target_probs_out=accept_target_probs,
+            )
         greedy_bonus = (
             simulate_bonus_sampling_info is None and sampling_info.facts.all_greedy
         )
@@ -451,7 +504,7 @@ class TargetVerifyExecutor:
             verify_num_draft_tokens=self.verify_num_draft_tokens,
             tp_sync=self._tp_sync,
             sync_site=sync_site,
-            simulated_num_correct_drafts=self._simulated_num_correct_drafts,
+            simulated_num_correct_drafts=simulated_len,
             target_logits=target_logits,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             simulated_bonus_seed=self._simulated_bonus_seed,
@@ -592,6 +645,13 @@ class TargetVerifyExecutor:
 
         if not _is_npu:
             verify_forward_batch.mark_forward_metadata_ready()
+        if _fused_verify.current is not None:
+            return TargetVerifyResult(
+                logits_output=_fused_verify.run_verify(
+                    _fused_verify.current, self.target_worker, verify_forward_batch
+                ),
+                can_run_cuda_graph=False,
+            )
         target_out = self.target_worker.forward_batch_generation(
             batch=None,
             forward_batch=verify_forward_batch,
@@ -649,6 +709,12 @@ class TargetVerifyExecutor:
             torch.cuda.current_stream().wait_event(self._commit_proj_done)
             projected.record_stream(torch.cuda.current_stream())
             target_hidden = projected
+            extra["target_hidden_is_projected"] = True
+            bundle_kv, self._pending_bundle_kv = self._pending_bundle_kv, None
+            if bundle_kv is not None:
+                bundle_kv.record_stream(torch.cuda.current_stream())
+                extra["bundle_kv"] = bundle_kv
+        elif self._pre_projected(target_hidden):
             extra["target_hidden_is_projected"] = True
         pending, self._pending_commit_kv = self._pending_commit_kv, None
         if pending is not None:

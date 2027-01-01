@@ -2612,6 +2612,8 @@ async def _send_disaggregation_warmup_requests(
                 "bootstrap_room": dp_rank,
                 "routed_dp_rank": dp_rank,
             }
+        if envs.SGLANG_OPT_ERGO_DECODE_PAUSE.get():
+            json_data["rid"] = f"DECODE_PAUSE_WARMUP_{uuid.uuid4().hex}"
         async with session.post(
             url + "/generate", json=json_data, ssl=ssl_context
         ) as response:
@@ -2740,6 +2742,9 @@ def _execute_server_warmup(server_args: ServerArgs):
     warmup_timeout = envs.SGLANG_WARMUP_TIMEOUT.get()
     try:
         if get_disagg().disaggregation_mode == "null":
+            if request_name == "/generate" and envs.SGLANG_OPT_ERGO_DECODE_PAUSE.get():
+                # Keep the server's own warmup out of decode pause accounting.
+                json_data["rid"] = f"DECODE_PAUSE_WARMUP_{uuid.uuid4().hex}"
             res = requests.post(
                 url + request_name,
                 json=json_data,

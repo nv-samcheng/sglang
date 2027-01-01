@@ -195,6 +195,15 @@ class DpPaddingMode(IntEnum):
         if moe_a2a_backend.is_deepep_v2() and envs.SGLANG_DEEPEP_V2_FORCE_MAX_LEN.get():
             return DpPaddingMode.MAX_LEN
 
+        # Ergo MegaMoE under attention DP gathers nothing across DP groups and
+        # sizes its launches itself: eager forwards keep each group's own rows.
+        if (
+            moe_a2a_backend.is_megamoe()
+            and gather_width > 1
+            and envs.SGLANG_OPT_ERGO_MEGA_MOE_DP.get()
+        ):
+            return DpPaddingMode.SUM_LEN
+
         # When is_extend_in_batch and the gather spans several DP ranks, use
         # SUM_LEN to avoid padding overhead from uneven token distribution.
         # Over one rank, max_len equals sum_len, so prefer MAX_LEN mode
@@ -1607,6 +1616,10 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
             # reuse this flag's DP-sync bookkeeping (uniform global_num_tokens +
             # max-based graph bucket). See #30432 re: the misleading flag name.
             return True
+        elif moe_a2a_backend.is_megamoe() and envs.SGLANG_OPT_ERGO_MEGA_MOE_DP.get():
+            # Ergo MegaMoE launches one row count on every EP rank, sized by the
+            # largest DP group: same bookkeeping, expert inputs stay local.
+            return True
         elif moe_a2a_backend.is_flashinfer_megamoe():
             # MegaMoE's capacity profiles require the same decode graph
             # bucket on every EP rank. As for FlashInfer A2A above, this only
@@ -1691,6 +1704,23 @@ def get_cuda_graph_batch_size_alignment(
     ):
         alignment *= get_parallel().attn_cp_size
     return alignment
+
+
+def ergo_dp_any_bucket() -> bool:
+    """SGLANG_OPT_ERGO_DP_ANY_BUCKET: Ergo MegaMoE under attention DP gathers no
+    rows across groups, so decode buckets need not divide over attention TP."""
+    if not (
+        envs.SGLANG_OPT_ERGO_DP_ANY_BUCKET.get()
+        and envs.SGLANG_OPT_ERGO_MEGA_MOE_DP.get()
+    ):
+        return False
+    from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+
+    return (
+        get_parallel().attn_dp_enabled
+        and get_moe_a2a_backend().is_megamoe()
+        and not require_attn_tp_gather()
+    )
 
 
 def get_cuda_graph_max_batch_size(max_batch_size: int) -> int:

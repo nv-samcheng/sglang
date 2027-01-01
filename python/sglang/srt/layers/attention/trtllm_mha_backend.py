@@ -62,6 +62,7 @@ from sglang.srt.layers.attention.trtllm_mha_prims_ts import (
 from sglang.srt.layers.attention.trtllm_mla_backend import (
     make_persistent_multi_ctas_kv_counter_buffer,
 )
+from sglang.srt.layers.attention import ergo_attn_chain as _achain
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
 from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
 from sglang.srt.layers.cp.utils import is_cp_active
@@ -90,6 +91,10 @@ from sglang.srt.utils import is_flashinfer_available, print_info_once
 
 logger = logging.getLogger(__name__)
 
+_late_intake = None
+if envs.SGLANG_OPT_DISAGG_PREFILL_LATE_INTAKE_MS.get() > 0:
+    from sglang.srt.disaggregation import late_intake as _late_intake
+
 if is_flashinfer_available():
     import flashinfer
 
@@ -110,6 +115,7 @@ _XQA_SEMAPHORE_BYTES = 8 * 1024 * 1024
 # FP8 K/V (_bf16q_fp8kv_context; requests are grouped under it, a longer request gets
 # its own group).
 _BF16Q_FP8KV_SCRATCH_TOKENS = 262144
+_CTX_HOST_OFFSETS = envs.SGLANG_OPT_TRTLLM_MHA_CTX_HOST_OFFSETS.get()
 # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_BF16_STAGES=auto: per-batch kv_stages of the
 # BF16 SWA Prims-TS family (Ergo TP8 per-rank shape: 8 q / 1 KV head, window 511,
 # verify q_len 4-8) from a GB300 L0 cold sweep (us per call, auto
@@ -376,6 +382,8 @@ class TRTLLMMHAMetadata:
     # full->SWA translated out_cache_loc (SWA KV-store write target)
     swa_out_cache_loc: torch.Tensor = None
     is_ragged_verify: bool = False
+    # Per-forward packed query offsets, KV lengths and cropped page table.
+    packed_draft: Optional[tuple] = None
     # ENCODER_ONLY target-verify (bidirectional attention over the window):
     # bs*L single-token decode rows whose kv length spans the whole window,
     # so each token attends the full window despite the causal decode kernel.
@@ -385,6 +393,8 @@ class TRTLLMMHAMetadata:
     # Prefix before trailing one-token requests; -1 means there is no decode tail.
     mixed_prefill_reqs: int = -1
     mixed_prefill_tokens: int = 0
+    # Host copy of cu_seqlens_q (SGLANG_OPT_TRTLLM_MHA_CTX_HOST_OFFSETS).
+    cu_seqlens_q_host: Optional[list[int]] = None
     # fmha_v2 prefill: the (row, column) of each page-table entry the batch
     # reads, in copy order, and the block table over that copy.
     fmha_v2_copy_rows: torch.Tensor = None
@@ -416,6 +426,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     # dtype (None: the global one's).
     _q_strict: bool = True
     _bf16q_fp8kv_transform: str = "k_only"
+    _bf16q_fp8kv_ctx_fa4: int = 0
+    _bf16q_fp8kv_replay_logged: bool = False
+    _bf16q_fp8kv_fa4_logged: bool = False
     swa_data_type: Optional[torch.dtype] = None
     _pf_sm_count: Optional[int] = None
     _encoder_verify_kv_splits: int = 0
@@ -771,6 +784,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 f"got {mode!r}"
             )
         self._bf16q_fp8kv_transform = mode
+        fa4 = envs.SGLANG_OPT_ERGO_CTX_FA4.get()
+        if fa4 not in (0, 4, 8):
+            raise ValueError("SGLANG_OPT_ERGO_CTX_FA4 must be 0, 4 or 8")
+        if fa4 and tuple(torch.cuda.get_device_capability(self.device)) == (10, 3):
+            self._bf16q_fp8kv_ctx_fa4 = fa4
         if (
             self._q_strict
             and not self.is_xqa_impl
@@ -1130,6 +1148,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 "SGLANG_TRTLLM_MHA_PRIMS_TS_* ignored (trtllm-gen verify): %r", e
             )
             return None
+        if draft and (minimum := envs.SGLANG_OPT_DSPARK_PACKED_Q_MIN_BATCH.get()):
+            from sglang.srt.layers.attention.trtllm_mha_prims_ts_draft import (
+                PackedDraft,
+            )
+
+            prims_ts.packed_draft = PackedDraft(prims_ts, minimum)
         print_info_once(
             (
                 "TRTLLM MHA draft verify attention on Prims-TS (BF16, "
@@ -1527,6 +1551,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 for lo, hi in self._swa_tg_ranges_for(layer.tp_k_head_num)
             ):
                 return None  # trtllm-gen persistent kernel (SWA_TG_BS)
+        packed = self._prims_ts.packed_draft
+        segments = None
+        if packed is not None and packed.covers(
+            family, metadata.cache_seqlens_int32.shape[0], metadata.max_seq_len_q
+        ):
+            segments = packed.metadata(metadata, page_table)
         return self._prims_ts.run(
             family,
             q,
@@ -1540,6 +1570,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             window_left=layer.sliding_window_size,
             softmax_scale=bmm1_scale,
             output_scale=bmm2_scale,
+            packed_segments=segments,
         )
 
     def _finalize_nvfp4_output(
@@ -2162,6 +2193,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 self._encoder_only_page_table(metadata)[metadata.encoder_row_map]
             )
 
+        # This object is reused across warmups and graph capture. Always
+        # record segment generation after the current metadata update.
+        metadata.packed_draft = None
         self.forward_metadata = metadata
 
     def update_verify_buffers_to_fill_after_draft(
@@ -2550,6 +2584,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 )
             else:
                 metadata.cu_seqlens_q = metadata.cu_seqlens_k
+            if _CTX_HOST_OFFSETS and batch_size > 1:
+                metadata.cu_seqlens_q_host = self._host_cu_seqlens_q(forward_batch)
             if self.use_fmha_v2 and not forward_batch.forward_mode.is_draft_extend_v2():
                 self._init_fmha_v2_batch_pages(metadata, forward_batch)
 
@@ -2941,6 +2977,42 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             return None
         return [int(x) for x in cpu[: cache_seqlens.shape[0]].tolist()]
 
+    @staticmethod
+    def _host_cu_seqlens_q(forward_batch: ForwardBatch) -> Optional[list[int]]:
+        """cu_seqlens_q of a plain extend batch, from the host lengths its device
+        tensors were built from; None when those lengths are absent or disagree."""
+        q_lens = forward_batch.extend_seq_lens_cpu
+        prefix_lens = forward_batch.extend_prefix_lens_cpu
+        seq_lens = forward_batch.seq_lens_cpu
+        if (
+            forward_batch.forward_mode != ForwardMode.EXTEND
+            or forward_batch.spec_info is not None
+            or q_lens is None
+            or prefix_lens is None
+            or seq_lens is None
+            or {len(q_lens), len(prefix_lens), len(seq_lens)}
+            != {forward_batch.batch_size}
+        ):
+            return None
+        offsets = [0]
+        for q, p, n in zip(q_lens, prefix_lens, seq_lens.tolist()):
+            if q <= 0 or p < 0 or p + q != n:
+                return None
+            offsets.append(offsets[-1] + int(q))
+        return offsets
+
+    def _group_cu_seqlens_q(self, cu_seqlens_q, batch: int, rows: int) -> list[int]:
+        md = self.forward_metadata
+        host = md.cu_seqlens_q_host
+        if (
+            host is not None
+            and len(host) > batch
+            and cu_seqlens_q.data_ptr() == md.cu_seqlens_q.data_ptr()
+            and host[batch] <= rows
+        ):
+            return host
+        return [int(x) for x in cu_seqlens_q.tolist()]
+
     def _bf16q_fp8kv_context(
         self,
         q: torch.Tensor,
@@ -2983,7 +3055,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 start, tokens = i, 0
             tokens += n
         groups.append((start, batch))
-        cu_q_cpu = None if len(groups) == 1 else [int(x) for x in cu_seqlens_q.tolist()]
+        if len(groups) == 1:
+            cu_q_cpu = None
+        elif _CTX_HOST_OFFSETS:
+            cu_q_cpu = self._group_cu_seqlens_q(cu_seqlens_q, batch, q.shape[0])
+        else:
+            cu_q_cpu = [int(x) for x in cu_seqlens_q.tolist()]
         for r0, r1 in groups:
             k_bf16, v_bf16, tables = gather_dequant_fp8_pages(
                 k_cache,
@@ -3020,6 +3097,90 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 causal=causal,
             )
         return out
+
+    def _allow_bf16q_context_replay(self, q, out, forward_batch) -> bool:
+        # The BCG flag also covers warmup and capture. Only the runner's
+        # live replay publishes a raw row count to the eager graph break.
+        if self._bf16q_fp8kv_ctx_fa4 not in (4, 8):
+            return False
+        from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
+            get_breakable_capture_recorder,
+        )
+        from sglang.srt.model_executor.runner_utils.prefill_graph import (
+            get_prefill_raw_num_tokens,
+            is_in_full_prefill_graph,
+            should_zero_prefill_padding,
+        )
+
+        n = get_prefill_raw_num_tokens()
+        owned = forward_batch._attn_output
+        return (
+            type(n) is int
+            and n == forward_batch.global_num_token_non_padded_cpu == q.size(0)
+            and getattr(forward_batch, "attn_cp_metadata", None) is None
+            and out is not None
+            and owned is not None
+            and owned.data_ptr() == out.data_ptr()
+            and owned.size(0) == n
+            and owned.numel() == out.numel()
+            and get_breakable_capture_recorder() is None
+            and not is_in_full_prefill_graph()
+            and should_zero_prefill_padding()
+        )
+
+    def _try_bf16q_fp8kv_ctx_fa4(
+        self, q, kv_cache, page_table, forward_batch, bmm1_scale, bmm2_scale, out
+    ):
+        # Called only for global causal eager context with no sink or
+        # context parallelism. Mixed prefill has a separate code path.
+        from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+            is_in_breakable_cuda_graph,
+        )
+
+        replay = is_in_breakable_cuda_graph()
+        if (
+            forward_batch.forward_mode != ForwardMode.EXTEND
+            or (replay and not self._allow_bf16q_context_replay(q, out, forward_batch))
+            or forward_batch.spec_info is not None
+            or self._draft_kv_ring is not None
+            or self.q_data_type != torch.bfloat16
+            or envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        from sglang.kernels.ops.attention.bf16_causal_context import try_causal_context
+
+        md = self.forward_metadata
+        result = try_causal_context(
+            q,
+            kv_cache,
+            page_table,
+            out,
+            md.cu_seqlens_q,
+            md.cu_seqlens_k,
+            forward_batch.extend_seq_lens_cpu,
+            forward_batch.extend_prefix_lens_cpu,
+            self._extend_seq_lens_cpu(forward_batch, md.cache_seqlens_int32),
+            bmm1_scale,
+            bmm2_scale,
+            self._bf16q_fp8kv_ctx_fa4,
+        )
+        if result is not None and replay and not self._bf16q_fp8kv_replay_logged:
+            logger.info(
+                "SM103 BF16 causal context using FA4 on BCG replay (q=%d, batch=%d)",
+                q.size(0),
+                forward_batch.batch_size,
+            )
+            self._bf16q_fp8kv_replay_logged = True
+        if result is not None and not self._bf16q_fp8kv_fa4_logged:
+            logger.info(
+                "SM103 BF16 causal context using FA4 (policy=%d, q=%d, batch=%d)",
+                self._bf16q_fp8kv_ctx_fa4,
+                q.size(0),
+                forward_batch.batch_size,
+            )
+            self._bf16q_fp8kv_fa4_logged = True
+        return result
 
     def _pf_ctx_use_gen_kernel(
         self, forward_batch: ForwardBatch, num_q_heads: int, num_tokens: int
@@ -3068,6 +3229,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         save_kv_cache=True,
         **kwargs,
     ):
+        if _late_intake is not None and not self.is_draft_runner:
+            _late_intake.mark(layer.layer_id)
         cp_active = is_cp_active(forward_batch)
         uses_native_fp4 = self._forward_extend_uses_native_fp4(forward_batch)
         if uses_native_fp4 and cp_active:
@@ -3201,6 +3364,17 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             # SGLANG_OPT_BQV_VERIFY: BF16-Q global-layer verify on the bqv kernel.
             o = self._run_bqv_verify(
                 q, k_cache, v_cache, page_table, layer, bmm1_scale, bmm2_scale
+            )
+        if (
+            o is None
+            and _achain.ENABLED
+            and forward_batch.forward_mode.is_target_verify()
+            and layer.attn_type == AttentionType.DECODER
+            and not uses_native_fp4
+            and attention_sink is None
+        ):
+            o = _achain.swa(
+                self, q, k_cache_raw, v_cache_raw, page_table, layer, bmm1_scale, bmm2_scale
             )
         if (
             o is None
@@ -3547,7 +3721,17 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                             multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
                             **self._bf16q_fp8kv_kwargs(q, kv_cache),
                         )
-                    elif o is None:
+                    elif gen_ok and bf16q_fp8kv and self._bf16q_fp8kv_ctx_fa4:
+                        o = self._try_bf16q_fp8kv_ctx_fa4(
+                            q,
+                            kv_cache,
+                            page_table,
+                            forward_batch,
+                            bmm1_scale,
+                            bmm2_scale,
+                            out,
+                        )
+                    if o is None:
                         o = _trtllm_context_attn(
                             q,
                             self.forward_metadata.cu_seqlens_q,

@@ -10,6 +10,7 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
 from sglang.srt.managers.schedule_policies.bounded_lpm import BoundedLpmAdmission
+from sglang.srt.managers.schedule_policies import prefill_time_budget
 from sglang.srt.managers.schedule_policies.policy import SchedulePolicy
 from sglang.srt.managers.schedule_policies.rankers.base import (
     BaseRanker,
@@ -193,6 +194,11 @@ class SchedulePlanner:
         self._waiting_prefix_refresh_calls = 0
 
         self._in_batch_prefix_tree = RadixCache.create_simulated()
+        self.time_budget = prefill_time_budget.shared(
+            envs.SGLANG_OPT_PREFILL_TIME_BUDGET.get()
+        )
+        if self.time_budget is not None:
+            logger.info("Prefill time budget enabled: %s", self.time_budget.cfg)
 
     def calc_priority(
         self,
@@ -392,7 +398,11 @@ class SchedulePlanner:
         for r in waiting_queue:
             prefix_ids = r.origin_input_ids + r.output_ids
             self._match_for_ranking(r, prefix_ids)
-            if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
+            if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD and not (
+                envs.SGLANG_OPT_EXACT_LOAD_BACK_SPAN.get()
+                and r.prefix_len + r.hidden_load_back_span
+                > IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD
+            ):
                 threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
                 if is_mm_page_proof_namespace(r.cache_salt):
                     # the temporary tree compares single tokens, so require an
@@ -491,6 +501,65 @@ class SchedulePlanner:
             [req.cache_request_handle for req in waiting_queue]
         )
 
+    time_budget = None
+
+    def _timed_chunk_limit(
+        self,
+        chunked_req: Req,
+        waiting_queue: List[Req],
+        budget: int,
+        page_size: int,
+        processed_tokens: int,
+    ) -> Optional[int]:
+        tb = self.time_budget
+        left = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
+        reserved = 0
+        ahead: List[tuple] = []
+        if self.ranker.ranks_by_prefill_work:
+            chunked_rank = self.ranker.prefill_rank(
+                chunked_req, left, processed_tokens
+            )
+            room = budget - page_size
+            picked, passed, scanned = [], [], 0
+            for req in waiting_queue:
+                work = prefill_work(self.tree_cache, req)
+                rank = self.ranker.prefill_rank(req, work, processed_tokens)
+                if rank >= chunked_rank:
+                    break
+                cached = len(req.origin_input_ids) + len(req.output_ids) - work
+                charge = ceil_div(work, page_size) * page_size
+                charge += PrefillAdder._replay_len(req, cached)
+                if reserved + charge > room:
+                    if not tb.bypass:
+                        break
+                    passed.append(req)
+                else:
+                    reserved += charge
+                    ahead.append((work, max(0, cached)))
+                    picked.append(req)
+                scanned += 1
+            if passed and picked:
+                # Admission stops at the first request it cannot fit, so the
+                # ones with room reserved go first for this pass.
+                order = picked + passed + list(waiting_queue)[scanned:]
+                if isinstance(waiting_queue, list):
+                    waiting_queue[:] = order
+                else:
+                    waiting_queue.reorder(order)
+                if (note := tb.note_bypass(len(passed))) is not None:
+                    logger.info(note)
+        limit = (budget - reserved) // page_size * page_size if reserved else None
+        if not tb.ms:
+            return limit
+        cap = budget if limit is None else limit
+        cut = tb.choose(ahead, left, chunked_req.prefix_len, cap, first=True)
+        if cut >= min(left, cap):
+            return limit
+        cut = max(page_size, cut // page_size * page_size)
+        if (note := tb.note_cut(cut)) is not None:
+            logger.info(note)
+        return cut
+
     def chunked_req_limit(
         self,
         chunked_req: Req,
@@ -502,6 +571,15 @@ class SchedulePlanner:
     ) -> Optional[int]:
         """Cap the active prefill chunk to reserve tokens for waiting requests
         that rank ahead of it under shortest-prefill-first or UniBoost."""
+        if (
+            self.time_budget is not None
+            and budget >= 2 * page_size
+            and chunked_req.bidir_prefix_len < 0
+            and not self.tree_cache.supports_mamba()
+        ):
+            return self._timed_chunk_limit(
+                chunked_req, waiting_queue, budget, page_size, processed_tokens
+            )
         if not self.ranker.ranks_by_prefill_work or budget < 2 * page_size:
             return None
         remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len

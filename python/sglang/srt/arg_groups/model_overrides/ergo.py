@@ -8,10 +8,18 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
 )
 from sglang.srt.configs.quant_utils import get_quantization_config
+from sglang.srt.environ import envs
 from sglang.srt.hf_transformers.tokenizer import get_tokenizer
 from sglang.srt.runtime_context import get_platform
 
-register_dspark_dp_a2a_backends("ErgoForCausalLM", ("none", "deepep_v2"))
+register_dspark_dp_a2a_backends(
+    "ErgoForCausalLM",
+    (
+        ("none", "deepep_v2", "megamoe")
+        if envs.SGLANG_OPT_ERGO_MEGA_MOE_DP.get()
+        else ("none", "deepep_v2")
+    ),
+)
 
 
 @_register_for("ErgoForCausalLM")
@@ -62,6 +70,20 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
         if quant != "mxfp4":
             msg = "Ergo with --moe-a2a-backend megamoe requires mxfp4 experts"
             raise ValueError(f"{msg}; got {quant!r}.")
+        if cfg.attn_dp_size > 1 and envs.SGLANG_OPT_ERGO_MEGA_MOE_DP.get():
+            if envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get():
+                raise ValueError(
+                    "SGLANG_OPT_ERGO_MEGA_MOE_DP needs the scheduler's per-DP token "
+                    "counts; unset SGLANG_SCHEDULER_SKIP_ALL_GATHER."
+                )
+            if not cfg.enable_dp_lm_head:
+                raise ValueError(
+                    "SGLANG_OPT_ERGO_MEGA_MOE_DP requires --enable-dp-lm-head."
+                )
+            if cfg.attn_cp_size > 1:
+                raise ValueError(
+                    "SGLANG_OPT_ERGO_MEGA_MOE_DP does not support context parallelism."
+                )
     if cfg.ep_size > 1:
         # An explicit --moe-a2a-backend none keeps all-reduce EP: every rank holds
         # all tokens and one attention-TP all-reduce sums the ranks' partials.

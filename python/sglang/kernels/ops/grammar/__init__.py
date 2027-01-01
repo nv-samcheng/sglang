@@ -11,6 +11,7 @@ from sglang.kernels.spec import KernelBackend, KernelSpec
 # (module, public_fn) migrated from constrained/triton_ops.
 _TRITON_KERNELS = [
     ("bitmask_ops", "apply_token_bitmask_inplace_triton"),
+    ("ergo_verify_mask", "apply_sparse_mask"),
     ("token_filter_ops", "set_token_filter_triton"),
     ("trie_mask", "materialize_sparse_mask"),
     ("trie_mask", "mask_sparse_prefix_logits"),

@@ -748,6 +748,27 @@ assert any(e.name == 'msa' for e in entry_points(group='sglang.srt.plugins')), '
         fi; \
     fi
 
+# Ergo requires the ReLU2 MegaMoE ABI in both the C++ extension and the JIT headers.
+RUN set -eux; \
+    apt-get update && apt-get install -y --no-install-recommends libdw-dev && rm -rf /var/lib/apt/lists/*; \
+    git init /tmp/dgsrc; \
+    git -C /tmp/dgsrc remote add origin https://github.com/sgl-project/DeepGEMM.git; \
+    git -C /tmp/dgsrc fetch --depth 1 origin d66c3ada7739c496c23638f93e0b3b3ec761adf0; \
+    git -C /tmp/dgsrc checkout --detach FETCH_HEAD
+COPY docker/ergo/deepgemm/dg-0.2.9/src/ /tmp/dgsrc/
+COPY docker/ergo/deepgemm/dg-0.2.9/SHA256SUMS /tmp/ergo-deepgemm.sha256
+RUN --mount=type=cache,target=/root/.cache/pip \
+    set -eux; \
+    (cd /tmp/dgsrc && sha256sum -c /tmp/ergo-deepgemm.sha256); \
+    cd /tmp/dgsrc && CUDA_HOME=/usr/local/cuda bash build_sgl_deep_gemm.sh; \
+    python3 -m pip install --no-deps --target /dg /tmp/dgsrc/dist/sgl_deep_gemm-*.whl; \
+    test -f /dg/deep_gemm/_C.so; \
+    grep -q relu2 /dg/deep_gemm/mega/__init__.py; \
+    git -C /tmp/dgsrc rev-parse HEAD > /dg/ERGO_DEEPGEMM; \
+    cat /tmp/ergo-deepgemm.sha256 >> /dg/ERGO_DEEPGEMM; \
+    cd / && rm -rf /tmp/dgsrc /tmp/ergo-deepgemm.sha256
+ENV PYTHONPATH=/dg
+
 # Set workspace directory
 WORKDIR /sgl-workspace/sglang
 

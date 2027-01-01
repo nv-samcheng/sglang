@@ -50,6 +50,7 @@ def _jit_mega_moe_pre_dispatch_module(
     write_shared_sf: bool,
     copy_topk: bool = True,
     mask_padding: bool = False,
+    owner_slots: bool = False,
 ):
     args = make_cpp_args(
         quant_group_size,
@@ -59,8 +60,13 @@ def _jit_mega_moe_pre_dispatch_module(
         mask_padding,
     )
     return load_jit(
-        make_name("mega_moe_pre_dispatch"),
+        make_name(
+            "mega_moe_pre_dispatch_ep8_owner"
+            if owner_slots
+            else "mega_moe_pre_dispatch"
+        ),
         *args,
+        extra_cuda_cflags=["-DSGLANG_ERGO_EP8_OWNER_SLOTS=1"] if owner_slots else None,
         cuda_files=["deepseek_v4/mega_moe_pre_dispatch.cuh"],
         cuda_wrappers=[("run", f"MegaMoEPreDispatchKernel<{args}>::run")],
     )
@@ -161,7 +167,10 @@ def mega_moe_pre_dispatch(
     copy_topk: bool = True,
     topk_weight_scale: float = 1.0,
     num_token_non_padded: Optional[torch.Tensor] = None,
+    phys_ids: Optional[torch.Tensor] = None,
 ) -> None:
+    """``phys_ids``: an optional int32 [num_experts] table; each valid route id
+    ``e >= 0`` is written as ``phys_ids[e]`` (an expert layout with replica slots)."""
     if x.shape[0] == 0 and x.stride(0) != x.shape[1]:
         x = x.new_empty(x.shape)
     # shared_block_m must match the consuming MoE's paged scale layout
@@ -170,6 +179,7 @@ def mega_moe_pre_dispatch(
         shared_x_sf is not None,
         copy_topk,
         num_token_non_padded is not None,
+        *((True,) if phys_ids is not None else ()),
     )
     module.run(
         x,
@@ -183,6 +193,7 @@ def mega_moe_pre_dispatch(
         shared_block_m,
         topk_weight_scale,
         num_token_non_padded,
+        *((phys_ids,) if phys_ids is not None else ()),
     )
 
 

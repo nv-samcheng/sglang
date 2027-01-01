@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional, Protocol, Tuple
 
 import torch
 
@@ -28,6 +28,7 @@ from sglang.srt.constrained.base_grammar_backend import (
     GrammarMask,
     GrammarRow,
 )
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from sglang.srt.sampling.host_verify_tree import HostVerifyTree
@@ -229,19 +230,45 @@ def _generate_token_bitmask(
     return allocate_token_bitmask, grammar
 
 
+def _sparse_mask_on() -> bool:
+    if not envs.SGLANG_OPT_ERGO_OWNER_TAIL.get():
+        return False
+    from sglang.srt.speculative.dspark_components.ergo_owner_tail import CFG
+
+    return bool(CFG.mask)
+
+
+class VerifyMask(Protocol):
+    def apply(self, logits: torch.Tensor) -> None: ...
+
+
 def build_verify_grammar_mask(
     *,
     grammars: List[Optional[BaseGrammarObject]],
     tree: HostVerifyTree,
     vocab_size: int,
     device,
-) -> Optional[GrammarMask]:
+    is_block: bool = False,
+) -> Optional[VerifyMask]:
     """Call after the target verify launch: the host work overlaps that forward.
     Under overlap, call it after the sampling barrier, which advances the FSM.
     """
+    host = tree.resolve()
+    if (
+        is_block
+        and _sparse_mask_on()
+        and torch.device(device).type == "cuda"
+        and torch.version.hip is None
+    ):
+        from sglang.srt.sampling.ergo_verify_mask import try_sparse_mask
+
+        sparse = try_sparse_mask(grammars, host[2], vocab_size, device)
+        if sparse is not None:
+            return sparse
+
     vocab_mask, grammar = _generate_token_bitmask(
         grammars,
-        *tree.resolve(),
+        *host,
         vocab_size,
     )
     if vocab_mask is None:

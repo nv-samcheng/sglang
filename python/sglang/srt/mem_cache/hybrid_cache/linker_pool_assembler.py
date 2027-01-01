@@ -688,6 +688,60 @@ def _mamba_device_pool_entry(
     )
 
 
+def _build_swa_device_pool_group(
+    kvcache: Any, params: Any, page_size: int
+) -> DevicePoolGroup:
+    """FULL + SWA group over plain per-layer MHA pools. Window transfers already
+    carry SWA-pool indices, so both sub-pools are addressed directly."""
+    from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
+        _swa_layer_mappings,
+    )
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+    sub_pools = (
+        (kvcache.full_kv_pool, kvcache.swa_kv_pool)
+        if type(kvcache) is SWAKVPool
+        else ()
+    )
+    if (
+        not sub_pools
+        or kvcache.swa_uses_full_indices
+        or any(
+            type(pool) is not MHATokenToKVPool
+            or pool.kv_cache_layout != "nhd"
+            or pool.page_size != page_size
+            or not pool.layer_num
+            for pool in sub_pools
+        )
+    ):
+        raise ValueError(
+            "The direct external linker supports FULL + SWA models only with "
+            "plain NHD MHA sub-pools whose page size matches the tree."
+        )
+    drafts = tuple(params.sidecar_draft_device_pools)
+    if params.mtp_draft_device_pools or any(
+        type(draft) is not MHATokenToKVPool
+        or draft.follows_target_swa_ids
+        or draft.kv_cache_layout != "nhd"
+        for draft in drafts
+    ):
+        raise ValueError(
+            "The direct external linker supports FULL + SWA models only with a "
+            "plain MHA draft that follows the target's full-attention indices."
+        )
+    full_mapping, swa_mapping = _swa_layer_mappings(kvcache)
+    num_layers = 1 + max(*full_mapping, *swa_mapping)
+    entries = [
+        _mha_device_pool_entry(PoolName.KV, sub_pools[0], full_mapping, page_size),
+        _mha_device_pool_entry(PoolName.SWA, sub_pools[1], swa_mapping, page_size),
+        # A separate DRAFT entry gives the draft pool its own layer wait hook.
+        *_sidecar_draft_entries(params, page_size, num_layers),
+    ]
+    # Not rank_replicated: the KV heads are TP-sharded.
+    return DevicePoolGroup(entries, num_layers, page_size, restores_sidecar_drafts=True)
+
+
 def _build_mamba_swa_device_pool_group(
     kvcache: Any, params: Any, page_size: int
 ) -> DevicePoolGroup:
