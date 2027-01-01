@@ -331,12 +331,14 @@ class NVLinkVocabGather(VocabGather):
 
     def gather_deferred(self, local: torch.Tensor) -> torch.Tensor:
         """The full gather a captured graph deferred (SGLANG_OPT_ERGO_OWNER_TAIL),
-        with the lifetime the in-graph result would have had."""
-        if (
-            self.cols_graph_alias
-            and local.nbytes > self.slot_bytes
-            and self.cols_fits(local)
-        ):
+        with the lifetime the in-graph result would have had.
+
+        Only graphs whose padded rows exceed the push slot defer, so the in-graph
+        gather is always the column gather, a plain copy. ``local`` holds the live
+        rows only; when those fit the push slot (one or two requests in a graph
+        padded for another attention-DP group) the push gather would turn +0 into
+        -0, so they take the column gather too."""
+        if self.cols_fits(local):
             from sglang.kernels.ops.communication import nvlink_comm
 
             nvlink_comm.all_gather_cols(
@@ -346,7 +348,8 @@ class NVLinkVocabGather(VocabGather):
                 num_blocks=_COLS_BLOCKS,
                 num_unroll=_COLS_UNROLL,
             )
-            return self.cols_out[: local.shape[0]]
+            full = self.cols_out[: local.shape[0]]
+            return full if self.cols_graph_alias else full.clone()
         return self(local)
 
     def _cols(self, local: torch.Tensor) -> torch.Tensor:
