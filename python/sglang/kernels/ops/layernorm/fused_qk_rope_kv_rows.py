@@ -246,7 +246,9 @@ def fused_qk_rope_kv_rows(
         num_tokens,
         k_cache.stride(0),
         v_cache.stride(0),
-        min(k_cache.shape[0], v_cache.shape[0]),
+        # None specializes away with live_tokens on unmasked launches. Keep
+        # the original VERIFY parameter list, including its final stride.
+        None if live_tokens is None else min(k_cache.shape[0], v_cache.shape[0]),
         eps=eps,
         QH=num_q_heads,
         TOK=rows,
