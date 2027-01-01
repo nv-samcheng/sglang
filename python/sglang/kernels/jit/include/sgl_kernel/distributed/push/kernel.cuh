@@ -120,13 +120,12 @@ AR_PUSH void fused_all_reduce_2shot(const __grid_constant__ PushParams<kWorldSiz
   if constexpr (kTriggerAfterPush) PDLTriggerSecondary<kUsePDL>();
   const auto epilogue = EpilogueT{p.epilogue, row, col, vid};
 
-  // owner: every rank's partial, summed in rank order and rounded to bf16, returned to the other ranks with the -0
-  // remap they receive, so every rank runs the epilogue on the same bits; others: the owner's sum
+  // Every rank applies the epilogue to the same rank-ordered sum, rounded once to bf16.
+  // Only the wire copy is encoded and the remote ranks decode it before use.
   const auto poll = PollPort<bf16_t, kWorldSize>{p.ws.workspaces[p.rank] + epoch.slot_offset(), p.ws.slot_bytes};
   VecStorage<bf16_t> x;
   if (is_owner) {
     x = poll.wait_reduce(vid);
-    VecLamport<bf16_t>::clear_pos_zero(x.data());
 #pragma unroll
     for (uint32_t i = 1; i < kWorldSize; ++i) {  // rank-rotated order: measured faster than 0..W-1 on GB300 at 4 ranks
       port.store((p.rank + i) % kWorldSize, vid, x);

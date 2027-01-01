@@ -41,7 +41,6 @@ from sglang.srt.managers.mm_utils import (
     unwrap_shm_features,
 )
 from sglang.srt.managers.req_types import MultimodalInputs, MultimodalProcessorOutput
-from sglang.srt.managers.schedule_policies import tail_budget_gate as _tail_gate
 from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
     ShmTagExchange,
     get_shm_exchange,
@@ -260,8 +259,6 @@ class SchedulerRequestReceiver:
         else:
             if recv_reqs is not None:
                 recv_reqs = [*recv_reqs, *local_reqs]
-            if _tail_gate.CLOCK is not None:
-                return _broadcast_with_clock(recv_reqs, _tail_gate.CLOCK)
             if get_parallel().tp_size != 1:
                 tp_group = get_parallel().tp_group
                 exchange = get_shm_exchange(
@@ -431,37 +428,6 @@ def _broadcast_via_exchange(
         torch.distributed.broadcast(
             data, src=tp_group.ranks[0], group=tp_group.cpu_group
         )
-        return recv_reqs
-    data = torch.empty(size, dtype=torch.uint8)
-    torch.distributed.broadcast(data, src=tp_group.ranks[0], group=tp_group.cpu_group)
-    return pickle.loads(data.numpy().tobytes())
-
-
-def _broadcast_with_clock(recv_reqs: Optional[List], clock) -> List:
-    """The request broadcast, carrying rank 0's clock beside the payload size."""
-    tp_group = get_parallel().tp_group
-    if get_parallel().tp_size == 1:
-        clock.ms = clock.read_ms()
-        return recv_reqs
-    is_src = tp_group.rank == tp_group.ranks[0]
-    payload = pickle.dumps(recv_reqs) if is_src and recv_reqs else b""
-    head = [len(payload), clock.read_ms() if is_src else 0]
-    exchange = get_shm_exchange(
-        group=tp_group.cpu_group,
-        kind="recv",
-        multihost=envs.SGLANG_OPT_SCHEDULER_SHM_SYNC_MULTIHOST.get(),
-    )
-    if exchange is not None:
-        size, clock.ms = exchange.allgather(head)[0]
-    else:
-        buf = torch.tensor(head, dtype=torch.long)
-        torch.distributed.broadcast(buf, src=tp_group.ranks[0], group=tp_group.cpu_group)
-        size, clock.ms = buf.tolist()
-    if size == 0:
-        return recv_reqs if is_src else []
-    if is_src:
-        data = torch.frombuffer(bytearray(payload), dtype=torch.uint8)
-        torch.distributed.broadcast(data, src=tp_group.ranks[0], group=tp_group.cpu_group)
         return recv_reqs
     data = torch.empty(size, dtype=torch.uint8)
     torch.distributed.broadcast(data, src=tp_group.ranks[0], group=tp_group.cpu_group)

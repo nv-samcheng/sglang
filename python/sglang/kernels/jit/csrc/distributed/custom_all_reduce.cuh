@@ -180,7 +180,7 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
   for (auto vid = global_tid; vid < num_vecs; vid += num_threads) {
     vec_t vec;
     vec.load(params.input, vid);
-    Lamport::clear_pos_zero(vec.data());
+    Lamport::encode_payload(vec.data());
 #pragma unroll
     for (uint32_t i = 0; i < kWorldSize; ++i) {
       ptx::st_relaxed_16B(vec, push_ptrs[i], vid);
@@ -206,7 +206,7 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
       }
 #pragma unroll
       for (uint32_t i = 0; i < kWorldSize; ++i) {
-        has_zero |= Lamport::has_pos_zero(vec[i].data());
+        has_zero |= Lamport::poll_payload(vec[i].data());
       }
       if (!has_zero) break;
     } while (true);
@@ -263,7 +263,7 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllR
     for (auto j = group_tid; j < peer_len; j += group_stride) {
       vec_t vec;
       vec.load(params.input, peer * chunk_vecs + j);
-      Lamport::clear_pos_zero(vec.data());
+      Lamport::encode_payload(vec.data());
       ptx::st_relaxed_16B(vec, push_ptr, j);
     }
   }
@@ -292,7 +292,7 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllR
       }
 #pragma unroll
       for (uint32_t i = 0; i < kWorldSize; ++i) {
-        has_zero |= ((i != r) & Lamport::has_pos_zero(vec[i].data()));
+        has_zero |= ((i != r) && Lamport::poll_payload(vec[i].data()));
       }
       if (!has_zero) break;
     } while (true);
@@ -301,11 +301,12 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllR
       if (i == r) vec[i] = local_vec;
     }
     auto out_vec = reduce_vec(vec);
-    // remap before the local store too, so every rank holds identical bits
-    Lamport::clear_pos_zero(out_vec.data());
+    // Encode only the wire copy. Remote ranks decode before writing their output.
+    auto wire = out_vec;
+    Lamport::encode_payload(wire.data());
 #pragma unroll
     for (uint32_t i = 0; i < kWorldSize; ++i) {
-      if (i != r) ptx::st_relaxed_16B(out_vec, epoch.slot_ptr(/*dst=*/i, /*src=*/r), chunk_vecs + j);
+      if (i != r) ptx::st_relaxed_16B(wire, epoch.slot_ptr(/*dst=*/i, /*src=*/r), chunk_vecs + j);
     }
     out_vec.store(params.output, vid);
 #pragma unroll
@@ -321,7 +322,7 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllR
       vec_t vec;
       do {
         ptx::ld_relaxed_16B(vec, poll_ptr, chunk_vecs + j);
-      } while (Lamport::has_pos_zero(vec.data()));
+      } while (Lamport::poll_payload(vec.data()));
       vec.store(params.output, peer * chunk_vecs + j);
       ptx::st_global_16B(pos_zero_vec, poll_ptr, chunk_vecs + j);
     }

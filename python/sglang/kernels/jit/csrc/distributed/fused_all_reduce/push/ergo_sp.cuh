@@ -15,6 +15,7 @@
 // consumer).
 #pragma once
 #include <sgl_kernel/activation.cuh>
+
 #include <sgl_kernel/distributed/push/split.cuh>
 
 #include "ergo_norm.cuh"
@@ -99,7 +100,7 @@ SGL_DEVICE void load_or_zero(Vec& v, const bf16_t* src, uint32_t i, uint32_t lim
 }
 
 SGL_DEVICE void push_one(void* slot, uint32_t vid, Vec v) {
-  Marker::clear_pos_zero(v.data());
+  Marker::encode_payload(v.data());
   ptx::st_relaxed_16B(v, slot, vid);
 }
 
@@ -115,9 +116,11 @@ SGL_DEVICE Vec reduce_group(const Params& p, uint32_t phase, uint32_t vid) {
   do {
     pending = false;
 #pragma unroll
-    for (uint32_t i = 0; i < gin; ++i) ptx::ld_relaxed_16B(v[i], slot(i), vid);
+    for (uint32_t i = 0; i < gin; ++i)
+      ptx::ld_relaxed_16B(v[i], slot(i), vid);
 #pragma unroll
-    for (uint32_t i = 0; i < gin; ++i) pending |= Marker::has_pos_zero(v[i].data());
+    for (uint32_t i = 0; i < gin; ++i)
+      pending |= Marker::poll_payload(v[i].data());
   } while (pending);
   Vec out, zero;
   Marker::fill_pos_zero(zero.data());
@@ -132,7 +135,8 @@ SGL_DEVICE Vec reduce_group(const Params& p, uint32_t phase, uint32_t vid) {
     out[j] = cast<packed_t<bf16_t>>(acc);
   }
 #pragma unroll
-  for (uint32_t i = 0; i < gin; ++i) ptx::st_global_16B(zero, slot(i), vid);
+  for (uint32_t i = 0; i < gin; ++i)
+    ptx::st_global_16B(zero, slot(i), vid);
   return out;
 }
 
@@ -169,8 +173,7 @@ SGL_DEVICE void exit_barrier(const Gather& g, uint32_t rank, uint32_t n) {
 }
 
 template <uint32_t kC, uint32_t kSrc, bool kMoe>
-__global__ __cluster_dims__(1, kC, 1) __launch_bounds__(kRowVecs / kC) void boundary(
-    const __grid_constant__ Params p) {
+__global__ __cluster_dims__(1, kC, 1) __launch_bounds__(kRowVecs / kC) void boundary(const __grid_constant__ Params p) {
   constexpr uint32_t kThreads = kRowVecs / kC;
   __shared__ ClusterRowSum<kC, kThreads / 32, kMoe ? 3 : 2> smem;
   smem.init();
@@ -209,7 +212,8 @@ __global__ __cluster_dims__(1, kC, 1) __launch_bounds__(kRowVecs / kC) void boun
         const uint32_t d = base + ((me + 1 + i) & (p.gin - 1));
         uint8_t* dst = nullptr;
 #pragma unroll
-        for (uint32_t k = 0; k < kW; ++k) dst = k == d ? p.ws.workspaces[k] : dst;
+        for (uint32_t k = 0; k < kW; ++k)
+          dst = k == d ? p.ws.workspaces[k] : dst;
         push_one(dst + mine, vid, v[i]);
       }
     }
@@ -226,9 +230,12 @@ __global__ __cluster_dims__(1, kC, 1) __launch_bounds__(kRowVecs / kC) void boun
     x.load(assume_global(p.src), vid);
   } else {
     const uint32_t phase = epoch.slot_offset();
-    if (p.gin == 8) x = reduce_group<8>(p, phase, vid);
-    else if (p.gin == 4) x = reduce_group<4>(p, phase, vid);
-    else x = reduce_group<2>(p, phase, vid);
+    if (p.gin == 8)
+      x = reduce_group<8>(p, phase, vid);
+    else if (p.gin == 4)
+      x = reduce_group<4>(p, phase, vid);
+    else
+      x = reduce_group<2>(p, phase, vid);
   }
   smem.wait_peers();
 
@@ -238,7 +245,8 @@ __global__ __cluster_dims__(1, kC, 1) __launch_bounds__(kRowVecs / kC) void boun
     // `src` is the shared row already reduced and normalized by `prenorm`.
     const auto rt = ergo::F8::from_bf16(routed);
 #pragma unroll
-    for (uint32_t i = 0; i < 8; ++i) branch.v[i] = float(bf16_t(__fadd_rn(rt.v[i], branch.v[i])));
+    for (uint32_t i = 0; i < 8; ++i)
+      branch.v[i] = float(bf16_t(__fadd_rn(rt.v[i], branch.v[i])));
   } else if constexpr (kMoe) {
     const float ssum = smem.sum(branch.square_sum(), 0);
     const float rms = ergo::sqrt_approx(__fadd_rn(ergo::div_full(ssum, float(kH)), p.b.eps));
@@ -290,9 +298,11 @@ __global__ __launch_bounds__(kThreads) void send_chunks(const __grid_constant__ 
   for (; i + (kU - 1) * stride < p.chunk; i += kU * stride) {
     Vec v[kU];
 #pragma unroll
-    for (uint32_t u = 0; u < kU; ++u) load_or_zero(v[u], src, first + i + u * stride, p.src_vecs);
+    for (uint32_t u = 0; u < kU; ++u)
+      load_or_zero(v[u], src, first + i + u * stride, p.src_vecs);
 #pragma unroll
-    for (uint32_t u = 0; u < kU; ++u) push_one(dst, i + u * stride, v[u]);
+    for (uint32_t u = 0; u < kU; ++u)
+      push_one(dst, i + u * stride, v[u]);
   }
   for (; i < p.chunk; i += stride) {
     Vec v;
@@ -343,18 +353,21 @@ __global__ __launch_bounds__(1024) void prenorm(const __grid_constant__ PreArgs 
     if constexpr (gin == 1) {
       x = self;
     } else {
-      Marker::clear_pos_zero(self.data());
+      Marker::encode_payload(self.data());
       Vec v[gin];
       bool pending;
       do {
         pending = false;
 #pragma unroll
         for (uint32_t i = 0; i < gin; ++i) {
-          if (i == me) v[i] = self;
-          else ptx::ld_relaxed_16B(v[i], round + (base + i) * p.ws.slot_bytes, vid);
+          if (i == me)
+            v[i] = self;
+          else
+            ptx::ld_relaxed_16B(v[i], round + (base + i) * p.ws.slot_bytes, vid);
         }
 #pragma unroll
-        for (uint32_t i = 0; i < gin; ++i) pending |= Marker::has_pos_zero(v[i].data());
+        for (uint32_t i = 0; i < gin; ++i)
+          pending |= Marker::poll_payload(v[i].data());
       } while (pending);
 #pragma unroll
       for (uint32_t j = 0; j < kVecPairs<bf16_t>; ++j) {
@@ -378,7 +391,8 @@ __global__ __launch_bounds__(1024) void prenorm(const __grid_constant__ PreArgs 
     s = warp::reduce_sum(part[threadIdx.x % 32]);
     const float rms = ergo::sqrt_approx(__fadd_rn(ergo::div_full(s, float(kH)), p.eps));
 #pragma unroll
-    for (uint32_t i = 0; i < 8; ++i) f.v[i] = __fmul_rn(ergo::div_full(f.v[i], rms), sw.v[i]);
+    for (uint32_t i = 0; i < 8; ++i)
+      f.v[i] = __fmul_rn(ergo::div_full(f.v[i], rms), sw.v[i]);
     f.to_bf16().store(p.out, vid);
   }
   if constexpr (gin > 1) {
@@ -444,8 +458,15 @@ inline PushWorkSpace<kW> workspace(const PushPlaneObj& plane, int64_t rows) {
   return plane.get_workspace<kW>(rows * kH * 2);
 }
 
-inline Gather gather(CommunicatorRef comm, TensorView arrive, int64_t group, int64_t offset, int64_t bytes,
-                     int64_t sem_idx, int64_t nsem, bool barrier) {
+inline Gather gather(
+    CommunicatorRef comm,
+    TensorView arrive,
+    int64_t group,
+    int64_t offset,
+    int64_t bytes,
+    int64_t sem_idx,
+    int64_t nsem,
+    bool barrier) {
   check_group(group);
   Gather g{};
   g.group = group;
@@ -470,16 +491,20 @@ void launch(const Params& p, int64_t source, DLDevice dev) {
   const dim3 grid(p.rows, kC);
   auto l = LaunchKernel(grid, kRowVecs / kC, dev);
   l.enable_pdl(true);
-  if (source == kInline) l(boundary<kC, kInline, kMoe>, p);
-  else if (source == kPushed) l(boundary<kC, kPushed, kMoe>, p);
-  else if (source == kLocal) l(boundary<kC, kLocal, kMoe>, p);
-  else if constexpr (kMoe) l(boundary<kC, kPre, true>, p);
+  if (source == kInline)
+    l(boundary<kC, kInline, kMoe>, p);
+  else if (source == kPushed)
+    l(boundary<kC, kPushed, kMoe>, p);
+  else if (source == kLocal)
+    l(boundary<kC, kLocal, kMoe>, p);
+  else if constexpr (kMoe)
+    l(boundary<kC, kPre, true>, p);
 }
 }  // namespace sp_detail
 
 // `rows`: R, the rows of one rank. `partial` holds at most gin * R rows.
-inline void ergo_sp_push(CommunicatorRef comm, TensorView partial, int64_t gin, int64_t rows, int64_t ctas,
-                         int64_t delay_ns) {
+inline void
+ergo_sp_push(CommunicatorRef comm, TensorView partial, int64_t gin, int64_t rows, int64_t ctas, int64_t delay_ns) {
   using namespace sp_detail;
   check_group(gin);
   CallShape shape;
@@ -487,8 +512,14 @@ inline void ergo_sp_push(CommunicatorRef comm, TensorView partial, int64_t gin, 
   const int64_t n = shape.get_num_tokens();
   CHECK_HOST(gin > 1 && rows > 0 && n <= gin * rows && ctas >= 1);
   const auto& plane = comm.get()->get_push_obj();
-  PushArgs a{get_pointer<const bf16_t>(partial), workspace(plane, rows), plane.rank, uint32_t(gin),
-             uint32_t(rows * kRowVecs), uint32_t(n * kRowVecs), uint32_t(delay_ns)};
+  PushArgs a{
+      get_pointer<const bf16_t>(partial),
+      workspace(plane, rows),
+      plane.rank,
+      uint32_t(gin),
+      uint32_t(rows * kRowVecs),
+      uint32_t(n * kRowVecs),
+      uint32_t(delay_ns)};
   auto l = LaunchKernel(dim3(ctas), 1024, shape.get_device());
   if (ctas == 2) l.enable_cluster(dim3(2, 1, 1));
   l(send_chunks<1024>, a);
@@ -498,17 +529,36 @@ inline void ergo_sp_push(CommunicatorRef comm, TensorView partial, int64_t gin, 
 // aux_stride > 0 also stores bf16(residual_out) into column `aux_idx` of the packed [8 * R, aux_stride * H] output at
 // `aux_offset`. The caller closes that with a later barrier.
 inline void ergo_sp_boundary(
-    CommunicatorRef comm, int64_t source, int64_t gin, int64_t cluster, Optional<TensorView> src,
-    Optional<TensorView> routed, Optional<TensorView> sw, TensorView residual, TensorView bw, TensorView bc,
-    TensorView rc, TensorView nw, TensorView residual_out, Optional<TensorView> next_input, float eps,
-    TensorView arrive, int64_t gout, int64_t offset, int64_t barrier, int64_t flags, int64_t aux_offset,
-    int64_t aux_idx, int64_t aux_stride) {
+    CommunicatorRef comm,
+    int64_t source,
+    int64_t gin,
+    int64_t cluster,
+    Optional<TensorView> src,
+    Optional<TensorView> routed,
+    Optional<TensorView> sw,
+    TensorView residual,
+    TensorView bw,
+    TensorView bc,
+    TensorView rc,
+    TensorView nw,
+    TensorView residual_out,
+    Optional<TensorView> next_input,
+    float eps,
+    TensorView arrive,
+    int64_t gout,
+    int64_t offset,
+    int64_t barrier,
+    int64_t flags,
+    int64_t aux_offset,
+    int64_t aux_idx,
+    int64_t aux_stride) {
   using namespace sp_detail;
   check_group(gin);
   CallShape shape;
   ergo_detail::verify_f32_rows(shape, residual, kH);
   ergo_detail::verify_f32_rows(shape, residual_out, kH);
-  for (auto w : {bw, bc, rc, nw}) ergo_detail::verify_f32_weight(shape, w, kH);
+  for (auto w : {bw, bc, rc, nw})
+    ergo_detail::verify_f32_weight(shape, w, kH);
   if (next_input.has_value()) shape.verify_tensor(next_input.value(), kH);
   const int64_t rows = shape.get_num_tokens();
   const auto& plane = comm.get()->get_push_obj();
@@ -563,13 +613,26 @@ inline void ergo_sp_boundary(
   p.rows = rows;
   const auto dev = shape.get_device();
   switch (cluster * 2 + (moe ? 1 : 0)) {
-    case 4: launch<2, false>(p, source, dev); break;
-    case 5: launch<2, true>(p, source, dev); break;
-    case 8: launch<4, false>(p, source, dev); break;
-    case 9: launch<4, true>(p, source, dev); break;
-    case 16: launch<8, false>(p, source, dev); break;
-    case 17: launch<8, true>(p, source, dev); break;
-    default: CHECK_HOST(false) << "bad cluster " << cluster;
+    case 4:
+      launch<2, false>(p, source, dev);
+      break;
+    case 5:
+      launch<2, true>(p, source, dev);
+      break;
+    case 8:
+      launch<4, false>(p, source, dev);
+      break;
+    case 9:
+      launch<4, true>(p, source, dev);
+      break;
+    case 16:
+      launch<8, false>(p, source, dev);
+      break;
+    case 17:
+      launch<8, true>(p, source, dev);
+      break;
+    default:
+      CHECK_HOST(false) << "bad cluster " << cluster;
   }
   if (gout > 1 && barrier == 2) {
     CopyArgs a{nullptr, p.g, p.rank, 0};
@@ -577,14 +640,17 @@ inline void ergo_sp_boundary(
   }
 }
 
-inline void ergo_sp_gather(CommunicatorRef comm, TensorView src, TensorView arrive, int64_t group, int64_t offset,
-                           int64_t ctas) {
+inline void
+ergo_sp_gather(CommunicatorRef comm, TensorView src, TensorView arrive, int64_t group, int64_t offset, int64_t ctas) {
   using namespace sp_detail;
   check_group(group);
   CHECK_HOST(group > 1 && src.IsContiguous() && src.numel() % 8 == 0 && src.dtype().bits == 16);
   const int64_t bytes = src.numel() * 2;
-  CopyArgs a{get_pointer<const bf16_t>(src), gather(comm, arrive, group, offset, bytes * group, 8, ctas, true),
-             comm.get()->get_rank(), uint32_t(bytes / 16)};
+  CopyArgs a{
+      get_pointer<const bf16_t>(src),
+      gather(comm, arrive, group, offset, bytes * group, 8, ctas, true),
+      comm.get()->get_rank(),
+      uint32_t(bytes / 16)};
   LaunchKernel(dim3(ctas), 512, src.device()).enable_pdl(true)(gather_copy, a);
 }
 
@@ -594,8 +660,8 @@ inline void ergo_sp_fence(CommunicatorRef comm, TensorView arrive, int64_t group
   LaunchKernel(dim3(1), 32, arrive.device()).enable_pdl(true)(fence_only, a);
 }
 
-inline void ergo_sp_prenorm(CommunicatorRef comm, TensorView src, int64_t gin, TensorView sw, TensorView out,
-                            float eps, int64_t ctas) {
+inline void ergo_sp_prenorm(
+    CommunicatorRef comm, TensorView src, int64_t gin, TensorView sw, TensorView out, float eps, int64_t ctas) {
   using namespace sp_detail;
   check_group(gin);
   CallShape shape, part;
@@ -605,24 +671,39 @@ inline void ergo_sp_prenorm(CommunicatorRef comm, TensorView src, int64_t gin, T
   const int64_t rows = shape.get_num_tokens();
   CHECK_HOST(part.get_num_tokens() <= gin * rows && ctas >= 1);
   const auto& plane = comm.get()->get_push_obj();
-  PreArgs a{get_pointer<const bf16_t>(src), get_pointer<const float>(sw), get_pointer<bf16_t>(out),
-            workspace(plane, rows), plane.rank, uint32_t(rows), uint32_t(part.get_num_tokens() * kRowVecs), eps};
+  PreArgs a{
+      get_pointer<const bf16_t>(src),
+      get_pointer<const float>(sw),
+      get_pointer<bf16_t>(out),
+      workspace(plane, rows),
+      plane.rank,
+      uint32_t(rows),
+      uint32_t(part.get_num_tokens() * kRowVecs),
+      eps};
   auto l = LaunchKernel(dim3(ctas < rows ? ctas : rows), 1024, shape.get_device());
   switch (gin) {
-    case 8: l(prenorm<8>, a); break;
-    case 4: l(prenorm<4>, a); break;
-    case 2: l(prenorm<2>, a); break;
-    default: l(prenorm<1>, a);
+    case 8:
+      l(prenorm<8>, a);
+      break;
+    case 4:
+      l(prenorm<4>, a);
+      break;
+    case 2:
+      l(prenorm<2>, a);
+      break;
+    default:
+      l(prenorm<1>, a);
   }
 }
 
 inline void ergo_sp_relu2(TensorView in, TensorView out, int64_t ctas) {
   using namespace sp_detail;
-  CHECK_HOST(in.IsContiguous() && out.IsContiguous() && in.numel() == out.numel() && in.numel() % 8 == 0 &&
-             in.dtype().bits == 16 && ctas >= 1);
+  CHECK_HOST(
+      in.IsContiguous() && out.IsContiguous() && in.numel() == out.numel() && in.numel() % 8 == 0 &&
+      in.dtype().bits == 16 && ctas >= 1);
   LaunchKernel(dim3(ctas), 512, in.device())
-      .enable_pdl(true)(relu2_narrow, get_pointer<const bf16_t>(in), get_pointer<bf16_t>(out),
-                        uint32_t(in.numel() / 8));
+      .enable_pdl(true)(
+          relu2_narrow, get_pointer<const bf16_t>(in), get_pointer<bf16_t>(out), uint32_t(in.numel() / 8));
 }
 
 }  // namespace sglang::host::distributed::push

@@ -740,10 +740,7 @@ class DSparkDraftMixin:
         the multimem all-gather (no NCCL fallback), then ``hidden_norm``."""
         start, end = self._commit_proj_columns
         matmul = torch.backends.cuda.matmul
-        if (
-            envs.SGLANG_OPT_ERGO_OWNER_TAIL.get()
-            and matmul.allow_bf16_reduced_precision_reduction
-        ):
+        if matmul.allow_bf16_reduced_precision_reduction:
             # The narrower GEMM may take a split-K tactic: keep its partials in FP32.
             matmul.allow_bf16_reduced_precision_reduction = False
             try:

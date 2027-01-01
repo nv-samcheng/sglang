@@ -573,13 +573,9 @@ class Scheduler(
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
     _last_empty_schedule_decision: Optional[Tuple[int, ...]] = None
-    # Opt-in decode pausing; None keeps every running request in each step.
-    decode_pauser = None
     # PP0 linker arrivals of the receive round in progress, awaiting one batched
     # store probe; None outside a round or when not batching.
     _linker_ingress_pending: Optional[list] = None
-    # Opt-in tail-budget admission gate; None keeps stock admission.
-    tail_gate = None
 
     def __init__(
         self,
@@ -880,26 +876,7 @@ class Scheduler(
 
         self.init_internal_state()
 
-        if envs.SGLANG_OPT_TAIL_BUDGET_GATE.get():
-            from sglang.srt.managers.scheduler_components.tail_gate_hook import (
-                maybe_build_tail_gate,
-            )
-
-            self.tail_gate = maybe_build_tail_gate(self)
-
         self.init_rank_consensus_checker()
-
-        if envs.SGLANG_OPT_ERGO_DECODE_PAUSE.get():
-            from sglang.srt.managers.scheduler_components.decode_pauser import (
-                maybe_build_decode_pauser,
-            )
-
-            self.decode_pauser = maybe_build_decode_pauser(self)
-            if self.tail_gate is not None and self.decode_pauser.gates_admission:
-                raise ValueError(
-                    "SGLANG_OPT_TAIL_BUDGET_GATE cannot be combined with a "
-                    "decode pause policy that also gates admission"
-                )
 
         self.is_initializing = False
         self.init_startup_timing_summary()
@@ -1658,11 +1635,7 @@ class Scheduler(
 
     def _should_defer_prefill(self, running_batch: ScheduleBatch) -> bool:
         if self._prefill_decode_interval_remaining == 0:
-            return (
-                self.decode_pauser is not None
-                and self.chunked_req is None
-                and self.decode_pauser.napping(self.waiting_queue, running_batch)
-            )
+            return False
 
         # A small running batch admits prefill every round so it can grow;
         # the interval only protects decode once the batch is large enough.
@@ -1670,14 +1643,7 @@ class Scheduler(
         # idles the GPU between chunks. DP attention keeps the synchronized
         # cadence because peer ranks may still be decoding.
         nothing_decodes = running_batch.is_empty() or running_batch.is_prefill_only
-        running_bs = running_batch.batch_size()
-        pauser = self.decode_pauser
-        if pauser is not None:
-            if pauser.ctl.params.own_interval and self.chunked_req is None:
-                return pauser.napping(self.waiting_queue, running_batch)
-            if pauser.ctl.params.interval_active:
-                running_bs -= pauser.num_paused
-        if running_bs < self.prefill_decode_interval_min_bs or (
+        if running_batch.batch_size() < self.prefill_decode_interval_min_bs or (
             nothing_decodes and not self.require_mlp_sync
         ):
             self._prefill_decode_interval_remaining = 0
@@ -5129,9 +5095,6 @@ class Scheduler(
         if running_batch.batch_size() < running_bs:
             running_batch.batch_is_full = False
 
-        if self.decode_pauser is not None:
-            self.decode_pauser.observe(running_batch, self.waiting_queue)
-
         # Admission gate: block batches during FLIP_MASK -> RECONFIG (stale expert map).
         # Below the merge, else last tick's launched prefill never joins running_batch.
         if self._elastic_scale_down_in_transition():
@@ -5139,13 +5102,7 @@ class Scheduler(
 
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch, staged)
-        elif (
-            self._should_defer_prefill(running_batch)
-            if self.tail_gate is None
-            else self.tail_gate.decide(
-                self, running_batch, self._should_defer_prefill(running_batch)
-            )
-        ):
+        elif self._should_defer_prefill(running_batch):
             new_batch = None
             self._negotiate_prefill_delayer_while_deferring()
         else:
@@ -5169,8 +5126,6 @@ class Scheduler(
         if new_batch is not None:
             # Run prefill first if possible
             ret = new_batch
-            if self.decode_pauser is not None:
-                self.decode_pauser.on_prefill(new_batch)
         else:
             # Run decode (skip for prefill-only batches)
             if not running_batch.is_empty() and not running_batch.is_prefill_only:
@@ -5182,9 +5137,6 @@ class Scheduler(
                 )
             else:
                 ret = None
-
-        if self.tail_gate is not None and new_batch is not None:
-            self.tail_gate.on_prefill(new_batch)
 
         # Handle DP attention and log stats
         ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(
@@ -5572,23 +5524,6 @@ class Scheduler(
             if bounded_active
             else self.waiting_queue
         )
-        if self.tail_gate is not None and self.tail_gate.candidates is not None:
-            candidates = self.tail_gate.live(self.waiting_queue)
-        if (
-            self.decode_pauser is not None
-            and self.decode_pauser.gates_admission
-            and not bounded_active
-            and not chunk_parked
-        ):
-            gated = self.decode_pauser.admission(
-                list(self.waiting_queue),
-                running_batch,
-                self.tree_cache,
-                self.schedule_planner.waiting_queue_prefix_matched(self.waiting_queue),
-                prefilling=0 if resumed_req is None else 1,
-            )
-            if gated is not None:
-                candidates = gated
         batch_has_bidir = any(r.bidir_prefix_len >= 0 for r in adder.can_run_list)
         batch_has_embeds = any(r.input_embeds is not None for r in adder.can_run_list)
         for req in candidates:
@@ -6126,12 +6061,6 @@ class Scheduler(
 
         if batch.is_empty():
             return batch
-
-        if self.decode_pauser is not None:
-            if kv_full_retract_flag:
-                self.decode_pauser.release_all(batch)
-            else:
-                batch = self.decode_pauser.select(batch)
 
         # Update batch tensors
         batch.prepare_for_decode()
@@ -6766,8 +6695,6 @@ class Scheduler(
         elif batch.forward_mode.is_idle():
             self.batch_result_processor.process_batch_result_idle(batch, result)
         self._on_step_processed(batch, result)
-        if self.decode_pauser is not None:
-            self.decode_pauser.on_result(batch)
 
         # Submit this batch's queued host backups before the next scheduler step.
         self.tree_cache.flush_pending_backups()

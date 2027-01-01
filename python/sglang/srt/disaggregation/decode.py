@@ -4350,11 +4350,6 @@ class SchedulerDisaggregationDecodeMixin:
         self: Scheduler, running_batch: ScheduleBatch
     ) -> NextBatchPlan:
         """Process prebuilt batch and schedule the next decode batch."""
-        pauser = getattr(self, "decode_pauser", None)
-        if pauser is not None:
-            running_batch.filter_batch()
-            pauser.observe(running_batch, self.waiting_queue)
-
         # Process pending prebuilt batch: output processing + filter + merge
         new_prebuilt_batch = self.get_new_prebuilt_batch(running_batch)
         if new_prebuilt_batch:
@@ -4384,15 +4379,6 @@ class SchedulerDisaggregationDecodeMixin:
         # Schedule decode batch
         if running_batch.is_empty():
             ret = None
-        elif pauser is not None:
-            # Paused requests stay in the running batch; only the rest launch.
-            pauser.on_prebuilt(running_batch)
-            decode_batch = self.update_running_batch(running_batch)
-            ret = (
-                decode_batch
-                if decode_batch is not None and not decode_batch.is_empty()
-                else None
-            )
         else:
             running_batch = self.update_running_batch(running_batch)
             ret = running_batch if not running_batch.is_empty() else None
@@ -4588,14 +4574,7 @@ class SchedulerDisaggregationDecodeMixin:
         # pop req from waiting queue
         can_run_list: List[Req] = []
 
-        candidates = self.waiting_queue
-        pauser = getattr(self, "decode_pauser", None)
-        if pauser is not None and pauser.gates_admission:
-            gated = pauser.prebuilt_admission(list(self.waiting_queue), running_batch)
-            if gated is not None:
-                candidates = gated
-
-        for req in candidates:
+        for req in self.waiting_queue:
             # A request restored from host memory waits until its copy has finished.
             if len(can_run_list) < num_not_used_batch and (
                 not host_restore

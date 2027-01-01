@@ -137,7 +137,7 @@ PUSH_KERNEL void nvlink_push_kernel(const __grid_constant__ NVLinkCommPushParams
         res.load(params.residual, vid);
         vec = reduce_vec(vec, res);
       }
-      Lamport::clear_pos_zero(vec.data());
+      Lamport::encode_payload(vec.data());
       if constexpr (kWorldSize < 8) {
 #pragma unroll
         for (uint32_t i = 0; i < kWorldSize; ++i) {
@@ -159,7 +159,7 @@ PUSH_KERNEL void nvlink_push_kernel(const __grid_constant__ NVLinkCommPushParams
       vec_t vec;
       vec.load(params.input, src_token * vpt + offset);
       const auto dst_ptr = epoch.slot_ptr(dst_rank, params.rank);
-      Lamport::clear_pos_zero(vec.data());
+      Lamport::encode_payload(vec.data());
       ptx::st_relaxed_16B(vec, dst_ptr, dst_token_id * vpt + offset);
     }
   }
@@ -188,7 +188,7 @@ PUSH_KERNEL void nvlink_push_kernel(const __grid_constant__ NVLinkCommPushParams
           }
 #pragma unroll
           for (uint32_t i = 0; i < kWorldSize; ++i) {
-            has_zero |= Lamport::has_pos_zero(vec[i].data());
+            has_zero |= Lamport::poll_payload(vec[i].data());
           }
           if (!has_zero) break;
         } while (true);
@@ -228,7 +228,7 @@ PUSH_KERNEL void nvlink_push_kernel(const __grid_constant__ NVLinkCommPushParams
             });
             for_each([&](uint32_t, uint32_t j) {
               // check for zeros
-              has_zero |= Lamport::has_pos_zero(vec[j].data());
+              has_zero |= Lamport::poll_payload(vec[j].data());
             });
             if (!has_zero) break;
           } while (true);
@@ -262,7 +262,7 @@ PUSH_KERNEL void nvlink_push_kernel(const __grid_constant__ NVLinkCommPushParams
       vec_t vec;
       do {
         ptx::ld_relaxed_16B(vec, poll_base, vid);
-      } while (Lamport::has_pos_zero(vec.data()));
+      } while (Lamport::poll_payload(vec.data()));
       if constexpr (kPrim == Primitive::AGCols) {
         // Vectors arrive as [rank, row, col]. Place them in [row, rank, col]
         // at the final store. Polling, clearing and epoch order stay linear.

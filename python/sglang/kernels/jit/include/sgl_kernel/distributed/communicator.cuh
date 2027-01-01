@@ -173,8 +173,8 @@ struct FloatTrait<float> {
  * \brief The Lamport "slot empty" marker over a vector of N elements of T.
  *
  * The marker is checked per `kAtom`-byte word: an all-zero word means "not arrived
- * yet". Producers rewrite every all-zero word of their payload to -0.0 in its lowest
- * element, which reduces to the same value, so a written word is never 0. Consumers
+ * yet". Producers use either the original signed-zero remapping or the paired
+ * encode/poll helpers below. Both ensure that no written word is 0. Consumers
  * refill the slot with zeros after reading. A word is written by one store, so it
  * never shows half of a payload; kAtom must not exceed the store width.
  */
@@ -204,6 +204,37 @@ struct LamportTrait {
       result |= ptr[i] == 0;
     }
     return result;
+  }
+
+  // Preserve both zero signs without changing the workspace or the empty marker.
+  // Reserve one NaN word (signaling for fp32 and both bf16 lanes) to carry +0.
+  // Quiet that one NaN payload if supplied directly, so it cannot decode as zero.
+  // This is a floating point protocol, not a transport for arbitrary integer data.
+  static constexpr uint32_t kZeroEscape = 0x7f827f82u;
+
+  SGL_DEVICE static void encode_payload(void* val) {
+    static_assert(kAtom == 4);
+    const auto ptr = static_cast<Packed*>(val);
+#pragma unroll
+    for (uint32_t i = 0; i < kNumPacked; ++i) {
+      const auto word = ptr[i];
+      ptr[i] = word == 0 ? kZeroEscape : (word == kZeroEscape ? 0x7fc27fc2u : word);
+    }
+  }
+
+  // Decode in registers only. Test the received word before restoring +0.
+  // A true return means pending: reload the entire vector before retrying.
+  SGL_DEVICE static bool poll_payload(void* val) {
+    static_assert(kAtom == 4);
+    const auto ptr = static_cast<Packed*>(val);
+    bool pending = false;
+#pragma unroll
+    for (uint32_t i = 0; i < kNumPacked; ++i) {
+      const auto word = ptr[i];
+      pending |= word == 0;
+      if (word == kZeroEscape) ptr[i] = 0;
+    }
+    return pending;
   }
 
   /// The empty marker, for the consumer to restore after reading.

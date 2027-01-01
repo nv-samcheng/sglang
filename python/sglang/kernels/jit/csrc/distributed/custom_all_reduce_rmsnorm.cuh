@@ -166,7 +166,7 @@ struct RowEpilogue {
       }
 #pragma unroll
       for (uint32_t k = 0; k < kMaxVecs; ++k) {
-        has_zero |= valid(k, row_vecs) && Lamport::has_pos_zero(x[k].data());
+        has_zero |= valid(k, row_vecs) && Lamport::poll_payload(x[k].data());
       }
       if (!has_zero) break;
     } while (true);
@@ -254,7 +254,7 @@ all_reduce_rmsnorm_1shot_push_kernel(const __grid_constant__ AllReduceRMSNormPar
   for (auto vid = global_tid; vid < num_vecs; vid += num_threads) {
     vec_t vec;
     vec.load(params.input, vid);
-    Lamport::clear_pos_zero(vec.data());
+    Lamport::encode_payload(vec.data());
 #pragma unroll
     for (uint32_t i = 0; i < kWorldSize; ++i) {
       if (i != r) ptx::st_relaxed_16B(vec, push_ptrs[i], vid);
@@ -286,8 +286,6 @@ all_reduce_rmsnorm_1shot_push_kernel(const __grid_constant__ AllReduceRMSNormPar
       vec_t vec[kWorldSize];
       vec_t local_vec;
       local_vec.load(params.input, vid);
-      // as pushed, so every rank sums the same signed zeros
-      Lamport::clear_pos_zero(local_vec.data());
       do {
         bool has_zero = false;
 #pragma unroll
@@ -296,7 +294,7 @@ all_reduce_rmsnorm_1shot_push_kernel(const __grid_constant__ AllReduceRMSNormPar
         }
 #pragma unroll
         for (uint32_t i = 0; i < kWorldSize; ++i) {
-          has_zero |= (i != r) & Lamport::has_pos_zero(vec[i].data());
+          has_zero |= (i != r) && Lamport::poll_payload(vec[i].data());
         }
         if (!has_zero) break;
       } while (true);
@@ -376,7 +374,7 @@ all_reduce_rmsnorm_2shot_push_kernel(const __grid_constant__ AllReduceRMSNormPar
     if (owner == r) continue;
     vec_t vec;
     vec.load(params.input, vid);
-    Lamport::clear_pos_zero(vec.data());
+    Lamport::encode_payload(vec.data());
     ptx::st_relaxed_16B(vec, epoch.slot_ptr(/*dst=*/owner, /*src=*/r), vid - owner * chunk_vecs);
   }
 
@@ -403,7 +401,7 @@ all_reduce_rmsnorm_2shot_push_kernel(const __grid_constant__ AllReduceRMSNormPar
       }
 #pragma unroll
       for (uint32_t i = 0; i < kWorldSize; ++i) {
-        has_zero |= ((i != r) & Lamport::has_pos_zero(vec[i].data()));
+        has_zero |= ((i != r) && Lamport::poll_payload(vec[i].data()));
       }
       if (!has_zero) break;
     } while (true);
@@ -412,7 +410,7 @@ all_reduce_rmsnorm_2shot_push_kernel(const __grid_constant__ AllReduceRMSNormPar
       if (i == r) vec[i] = local_vec;
     }
     auto out_vec = reduce_vec(vec);
-    Lamport::clear_pos_zero(out_vec.data());
+    Lamport::encode_payload(out_vec.data());
 #pragma unroll
     for (uint32_t i = 0; i < kWorldSize; ++i) {
       ptx::st_relaxed_16B(out_vec, epoch.slot_ptr(/*dst=*/i, /*src=*/r), chunk_vecs + j);

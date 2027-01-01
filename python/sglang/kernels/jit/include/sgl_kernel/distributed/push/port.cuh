@@ -14,8 +14,8 @@
 
 namespace sglang::device::distributed::push {
 
-/// Pushes this rank's vector `vid` into the slot at byte `offset` of the workspaces `dst[0, kNumDst)`, its +0 words
-/// remapped to -0 so that no word looks empty.
+/// Pushes this rank's vector `vid` into the slot at byte `offset` of the workspaces `dst[0, kNumDst)`, escaping +0
+/// words on the wire so that no word looks empty.
 template <typename T, uint32_t kNumDst>
 struct PushPort {
  public:
@@ -26,7 +26,7 @@ struct PushPort {
 
   SGL_DEVICE void store(uint32_t vid, const Vec& vec) const {
     auto v = vec;
-    Lamport::clear_pos_zero(v.data());
+    Lamport::encode_payload(v.data());
 #pragma unroll
     for (uint32_t i = 0; i < kNumDst; ++i) {
       this->put(i, vid, v);
@@ -35,13 +35,13 @@ struct PushPort {
 
   SGL_DEVICE void store(uint32_t dst, uint32_t vid, const Vec& vec) const {
     auto v = vec;
-    Lamport::clear_pos_zero(v.data());
+    Lamport::encode_payload(v.data());
     this->put(dst, vid, v);
   }
 
   SGL_DEVICE void store_except(uint32_t skip, uint32_t vid, const Vec& vec) const {
     auto v = vec;
-    Lamport::clear_pos_zero(v.data());
+    Lamport::encode_payload(v.data());
 #pragma unroll
     for (uint32_t i = 0; i < kNumDst; ++i) {
       if (i != skip) this->put(i, vid, v);
@@ -58,7 +58,7 @@ struct PushPort {
 };
 
 /// Pushes this rank's vector `vid` into the slot at byte `offset` of every rank's workspace with one multicast store
-/// to the workspaces' multicast VA `mc`, its +0 words remapped to -0 as `PushPort`'s.
+/// to the workspaces' multicast VA `mc`, using the same encoding as `PushPort`.
 template <typename T>
 struct MulticastPushPort {
  public:
@@ -69,7 +69,7 @@ struct MulticastPushPort {
 
   SGL_DEVICE void store(uint32_t vid, const Vec& vec) const {
     auto v = vec;
-    Lamport::clear_pos_zero(v.data());
+    Lamport::encode_payload(v.data());
     ptx::st_multimem_16B(v, m_dst, vid);
   }
 
@@ -96,7 +96,7 @@ struct PollPort {
 #pragma unroll
       for (uint32_t i = 0; i < kWorldSize; ++i) {
         ptx::ld_relaxed_16B(vec[i], m_round + i * m_slot_bytes, vid);
-        pending |= Lamport::has_pos_zero(vec[i].data());
+        pending |= Lamport::poll_payload(vec[i].data());
       }
     } while (pending);
     // x * 1 + acc is exact up to the one rounding of the add, so the mixed-precision FMA gives the bits of an
@@ -120,7 +120,7 @@ struct PollPort {
     Vec vec;
     do {
       ptx::ld_relaxed_16B(vec, m_round + src * m_slot_bytes, vid);
-    } while (Lamport::has_pos_zero(vec.data()));
+    } while (Lamport::poll_payload(vec.data()));
     return vec;
   }
 
