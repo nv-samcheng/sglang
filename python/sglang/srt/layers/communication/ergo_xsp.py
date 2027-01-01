@@ -946,6 +946,12 @@ def _check_gemm(n, cfg):
     return bad == 0
 
 
+if os.environ.get("SGLANG_OPT_ERGO_XSP_WIDE", "0") not in ("", "0"):
+    from sglang.srt.layers.communication import ergo_xsp_wide as _wide
+
+    _wide.install(__import__("sys").modules[__name__])
+
+
 def install(E):
     """Wrap ErgoModel.forward and the post-load precompile of sglang.srt.models.ergo."""
     inner = E.ErgoModel.forward
