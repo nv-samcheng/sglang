@@ -40,6 +40,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers import linear as _lin
 from sglang.srt.layers import vocab_parallel_embedding as _vpe
 from sglang.srt.layers.communication import ergo_seq_parallel as _sp
+from sglang.srt.layers.communication import ergo_sp_verify as _spv
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe import ergo_tp_experts as _tpx
@@ -426,6 +427,11 @@ class ErgoModel(nn.Module):
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
         n = input_ids.shape[0] if input_embeds is None else input_embeds.shape[0]
+        if input_embeds is None and _spv.requested():
+            # SGLANG_OPT_ERGO_SP_VERIFY_MIN_TOKENS: row-sharded decode / target verify.
+            cfg = _spv.config(forward_batch, n)
+            if cfg is not None:
+                return _spv.forward(self, input_ids, positions, forward_batch, cfg)
         sp = self._seq_shard(forward_batch, n)
         res = self._embed(input_ids, input_embeds, sp)
         hidden = self.layers[0].attention_norm(res).to(self.compute_dtype)
@@ -2807,6 +2813,8 @@ def _precompile_up_relu2(model: nn.Module) -> int:
 def _precompile_dense_gemm_kernels(model: ErgoForCausalLM) -> None:
     """JIT-compile the dense BF16 GEMM / epilogue kernels the decode and verify
     graphs use, before CUDA graph capture."""
+    if _spv.requested():
+        _spv.setup(model.model)
     num_up_relu2 = _precompile_up_relu2(model)
     if num_up_relu2:
         logger.info(
