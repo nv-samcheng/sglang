@@ -35,7 +35,7 @@ class DraftRows:
 
     def capture(self, base, step_logits):
         padded = base.shape[0]
-        if not self.minimum <= padded <= 64 or not torch.cuda.is_current_stream_capturing():
+        if not self.minimum <= padded <= 128 or not torch.cuda.is_current_stream_capturing():
             return None
         src = self.shards[:padded]
         if (
@@ -54,7 +54,7 @@ class DraftRows:
     def for_replay(self, bs, runner):
         if runner.raw_bs != bs or runner.bs < bs:
             raise RuntimeError("Unexpected DSpark graph replay size")
-        if not self.minimum <= runner.bs <= 64:
+        if not self.minimum <= runner.bs <= 128:
             return None
         if runner.bs not in self.captured:
             raise RuntimeError("Missing captured DSpark draft shards")
@@ -65,7 +65,7 @@ class DraftRows:
         # barriers. Both symmetric allocations belong to the same eight ranks.
         from sglang.kernels.ops.communication.shard_q_push import push_rows_to_peers
 
-        if not self.minimum <= bs <= min(len(self.shards), 64):
+        if not self.minimum <= bs <= min(len(self.shards), 128):
             raise RuntimeError("Unexpected owner batch")
         push_rows_to_peers(
             self.shards[:bs].view(-1, 32768),
@@ -129,7 +129,7 @@ def bind_draft_rows(worker):
         and ex._row_processor is not None
         and ex._owner_softmax is not None
         and ex.gamma == sampler.gamma == 7
-        and ex._tp_top_p_min <= min(sampler.max_bs, 64)
+        and ex._tp_top_p_min <= min(sampler.max_bs, 128)
         and ex._row_graph is None
         and not ex._reuse_row_output
         and sampler.publisher is None
@@ -151,8 +151,8 @@ def bind_draft_rows(worker):
         and shard.gather.pull_out is not None
         and shard.gather.pull_out.dtype == torch.bfloat16
         and shard.gather.pull_out.shape[1] == 32768
-        and shard.gather.pull_out.shape[0] >= 8 * min(sampler.max_bs, 64) * 7
-        and envs.SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS.get() >= min(sampler.max_bs, 64) * 7
+        and shard.gather.pull_out.shape[0] >= 8 * min(sampler.max_bs, 128) * 7
+        and envs.SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS.get() >= min(sampler.max_bs, 128) * 7
         and envs.SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT.get()
         and not envs.SGLANG_OPT_DSPARK_FUSED_MARKOV_STEP.get()
     )
@@ -164,7 +164,7 @@ def bind_draft_rows(worker):
         logger.info(
             "DSpark BF16 draft owner rows bound for B%d to B%d",
             ex._tp_top_p_min,
-            min(sampler.max_bs, 64),
+            min(sampler.max_bs, 128),
         )
         return rows
     return None

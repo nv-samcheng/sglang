@@ -20,7 +20,7 @@ int64_t rank_softmax(TensorView logits, TensorView output,
   TVM_FFI_ICHECK_NE(output.data_ptr(), logits.data_ptr());
   TVM_FFI_ICHECK_GT(logits.size(0), 0);
   TVM_FFI_ICHECK_LE(logits.size(0), logical_rows);
-  TVM_FFI_ICHECK_LE(logical_rows, 512);
+  TVM_FFI_ICHECK_LE(logical_rows, 1024);
   TVM_FFI_ICHECK_EQ(logits.size(1), 262144);
   TVM_FFI_ICHECK_EQ(logits.size(0), temperature.size(0));
   float* x = static_cast<float*>(logits.data_ptr());

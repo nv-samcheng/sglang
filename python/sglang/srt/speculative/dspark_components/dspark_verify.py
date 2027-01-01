@@ -499,7 +499,10 @@ class TargetVerifyExecutor:
         assert gather.cols_fits(x) and x.dtype == torch.float32
         facts = info.facts
         if not (
-            self._tp_top_p_min <= bs <= 64
+            self._tp_top_p_min <= bs <= 128
+            # Preserve F3 behavior beyond B64 unless the guarded TP8 DS7
+            # draft path is active on this particular graph replay.
+            and (bs <= 64 or draft_rows is not None)
             and info is verify.batch.sampling_info
             and not verify.batch.return_logprob
             and not verify.batch.forward_mode.is_idle()
@@ -1817,7 +1820,7 @@ class _VerifyRowTables:
         self.bounds = torch.tensor(
             [
                 [stride * _row_boundary(b, world, r) for r in range(world + 1)]
-                for b in range(65)
+                for b in range(129)
             ],
             dtype=torch.int32,
             device=out.device,
