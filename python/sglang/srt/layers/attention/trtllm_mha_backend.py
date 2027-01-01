@@ -118,6 +118,13 @@ _BF16Q_FP8KV_SCRATCH_TOKENS = 262144
 # (not swept; the tile_q switch lies there); B96 10.95 -> 10.81, B128 11.85 -> 11.52
 # (3 stages). VR (10, 7) keeps the automatic plan until its own sweep.
 _SWA_BF16_KV_STAGES_BY_CC = {(10, 3): "16:0,64:6,95:0,100000:3"}
+
+_ctx_groups = None
+if envs.SGLANG_OPT_TRTLLM_MHA_CTX_GROUPS.get():
+    from sglang.srt.layers.attention import trtllm_ctx_groups as _ctx_groups
+
+    if not _ctx_groups.enable(envs.SGLANG_OPT_TRTLLM_MHA_CTX_GROUPS.get()):
+        _ctx_groups = None
 # STAGES=auto by (compute capability, per-rank KV heads), over the table above: GB300
 # at 2 KV heads (TEP4 / TP4: 16 q / 2 KV heads) keeps the automatic plan at every
 # batch. The 1-KV-head table's 6-stage B17-64 entry with the automatic two KV instances
@@ -3420,6 +3427,25 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     # No trtllm-gen context cubin takes a BF16 Q over FP8 K/V: the
                     # batch's pages, dequantized to a BF16 scratch cache, on the BF16
                     # context kernel.
+                    if _ctx_groups is not None and not cp_active:
+                        grouped = _ctx_groups.serve(
+                            self,
+                            forward_batch,
+                            layer,
+                            q_chunk,
+                            kv_cache,
+                            block_tables,
+                            cache_seqlens,
+                            cu_seqlens_q,
+                            cu_seqlens_kv,
+                            max_seqlen_q,
+                            bmm1_scale,
+                            bmm2_scale,
+                            attention_sink,
+                            out,
+                        )
+                        if grouped is not None:
+                            return grouped
                     return self._bf16q_fp8kv_context(
                         q_chunk,
                         kv_cache,
