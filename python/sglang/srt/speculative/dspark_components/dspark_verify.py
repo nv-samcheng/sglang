@@ -80,6 +80,7 @@ _VERIFY_DRAFT_PROBS = Invariant("dspark.verify.draft_probs", Bucket.GUARD, NotNa
 _PADDING_LOGIT = -1.0e4
 # SGLANG_OPT_DSPARK_SIM_BONUS_FROM_ACCEPT_PROBS (see environ.py).
 _SIM_BONUS_FROM_ACCEPT_PROBS = envs.SGLANG_OPT_DSPARK_SIM_BONUS_FROM_ACCEPT_PROBS.get()
+_SIDE_GLUE = envs.SGLANG_OPT_ERGO_SIDE_GLUE.get()
 
 
 def target_model_type(target_worker) -> Optional[str]:
@@ -187,6 +188,8 @@ class TargetVerifyExecutor:
         # rows the side stream computed for this step's eager commit.
         self._pending_commit_hidden: Optional[torch.Tensor] = None
         self._num_commit_hidden_overlapped = 0
+        # SGLANG_OPT_ERGO_SIDE_GLUE: the fused write's K/V projection of those rows.
+        self._pending_bundle_kv: Optional[torch.Tensor] = None
         # SGLANG_OPT_DSPARK_COMMIT_PROJ_GREEN: the green-context side stream (False once
         # creating it failed).
         self._commit_proj_green_stream = None
@@ -216,6 +219,7 @@ class TargetVerifyExecutor:
         not the plain eager DSpark one."""
         self._pending_commit_kv = None
         self._pending_commit_hidden = None
+        self._pending_bundle_kv = None
         if (
             run_compact
             or self.kv_injector is None
@@ -331,6 +335,11 @@ class TargetVerifyExecutor:
         # The verify's rows are TP-replicated; decided (and its gather buffer built) on
         # the main stream, identically on every rank.
         tp_columns = model.commit_proj_tp_columns_ready(hidden)
+        # Only the column split leaves slack beside the accept. Built on the main
+        # stream, like the other lazily cached weights.
+        kv_project = (
+            model.commit_kv_projector(pool) if _SIDE_GLUE and tp_columns else None
+        )
         side = self._commit_side_stream(hidden.device)
         side.wait_stream(main)
         with torch.cuda.stream(side), torch.inference_mode():
@@ -339,7 +348,16 @@ class TargetVerifyExecutor:
                 if tp_columns
                 else model.project_target_hidden(hidden)
             )
-            self._commit_proj_done.record(side)
+            if kv_project is None:
+                self._commit_proj_done.record(side)
+        if kv_project is not None:
+            # An ordinary stream keeps the GEMM tactic of the inline projection.
+            kv_side = self._commit_side_stream(hidden.device, allow_green=False)
+            kv_side.wait_stream(side)
+            projected.record_stream(kv_side)
+            with torch.cuda.stream(kv_side), torch.inference_mode():
+                self._pending_bundle_kv = kv_project(projected)
+                self._commit_proj_done.record(kv_side)
         hidden.record_stream(side)
         self._pending_commit_hidden = projected
         self._num_commit_hidden_overlapped += 1
@@ -657,6 +675,10 @@ class TargetVerifyExecutor:
             projected.record_stream(torch.cuda.current_stream())
             target_hidden = projected
             extra["target_hidden_is_projected"] = True
+            bundle_kv, self._pending_bundle_kv = self._pending_bundle_kv, None
+            if bundle_kv is not None:
+                bundle_kv.record_stream(torch.cuda.current_stream())
+                extra["bundle_kv"] = bundle_kv
         pending, self._pending_commit_kv = self._pending_commit_kv, None
         if pending is not None:
             # SGLANG_DSPARK_OVERLAP_COMMIT_PROJ: join the side-stream projection; its

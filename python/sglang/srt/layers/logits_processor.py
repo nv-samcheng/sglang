@@ -1590,7 +1590,21 @@ class LogitsProcessor(nn.Module):
                 logits = self._tp_lm_head_all_to_all(logits)
                 used_tp_lm_head_all_to_all = True
             elif self._nvlink_gather_fits(logits):
-                logits = self._nvlink_logits_gather(logits)
+                gather = self._nvlink_logits_gather
+                if (
+                    use_logits_buffer
+                    and not keeps_lm_head_dtype
+                    and self.vocab_size == 262144
+                    and logits.dtype == torch.float32
+                    and logits_metadata.forward_mode.is_target_verify()
+                    and logits_metadata.next_token_logits_buffer is not None
+                    and gather.try_ergo_tp8_push_into(
+                        logits, logits_metadata.next_token_logits_buffer
+                    )
+                ):
+                    logits = logits_metadata.next_token_logits_buffer
+                else:
+                    logits = gather(logits)
             else:
                 logits = self._logits_gatherer(logits)
             _trace_e2e_logits(
@@ -1826,7 +1840,15 @@ class LogitsProcessor(nn.Module):
                     sm12x_fp32_lm_head_applies,
                 )
 
-                if sm12x_fp32_lm_head_applies(hidden_states, lm_head.weight, out):
+                wsk_head = getattr(lm_head, "ergo_warp_splitk_head", None)
+                wsk_logits = (
+                    None
+                    if wsk_head is None
+                    else wsk_head(hidden_states, lm_head.weight, torch.float32, out)
+                )
+                if wsk_logits is not None:
+                    logits = wsk_logits
+                elif sm12x_fp32_lm_head_applies(hidden_states, lm_head.weight, out):
                     logits = sm12x_fp32_lm_head(hidden_states, lm_head.weight, out)
                 elif out is None and _gfx1250_lmhead_applies(
                     hidden_states, lm_head.weight
