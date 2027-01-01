@@ -873,6 +873,10 @@ class Envs:
     # Report final non-streaming Ergo native evaluation token budgets without text.
     SGLANG_LOG_ERGO_NATIVE_LIMITS = EnvBool(False)
     SGLANG_DYNAMIC_CHUNKING_SMOOTH_FACTOR = EnvFloat(0.75)
+    # Size prefill chunks so a pass takes about this many ms, e.g. "180" or
+    # "180,peer" (see managers/schedule_policies/prefill_time_budget.py).
+    # Empty keeps fixed-size chunks.
+    SGLANG_OPT_PREFILL_TIME_BUDGET = EnvStr("")
     # Window for the token-weighted recent cache-hit rate used to estimate
     # waiting-queue prefill load.
     SGLANG_CACHE_HIT_RATE_WINDOW_SECONDS = EnvFloat(15.0)
