@@ -884,6 +884,10 @@ class Envs:
     SGLANG_PREFILL_DELAYER_MAX_PREFILL_BS_WINDOW_SIZE = EnvInt(16)
     # UniBoost: estimated prefill cost per uncached prompt token, in microseconds.
     SGLANG_UNIBOOST_ALPHA_US_PER_TOKEN = EnvFloat(64.0)
+    # Opt-in tail-budget admission gate, "key=value,..." (managers/schedule_policies/
+    # tail_budget_gate.py). Holds newcomers above a soft batch cap until their TTFT
+    # deadline and lets a bounded share of them miss it. Empty leaves scheduling unchanged.
+    SGLANG_OPT_TAIL_BUDGET_GATE = EnvStr("")
 
     # ===================================================================
     # Scheduler polling, timeouts, and output
@@ -3643,6 +3647,17 @@ class Envs:
     # per-rank wqkv (16 q + 2 k + 2 v heads of 128, hidden 8192: n 2560) at m <= 8
     # (VR and GB300 tactics). Off keeps the table TP8-only.
     SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE_TP4 = EnvBool(False)
+
+    # Allow SGLANG_OPT_ERGO_DECODE_PAUSE on a PD decode worker with attention
+    # DP. Each attention-DP group then pauses independently; `cap` and the
+    # budgets apply per group.
+    SGLANG_OPT_ERGO_DECODE_PAUSE_DP = EnvBool(False)
+
+    # Opt-in pausing of decoding requests under DSpark with the overlap
+    # scheduler: "policy,key=value,..." (managers/schedule_policies/
+    # decode_pause.py). Paused requests keep their KV and their running slot.
+    # Empty leaves scheduling unchanged.
+    SGLANG_OPT_ERGO_DECODE_PAUSE = EnvStr("")
 
     # ===================================================================
     # Weight Cache Daemon

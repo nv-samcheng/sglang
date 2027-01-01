@@ -26,6 +26,7 @@ import msgspec
 from typing_extensions import Self
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.metrics_collector import (
     EncoderMetricsCollector,
@@ -68,6 +69,9 @@ def calibrate_time_diff():
 
 real_time = time.time
 monotonic_time = time.perf_counter
+
+# Decode pausing schedules against the time the server received a request.
+_CARRY_CREATED_TIME = bool(envs.SGLANG_OPT_ERGO_DECODE_PAUSE.get())
 
 
 def convert_time_to_realtime(time_value: float) -> float:
@@ -371,11 +375,16 @@ class ReqTimeStatsBase:
             if self.trace_ctx.tracing_enable
             else {"tracing_enable": False}
         )
-        return {
+        state = {
             "disagg_mode": self.disagg_mode.value if self.disagg_mode else None,
             "enable_metrics": False,
             "trace_ctx": trace_ctx_state,
         }
+        if _CARRY_CREATED_TIME:
+            created = getattr(self, "created_time", 0.0)
+            if created:
+                state["created_time"] = created
+        return state
 
     def __setstate__(self, state: object):
         # Reconstruct disagg_mode from string value if needed
