@@ -728,5 +728,166 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
             self.assertEqual(indexer.page_size, 1)
 
 
+class TestSwaDevicePoolGroup(CustomTestCase):
+    def _mha(self, layers, dtype, width=3):
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+        pool = MHATokenToKVPool.__new__(MHATokenToKVPool)
+        pool.page_size, pool.layer_num, pool.start_layer = 2, layers, 0
+        pool.kv_cache_layout = "nhd"
+        pool.k_scale_buffer = pool.native_k_scale_buffer = None
+        pool.k_buffer = [torch.zeros((8, width), dtype=dtype) for _ in range(layers)]
+        pool.v_buffer = [torch.zeros((8, width), dtype=dtype) for _ in range(layers)]
+        return pool
+
+    def _kvcache(self):
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+        kvcache = SWAKVPool.__new__(SWAKVPool)
+        kvcache.start_layer = 0
+        kvcache.full_kv_pool = self._mha(2, torch.uint8)
+        kvcache.swa_kv_pool = self._mha(2, torch.bfloat16)
+        kvcache.layers_mapping = {
+            0: (0, True),
+            1: (0, False),
+            2: (1, True),
+            3: (1, False),
+        }
+        return kvcache
+
+    def _group(self, kvcache, drafts=()):
+        return resolve_hybrid_device_pool_group(
+            kvcache=kvcache,
+            page_size=2,
+            params=SimpleNamespace(
+                mtp_draft_device_pools=(), sidecar_draft_device_pools=tuple(drafts)
+            ),
+            components={ComponentType.FULL, ComponentType.SWA},
+        )
+
+    def test_full_swa_and_draft_pools(self):
+        kvcache = self._kvcache()
+        draft = self._mha(2, torch.bfloat16, width=4)
+        group = self._group(kvcache, [draft])
+        self.assertEqual(group.num_layers, 4)
+        self.assertFalse(group.rank_replicated)
+        self.assertEqual(
+            group.sources,
+            {
+                PoolName.KV: PoolName.KV,
+                PoolName.SWA: PoolName.SWA,
+                PoolName.DRAFT: PoolName.KV,
+            },
+        )
+        self.assertEqual(
+            group.entry_map[PoolName.KV].layer_mapping, {1: (0, 2), 3: (1, 3)}
+        )
+        self.assertEqual(
+            group.entry_map[PoolName.SWA].layer_mapping, {0: (0, 2), 2: (1, 3)}
+        )
+        # Each pool keeps its own row width and dtype.
+        for name, size in ((PoolName.KV, 6), (PoolName.SWA, 12), (PoolName.DRAFT, 16)):
+            _, sizes = group.entry_map[name].get_page_buffer_meta(torch.arange(2, 4))
+            self.assertEqual(sizes, [size] * 4)
+
+        resolved = group.resolve_transfers(
+            [
+                PoolTransfer(
+                    name=PoolName.KV, keys=["a", "b"], device_indices=torch.arange(4)
+                ),
+                PoolTransfer(
+                    name=PoolName.SWA,
+                    keys=["b"],
+                    device_indices=torch.arange(4, 6),
+                    hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                ),
+            ]
+        )
+        by_name = {t.name: t for t in resolved}
+        self.assertEqual(by_name[PoolName.DRAFT].keys, ["a", "b"])
+        self.assertEqual(by_name[PoolName.DRAFT].hit_policy, PoolHitPolicy.ALL_PAGES)
+        self.assertEqual(by_name[PoolName.SWA].host_indices.tolist(), [4, 5])
+        self.assertEqual(by_name[PoolName.SWA].hit_policy, PoolHitPolicy.TRAILING_PAGES)
+
+    def test_rejects_unsupported_layouts(self):
+        kvcache = self._kvcache()
+        draft = self._mha(1, torch.bfloat16)
+        draft.follows_target_swa_ids = True
+        with self.assertRaisesRegex(ValueError, "plain MHA draft"):
+            self._group(kvcache, [draft])
+        kvcache.swa_kv_pool.kv_cache_layout = "hnd"
+        with self.assertRaisesRegex(ValueError, "plain NHD MHA"):
+            self._group(kvcache)
+
+    def test_chunked_prefetch_and_tail_only_offload(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from queue import Queue
+
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
+            MooncakeDirectLinker,
+        )
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+            MooncakeStore,
+        )
+
+        group = self._group(self._kvcache(), [self._mha(1, torch.bfloat16)])
+        reads = []
+
+        def get(keys, ptrs, sizes):
+            reads.append(list(keys))
+            return [sum(item) for item in sizes]
+
+        store = MooncakeStore.__new__(MooncakeStore)
+        linker = object.__new__(MooncakeDirectLinker)
+        linker.staging, linker.pool_group, linker.pools = None, group, group.entry_map
+        linker.page_size = 2
+        linker.prefetch_chunk_pages = linker.offload_chunk_pages = 2
+        linker.swa_tail_pages = 1
+        linker.offload_pools = set(group.entry_map)
+        linker.gc_frozen = True
+        linker.offload_queue = Queue()
+        linker.record_transfer_ready = lambda: None
+        linker.load_io_executor = ThreadPoolExecutor(2)
+        self.addCleanup(linker.load_io_executor.shutdown)
+        linker.storage = SimpleNamespace(
+            _get_hybrid_page_component_keys=lambda keys, t: (
+                [f"{t.name.value}{k}" for k in keys],
+                1,
+            ),
+            _tag_keys=lambda keys: keys,
+            _build_pool_buffer_meta=store._build_pool_buffer_meta,
+            _get_batch_zero_copy_impl=get,
+        )
+        transfers = [
+            PoolTransfer(
+                name=name, keys=["a", "b", "c"], device_indices=torch.arange(2, 8)
+            )
+            for name in (PoolName.KV, PoolName.SWA)
+        ]
+        self.assertTrue(linker.load_all_layers(group.resolve_transfers(transfers)))
+        self.assertEqual(
+            sorted(reads),
+            [["drafta", "draftb"], ["draftc"], ["kva", "kvb"], ["kvc"]]
+            + [["swaa", "swab"], ["swac"]],
+        )
+
+        self.assertTrue(linker.offload(transfers))
+        expanded = linker.offload_queue.get_nowait()[0]
+        swa = next(t for t in expanded if t.name == PoolName.SWA)
+        self.assertEqual((swa.keys, swa.host_indices.tolist()), (["c"], [6, 7]))
+        batches = linker._offload_batches(expanded)
+        self.assertEqual(
+            [[(t.name, t.keys, len(t.host_indices)) for t in b] for b in batches],
+            [
+                [
+                    (PoolName.KV, ["a", "b"], 4),
+                    (PoolName.SWA, ["c"], 2),
+                    (PoolName.DRAFT, ["a", "b"], 4),
+                ],
+                [(PoolName.KV, ["c"], 2), (PoolName.DRAFT, ["c"], 2)],
+            ],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
