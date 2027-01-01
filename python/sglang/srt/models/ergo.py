@@ -42,6 +42,7 @@ from sglang.srt.layers import vocab_parallel_embedding as _vpe
 from sglang.srt.layers.communication import ergo_seq_parallel as _sp
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.moe import ergo_tp_experts as _tpx
 from sglang.srt.layers.moe.ergo_mega_moe import (
     ErgoMegaMoeSideRoute,
     check_ergo_mega_moe_parallelism,
@@ -539,6 +540,8 @@ class ErgoForCausalLM(nn.Module):
         if envs.SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM.get():
             _log_mega_moe_route_side()
         _precompile_dense_gemm_kernels(self)
+        if _tpx.ENABLED:
+            _tpx.init(list(m.layers), m.norm, _tpx_shared)
 
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
@@ -620,6 +623,10 @@ class ErgoForCausalLM(nn.Module):
             init_ergo_persistent_experts_runtime(
                 group=p.attn_tp_group, ep_rank=p.moe_ep_rank
             )
+        if _tpx.ENABLED:
+            _tpx.build_weights(
+                [m for m in self.modules() if isinstance(m, ErgoMoEFeedForward)]
+            )
         self._weights_loaded = True
 
     get_input_embeddings = lambda self: self.model.tok_embeddings
@@ -676,12 +683,16 @@ class ErgoBlock(nn.Module):
             partial = self.attention(x, pos, fb, skip_all_reduce=True)
             bd = (an, ar, self.ffn_norm)
             res, ffn_in = _ar_norm_boundary(ar_comm, partial, res, *bd, ar_two_shot)
+            if moe and _tpx.ENABLED and _tpx.covers(ffn_in, fb):
+                return _tpx.forward(self.feed_forward, ffn_in, res)
             parts = self.feed_forward.forward_partials(ffn_in, fb) if moe else None
             if parts is not None:
                 return self._ar_norm_moe_boundary(ar_comm, *parts, res, next_norm)
         else:
             attn = self.attention(x, pos, fb, sp)
             res, ffn_in = _blend(attn, res, an, ar, self.ffn_norm)
+        if sp is None and moe and _tpx.ENABLED and _tpx.covers(ffn_in, fb):
+            return _tpx.forward(self.feed_forward, ffn_in, res)
         if ar_split is not None and moe:
             routed = self.feed_forward.forward_mega_moe_split(ffn_in, fb, ar_split)
             if routed is not None:
@@ -2648,6 +2659,14 @@ def _up_relu2(
     return run_splitk_dense_relu2(
         x, w.T, out, True, SplitKTactic(*tactic), max_m=_UP_RELU2_SPLITK_MAX_M
     )
+
+
+def _tpx_shared(ff, x):
+    """This rank's shared-expert partial."""
+    sh, _ = ff.shared_down_proj(
+        _up_relu2(ff.shared_up_proj, x, _UP_RELU2_EARLY_TRIGGER), skip_all_reduce=True
+    )
+    return sh
 
 
 def _up_relu2_shapes(model: nn.Module) -> tuple[set, set]:

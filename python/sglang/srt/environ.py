@@ -3201,6 +3201,15 @@ class Envs:
     # token (0/1 = one program per token). Each program still reduces every local route's full row for its rstd
     # (same bits); at c1 (8 tokens) one program per token leaves most SMs idle.
     SGLANG_OPT_ERGO_FUSED_MOE_FINALIZE_COL_SPLITS = EnvInt(0)
+    # TP8 MegaMoE: decode / verify steps of MIN..MAX rows on a second, TP-sharded expert copy.
+    SGLANG_OPT_ERGO_TP_EXPERTS = EnvBool(False)
+    SGLANG_OPT_ERGO_TP_EXPERTS_MAX_ROWS = EnvInt(128)
+    SGLANG_OPT_ERGO_TP_EXPERTS_MIN_ROWS = EnvInt(1)
+    SGLANG_OPT_ERGO_TP_EXPERTS_MODE = EnvStr("overlap")
+    SGLANG_OPT_ERGO_TP_EXPERTS_CTAS = EnvInt(0)
+    SGLANG_OPT_ERGO_TP_EXPERTS_GEMV_ROWS = EnvInt(16)
+    SGLANG_OPT_ERGO_TP_EXPERTS_WIDE_ROWS = EnvInt(64)  # 32-row tiles from this many rows; 0 = off
+    SGLANG_OPT_ERGO_TP_EXPERTS_FRONT = EnvStr("auto")  # auto | base | fast | fused | fusedlate
     # Ergo under all-reduce EP over 8 ranks on sm_107 (VR) or sm_103 (GB300) with MXFP4 experts: decode and
     # target-verify steps of at most 8 rows run the routed experts, their output norm, the
     # weighted sum and the all-reduce (with the shared expert's partial) as one persistent
