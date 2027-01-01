@@ -148,6 +148,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
     swa_tail_pages = 0
     trace = False
     fast_offload = False
+    fetcher = None
 
     def __init__(
         self,
@@ -364,6 +365,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             name=f"mooncake-offload-tp{tp_rank}",
         )
         self.offload_thread.start()
+        if envs.SGLANG_OPT_LINKER_FETCH.get():
+            from sglang.srt.mem_cache.unified_cache.linker_fetch import make_fetcher
+
+            self.fetcher = make_fetcher(self)
 
     def register_buffers(self) -> None:
         seen = set()
@@ -470,8 +475,11 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         if not page_keys:
             return []
         start = time.perf_counter()
-        result = self.storage.batch_exists_v2(page_keys, expanded)
-        restorable = result.restorable_prefix_pages or []
+        if self.fetcher is not None:
+            restorable = self.fetcher.lookup(page_keys, expanded)
+        else:
+            result = self.storage.batch_exists_v2(page_keys, expanded)
+            restorable = result.restorable_prefix_pages or []
         if self.trace:
             logger.info(
                 "linker_trace lookup pages=%d hit=%d ms=%.2f",
@@ -539,6 +547,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         return list(received) == [sum(s) if isinstance(s, list) else s for s in sizes]
 
     def _load_all_layers(self, transfers: list[PoolTransfer]) -> bool:
+        if self.fetcher is not None:
+            return self.fetcher.load(transfers)
         if self.staging is not None:
             batches = {
                 t.name: (
@@ -1122,6 +1132,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.load_thread.join()
         self.offload_thread.join()
         self.load_io_executor.shutdown()
+        if self.fetcher is not None:
+            self.fetcher.close()
         logger.info("Mooncake direct linker stats: %s", self.stats)
         self.storage.close()
         if self.mla_broadcaster is not None:

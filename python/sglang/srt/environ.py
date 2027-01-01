@@ -1158,6 +1158,9 @@ class Envs:
     # ===================================================================
     SGLANG_HICACHE_MOONCAKE_CONFIG_PATH = EnvStr(None)
     SGLANG_HICACHE_MOONCAKE_REUSE_TE = EnvBool(True)
+    # Direct external cache linker in prefetch mode: parallel lookups, addresses
+    # built per I/O thread and shared-memory agreement (unified_cache/linker_fetch.py).
+    SGLANG_OPT_LINKER_FETCH = EnvBool(False)
     MOONCAKE_MASTER = EnvStr(None)
     MOONCAKE_CLIENT = EnvStr(None)
     MOONCAKE_LOCAL_HOSTNAME = EnvStr("localhost")

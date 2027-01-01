@@ -528,6 +528,11 @@ class UnifiedCacheLinkerWrapper:
         self.offload_skip_prefix_len = 0
         self.pp_boundary_miss_count = 0
         self._ingress_match_capture: Optional[list[_PreparedIngressMatch]] = None
+        self.agreement = None
+        if getattr(cache_linker, "fetcher", None) is not None:
+            from sglang.srt.mem_cache.unified_cache.linker_fetch import make_agreement
+
+            self.agreement = make_agreement(self)
 
         cache.tree_core.enable_external_cache_linker = True
         self.saved_write_through_threshold = cache.write_through_threshold
@@ -934,10 +939,18 @@ class UnifiedCacheLinkerWrapper:
         if not has_publications and not lookup_pending and not load_pending:
             return
 
-        load_progress = [self._load_progress(state) for _, state in load_pending]
+        agreed = None
+        if self.agreement is not None and not has_publications and not lookup_pending:
+            agreed = self.agreement.progress(load_pending)
+        if agreed is None:
+            load_progress = [self._load_progress(state) for _, state in load_pending]
         # Keep the same operation order on every rank, including discarded
         # reads. Local cancellation must not change collective participation.
-        if not has_publications and not lookup_pending:
+        if agreed is not None:
+            pub_done = 0
+            lookup_ready = []
+            load_verdicts = agreed
+        elif not has_publications and not lookup_pending:
             synced = torch.tensor(load_progress, dtype=torch.int)
             self.cache._all_reduce_attn_groups(synced, torch.distributed.ReduceOp.MIN)
             pub_done = 0
@@ -1070,15 +1083,26 @@ class UnifiedCacheLinkerWrapper:
             logger.warning("External linker prefetch submission failed", exc_info=True)
             if self.metrics is not None:
                 self.metrics.increment_linker_failures("load")
-        accepted = torch.tensor(
-            [
+        agreed = None
+        if self.agreement is not None:
+            agreed = self.agreement.pair(
                 state.load_future is not None,
                 state.load_future is None or state.load_future.done(),
-            ],
-            dtype=torch.int,
-        )
-        self.cache._all_reduce_attn_groups(accepted, torch.distributed.ReduceOp.MIN)
-        all_accepted, all_done = accepted.tolist()
+            )
+        if agreed is not None:
+            all_accepted, all_done = agreed
+        else:
+            accepted = torch.tensor(
+                [
+                    state.load_future is not None,
+                    state.load_future is None or state.load_future.done(),
+                ],
+                dtype=torch.int,
+            )
+            self.cache._all_reduce_attn_groups(
+                accepted, torch.distributed.ReduceOp.MIN
+            )
+            all_accepted, all_done = accepted.tolist()
         if not all_accepted:
             state.stop_reason = "rejected"
             self._cancel_prefetch(request)
@@ -1172,6 +1196,10 @@ class UnifiedCacheLinkerWrapper:
         length that only some ranks can restore. On a 0/1 mask MIN is AND, which
         makes the reduction an intersection.
         """
+        if self.agreement is not None and device_hit_pages == 0:
+            agreed = self.agreement.prefix(restorable, num_pages)
+            if agreed is not None:
+                return agreed
         mask = torch.zeros(num_pages + 2, dtype=torch.int)
         # A lookup reports up to one candidate per page; a per-element tensor
         # store costs microseconds each on the scheduler's critical path.
