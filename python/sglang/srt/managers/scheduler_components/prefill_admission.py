@@ -59,6 +59,7 @@ from sglang.srt.managers.schedule_batch import (
     ScheduleBatch,
     split_cached_prefix_by_tier,
 )
+from sglang.srt.managers.schedule_policies import prefill_time_budget
 from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -305,6 +306,8 @@ class PrefillAdder:
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
         self.chunked_req_limit: Optional[int] = None
+        tb = prefill_time_budget.shared(envs.SGLANG_OPT_PREFILL_TIME_BUDGET.get())
+        self.time_budget = tb if tb is not None and tb.ms else None
         self.dllm_config = dllm_config
         # Mamba checkpoints only land on page-aligned chunk ends.
         # Exact fill ends a chunk off the page grid; deterministic mode keeps chunk
@@ -562,6 +565,11 @@ class PrefillAdder:
             prefill_tokens=req.prefix_len + extend_input_len,
         )
 
+    time_budget = None
+    # A chunk opened under the time budget ends admission for this pass.
+    time_budget_spent = False
+    _time_cut = None
+
     def ceil_paged_tokens(self, tokens: int) -> int:
         return -(-tokens // self.page_size) * self.page_size
 
@@ -604,7 +612,7 @@ class PrefillAdder:
         if no_token:
             return AddReqResult.NO_TOKEN
 
-        if self.rem_input_tokens <= 0:
+        if self.rem_input_tokens <= 0 or self.time_budget_spent:
             return AddReqResult.OTHER
 
         if self.dllm_config is not None:
@@ -1505,6 +1513,31 @@ class PrefillAdder:
         if not can_admit:
             return self._refused()
 
+        time_cut = None
+        self._time_cut = None
+        if (
+            self.time_budget is not None
+            and chunk_tokens_limit is not None
+            and chunk_tokens_limit >= 2 * self.page_size
+            and not has_chunked_req
+            and not replay_len
+            and truncation_align_size is None
+            and self._time_budget_applies(req)
+        ):
+            layout = [(r.extend_len, r.prefix_len) for r in self.can_run_list]
+            # Page rounding can make a request that fits the limit a chunk.
+            left = (
+                extend_len
+                if chunk_fit_tokens <= chunk_tokens_limit
+                else max(extend_len, chunk_tokens_limit + 1)
+            )
+            cut = self.time_budget.choose(layout, left, prefix_len, chunk_tokens_limit)
+            if cut < left:
+                if not self.time_budget.may_start(layout):
+                    self.time_budget.deferred += 1
+                    return AddReqResult.OTHER
+                time_cut = max(self.page_size, cut // self.page_size * self.page_size)
+
         # Without chunking, allow the first request even above the input cap.
         if (
             self.rem_chunk_tokens is None
@@ -1524,7 +1557,9 @@ class PrefillAdder:
             if extend_len <= 0:
                 return AddReqResult.OTHER
             max_new_tokens = 0
-        elif chunk_tokens_limit is not None and chunk_fit_tokens > chunk_tokens_limit:
+        elif chunk_tokens_limit is not None and (
+            chunk_fit_tokens > chunk_tokens_limit or time_cut is not None
+        ):
             if has_chunked_req:
                 # Only one unfinished chunked request can be tracked; a
                 # continuation cut short by memory leaves chunk budget to spare.
@@ -1541,7 +1576,9 @@ class PrefillAdder:
                         extend_len // truncation_align_size * truncation_align_size
                     )
             else:
-                extend_len = chunk_tokens_limit // self.page_size * self.page_size
+                extend_len = (
+                    (time_cut or chunk_tokens_limit) // self.page_size * self.page_size
+                )
                 if truncation_align_size is not None:
                     extend_len = (
                         extend_len // truncation_align_size * truncation_align_size
@@ -1555,6 +1592,8 @@ class PrefillAdder:
             is_chunked = True
             max_new_tokens = 0
             tile_tokens = extend_len
+            if time_cut is not None:
+                self._time_cut = (req, extend_len)
 
         if (
             self.dllm_config is None
@@ -1591,6 +1630,18 @@ class PrefillAdder:
             chunk_tokens_limit,
         )
 
+    def _time_budget_applies(self, req: Req) -> bool:
+        return (
+            self.dllm_config is None
+            and not self.exact_chunk_fill
+            and not self.strict_chunk_grid
+            and self.mamba_chunk_grid <= 1
+            and not self.kv_shard_granule
+            and self.kv_shard_scratch_spec is None
+            and self.logical_page_size == self.page_size
+            and req.bidir_prefix_len < 0
+        )
+
     def _commit_prefill_admission(
         self, req: Req, admission: _PrefillAdmission, state_slots: int
     ) -> None:
@@ -1600,6 +1651,11 @@ class PrefillAdder:
         self.can_run_list.append(req)
         if admission.is_chunked:
             self.new_chunked_req = req
+        if self._time_cut is not None and self._time_cut[0] is req:
+            # Memory was priced at the full chunk limit; admit no one after it.
+            self.time_budget_spent = True
+            if (note := self.time_budget.note_cut(admission.extend_len)) is not None:
+                logger.info(note)
         self._update_prefill_budget(
             admission.prefix_len,
             admission.extend_len,
