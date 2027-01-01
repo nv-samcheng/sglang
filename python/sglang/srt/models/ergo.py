@@ -2180,6 +2180,13 @@ if _wtx.ENABLED:  # SGLANG_OPT_ERGO_WIDE_TP_EXPERTS: wrap weight loading and the
     _wtx.attach(globals())
 
 
+if int(__import__("os").environ.get("SGLANG_OPT_ERGO_SP_FUSED_MIN_TOKENS") or 0) > 0:
+    # SGLANG_OPT_ERGO_SP_FUSED_MIN_TOKENS: fused row-sharded extend passes.
+    from sglang.srt.layers.communication import ergo_sp_fused as _spf
+
+    _spf.install(__import__("sys").modules[__name__])
+
+
 def _checkpoint_weight_names(model: nn.Module) -> set[str]:
     sfx = _SHARED_EXPERT_WEIGHT_SUFFIXES
     names = {
