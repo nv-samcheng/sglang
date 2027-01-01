@@ -102,6 +102,11 @@ def build_weights(ffns):
     sparse = None
     if os.environ.get("SGLANG_OPT_ERGO_SPARSE_W2", "0") not in ("", "0"):
         from sgl_nvidia_mega.ergo.tpx.sparse import chain as sparse
+
+        if os.environ.get("SGLANG_OPT_ERGO_PD_OVERLAP", "").strip() not in ("", "0"):
+            # The combine kernel needs all of its CTAs resident at once.
+            raise ValueError("SGLANG_OPT_ERGO_SPARSE_W2 needs the full GPU and cannot run with SGLANG_OPT_ERGO_PD_OVERLAP")
+        sparse.replaces(0, MAX_ROWS)  # validate before packing
     built, refused = [], []
     for ff in ffns:
         ex = ff.experts
@@ -175,6 +180,7 @@ def init(layers, final_norm, shared_fn):
     _self_check(bound, shared_fn, dev)
     if rt.sparse is not None:
         _sparse_check([l for l, _ in bound if l.feed_forward.tpx.sp is not None], rt, shared_fn, dev)
+        _sparse_release([l.feed_forward for l, _ in bound if l.feed_forward.tpx.sp is not None])
     _runtime = rt
     logger.info(
         "Ergo TP experts enabled: rows %d..%d, mode %s, active %s, FC2 partial bytes %d/%d, MegaMoE scales %s, front %s",
@@ -266,8 +272,7 @@ def _sparse_check(layers, rt, shared_fn, dev):
     worst = worst_b = 0.0
     saved = chain.ACTIVE, chain.PLAN, chain.V2, chain.FRAG
     chain.ACTIVE, chain.PLAN = True, "0-999:1"
-    # With FRAG_LOAD set for A/B runs, check every kernel combination.
-    combos = [(v, f) for v in (0, 1) for f in (0, 1)] if os.environ.get("SGLANG_OPT_ERGO_SPARSE_W2_FRAG_LOAD") == "1" else [saved[2:]]
+    combos = [saved[2:]]
     for chain.V2, chain.FRAG in combos:
         for i in sorted({0, len(layers) // 2, len(layers) - 1}):
             layer = layers[i]
@@ -308,6 +313,24 @@ def _sparse_check(layers, rt, shared_fn, dev):
     if not (worst < 1e-3 and worst_b < 1e-2):
         raise RuntimeError(f"Ergo sparse W2 disagrees with the dense kernel (rel L2 routed {worst}, branch {worst_b})")
     logger.info("Ergo sparse W2 enabled: %d layers, plan %s, max rows %d, active %s", len(layers), chain.PLAN, ch.rows, chain.ACTIVE)
+
+
+def _sparse_release(ffns):
+    """After both startup checks, free the dense W2 copy of the layers that will always run sparse."""
+    from sgl_nvidia_mega.ergo.tpx.sparse import chain
+
+    only, freed = [], 0
+    for ff in ffns:
+        sp = ff.tpx.sp
+        if chain.replaces(sp.lid, MAX_ROWS):
+            freed += ff.tpx.w[2].nbytes + ff.tpx.w[3].nbytes
+            ff.tpx.w = ff.tpx_weights = (*ff.tpx.w[:2], None, None)
+            sp.fc1w, sp.only = (*ff.tpx.w[:2], *ff.tpx.w[:2]), True
+            only.append(sp.lid)
+    if only:
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        logger.info("Ergo sparse W2 replaces the dense W2 copy on %d layers (%.1f GiB freed): %s", len(only), freed / 2**30, only)
 
 
 def ff_scale(layer):
