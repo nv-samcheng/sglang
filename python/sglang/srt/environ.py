@@ -3571,6 +3571,13 @@ class Envs:
     # padding rows to no expert), so --cuda-graph-max-bs-prefill can cover large
     # extends. Off: graph passes keep the replicated path.
     SGLANG_OPT_ERGO_SP_PREFILL_GRAPH = EnvBool(False)
+    # Bit-preserving rescheduling of TP8 MegaMoE sequence-parallel extends of
+    # 2048-16384 tokens on GB300 (layers/communication/ergo_sp_exact.py).
+    # OVERLAP: the shared expert's reduce-scatter beside MegaMoE. QKV, UP: project
+    # local rows with the full weight (10 and 7.9 GiB per GPU) and exchange columns.
+    SGLANG_OPT_ERGO_SP_EXACT_OVERLAP = EnvBool(False)
+    SGLANG_OPT_ERGO_SP_EXACT_QKV = EnvBool(False)
+    SGLANG_OPT_ERGO_SP_EXACT_UP = EnvBool(False)
 
     # ===================================================================
     # Symmetric memory

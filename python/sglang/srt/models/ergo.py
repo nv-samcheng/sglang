@@ -2153,6 +2153,16 @@ def _rms_norm_rows_(rows: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Te
     return rows if rows.shape[0] == 0 else fused_rmsnorm(rows, w, eps, inplace=True)
 
 
+if (
+    envs.SGLANG_OPT_ERGO_SP_EXACT_OVERLAP.get()
+    or envs.SGLANG_OPT_ERGO_SP_EXACT_QKV.get()
+    or envs.SGLANG_OPT_ERGO_SP_EXACT_UP.get()
+):
+    from sglang.srt.layers.communication import ergo_sp_exact as _spx
+
+    _spx.install(__import__("sys").modules[__name__])
+
+
 def _checkpoint_weight_names(model: nn.Module) -> set[str]:
     sfx = _SHARED_EXPERT_WEIGHT_SUFFIXES
     names = {
