@@ -334,7 +334,7 @@ class TargetVerifyExecutor:
         # the main stream, identically on every rank.
         tp_columns = model.commit_proj_tp_columns_ready(hidden)
         if tp_columns and _tail.ENABLED:
-            tp_columns = bool(_tail.CFG.cols)
+            tp_columns = _tail.cols_allowed(model, hidden, self._commit_side_stream(hidden.device))
         side = self._commit_side_stream(hidden.device)
         side.wait_stream(main)
         with torch.cuda.stream(side), torch.inference_mode():

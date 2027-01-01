@@ -35,6 +35,8 @@ DEFAULTS = dict(
     max_bs=MAX_BS,  # largest owned batch
     mask=1,  # sparse verify mask
     cols=1,  # commit projection on this rank's fc output columns
+    cols_max_rows=112,  # largest row count on columns (0 = no limit)
+    cols_check=1,  # per row count, keep columns only if the first use matches the replicated fc bit for bit
     # Draft logits exchange: "late" with the target rows, "sync" before the target
     # replay, "cols" a full column gather, "stock" the original pull and transpose.
     draft="late",
@@ -65,6 +67,55 @@ CFG = SimpleNamespace(**_load_cfg())
 CROSS = None
 
 _module = None
+_COLS_EXACT = {}
+
+
+def _bits(x):
+    return x.contiguous().view(torch.int16)
+
+
+def cols_allowed(model, hidden, side):
+    """Whether this step's commit projection runs on columns. Collective on the
+    first use of each row count; every rank reaches the same answer."""
+    if not CFG.cols:
+        return False
+    rows = int(hidden.shape[0])
+    if CFG.cols_max_rows and rows > CFG.cols_max_rows:
+        return False
+    if not CFG.cols_check:
+        return True
+    ok = _COLS_EXACT.get(rows)
+    if ok is None:
+        import torch.distributed as dist
+        from sglang.srt.runtime_context import get_parallel
+
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side), torch.inference_mode():
+            start, end = model._commit_proj_columns
+            g = torch.Generator(device=hidden.device).manual_seed(rows)
+            probe = torch.randn(hidden.shape, device=hidden.device, generator=g).to(hidden.dtype)
+            bad = 0
+            for x in (hidden, probe):
+                ref = model.project_target_hidden(x)
+                raw = model.fc(x)[:, start:end]
+                matmul = torch.backends.cuda.matmul
+                old = matmul.allow_bf16_reduced_precision_reduction
+                if old:
+                    matmul.allow_bf16_reduced_precision_reduction = False
+                try:
+                    local = torch.nn.functional.linear(x, model.fc.weight[start:end])
+                finally:
+                    if old:
+                        matmul.allow_bf16_reduced_precision_reduction = True
+                out = model.project_target_hidden_tp_columns(x)
+                bad += int((_bits(raw) != _bits(local)).sum()) + int((_bits(ref) != _bits(out)).sum())
+        side.synchronize()
+        total = torch.tensor([bad], dtype=torch.int64)
+        dist.all_reduce(total, group=get_parallel().tp_group.cpu_group)
+        ok = _COLS_EXACT[rows] = int(total) == 0
+        logger.info("Ergo commit columns check: %d rows, %d differing words, %s",
+                    rows, int(total), "on" if ok else "off")
+    return ok
 
 
 def kernels():
