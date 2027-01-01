@@ -91,6 +91,10 @@ from sglang.srt.utils import is_flashinfer_available, print_info_once
 
 logger = logging.getLogger(__name__)
 
+_late_intake = None
+if envs.SGLANG_OPT_DISAGG_PREFILL_LATE_INTAKE_MS.get() > 0:
+    from sglang.srt.disaggregation import late_intake as _late_intake
+
 if is_flashinfer_available():
     import flashinfer
 
@@ -111,6 +115,7 @@ _XQA_SEMAPHORE_BYTES = 8 * 1024 * 1024
 # FP8 K/V (_bf16q_fp8kv_context; requests are grouped under it, a longer request gets
 # its own group).
 _BF16Q_FP8KV_SCRATCH_TOKENS = 262144
+_CTX_HOST_OFFSETS = envs.SGLANG_OPT_TRTLLM_MHA_CTX_HOST_OFFSETS.get()
 # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_BF16_STAGES=auto: per-batch kv_stages of the
 # BF16 SWA Prims-TS family (Ergo TP8 per-rank shape: 8 q / 1 KV head, window 511,
 # verify q_len 4-8) from a GB300 L0 cold sweep (us per call, auto
@@ -388,6 +393,8 @@ class TRTLLMMHAMetadata:
     # Prefix before trailing one-token requests; -1 means there is no decode tail.
     mixed_prefill_reqs: int = -1
     mixed_prefill_tokens: int = 0
+    # Host copy of cu_seqlens_q (SGLANG_OPT_TRTLLM_MHA_CTX_HOST_OFFSETS).
+    cu_seqlens_q_host: Optional[list[int]] = None
     # fmha_v2 prefill: the (row, column) of each page-table entry the batch
     # reads, in copy order, and the block table over that copy.
     fmha_v2_copy_rows: torch.Tensor = None
@@ -2577,6 +2584,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 )
             else:
                 metadata.cu_seqlens_q = metadata.cu_seqlens_k
+            if _CTX_HOST_OFFSETS and batch_size > 1:
+                metadata.cu_seqlens_q_host = self._host_cu_seqlens_q(forward_batch)
             if self.use_fmha_v2 and not forward_batch.forward_mode.is_draft_extend_v2():
                 self._init_fmha_v2_batch_pages(metadata, forward_batch)
 
@@ -2968,6 +2977,42 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             return None
         return [int(x) for x in cpu[: cache_seqlens.shape[0]].tolist()]
 
+    @staticmethod
+    def _host_cu_seqlens_q(forward_batch: ForwardBatch) -> Optional[list[int]]:
+        """cu_seqlens_q of a plain extend batch, from the host lengths its device
+        tensors were built from; None when those lengths are absent or disagree."""
+        q_lens = forward_batch.extend_seq_lens_cpu
+        prefix_lens = forward_batch.extend_prefix_lens_cpu
+        seq_lens = forward_batch.seq_lens_cpu
+        if (
+            forward_batch.forward_mode != ForwardMode.EXTEND
+            or forward_batch.spec_info is not None
+            or q_lens is None
+            or prefix_lens is None
+            or seq_lens is None
+            or {len(q_lens), len(prefix_lens), len(seq_lens)}
+            != {forward_batch.batch_size}
+        ):
+            return None
+        offsets = [0]
+        for q, p, n in zip(q_lens, prefix_lens, seq_lens.tolist()):
+            if q <= 0 or p < 0 or p + q != n:
+                return None
+            offsets.append(offsets[-1] + int(q))
+        return offsets
+
+    def _group_cu_seqlens_q(self, cu_seqlens_q, batch: int, rows: int) -> list[int]:
+        md = self.forward_metadata
+        host = md.cu_seqlens_q_host
+        if (
+            host is not None
+            and len(host) > batch
+            and cu_seqlens_q.data_ptr() == md.cu_seqlens_q.data_ptr()
+            and host[batch] <= rows
+        ):
+            return host
+        return [int(x) for x in cu_seqlens_q.tolist()]
+
     def _bf16q_fp8kv_context(
         self,
         q: torch.Tensor,
@@ -3010,7 +3055,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 start, tokens = i, 0
             tokens += n
         groups.append((start, batch))
-        cu_q_cpu = None if len(groups) == 1 else [int(x) for x in cu_seqlens_q.tolist()]
+        if len(groups) == 1:
+            cu_q_cpu = None
+        elif _CTX_HOST_OFFSETS:
+            cu_q_cpu = self._group_cu_seqlens_q(cu_seqlens_q, batch, q.shape[0])
+        else:
+            cu_q_cpu = [int(x) for x in cu_seqlens_q.tolist()]
         for r0, r1 in groups:
             k_bf16, v_bf16, tables = gather_dequant_fp8_pages(
                 k_cache,
@@ -3179,6 +3229,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         save_kv_cache=True,
         **kwargs,
     ):
+        if _late_intake is not None and not self.is_draft_runner:
+            _late_intake.mark(layer.layer_id)
         cp_active = is_cp_active(forward_batch)
         uses_native_fp4 = self._forward_extend_uses_native_fp4(forward_batch)
         if uses_native_fp4 and cp_active:
