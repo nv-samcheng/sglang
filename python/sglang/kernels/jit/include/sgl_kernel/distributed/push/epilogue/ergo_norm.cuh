@@ -5,6 +5,8 @@
 #include <sgl_kernel/distributed/push/epilogue/common.cuh>
 #include <sgl_kernel/distributed/push/prologue/common.cuh>
 
+#include <type_traits>
+
 namespace sglang::device::distributed::push {
 
 using tvm::ffi::TensorView;
@@ -173,6 +175,95 @@ struct ErgoNormResidualNorm {
   const Params& m_params;
   uint32_t m_vid;
   ergo::BlendInputs m_in;
+};
+
+/// One CTA per 8192-element row. Preserve the original eight CTAs' reduction
+/// order (four warp sums per group, then eight group sums) in local memory.
+template <uint32_t kClusterSize, uint32_t kNumWarps>
+struct ErgoSingleCtaSums {
+  alignas(16) float warp_sum[2][kNumWarps];
+  alignas(16) float group_sum[2][8];
+
+  SGL_DEVICE void init() {}
+  SGL_DEVICE void wait_peers() const {}
+
+  SGL_DEVICE float sum(float value, uint32_t index) {
+    static_assert(kClusterSize == 1 && kNumWarps == 32);
+    value = warp::reduce_sum(value);
+    if (threadIdx.x % 32 == 0) warp_sum[index][threadIdx.x / 32] = value;
+    __syncthreads();
+    if (threadIdx.x < 8) {
+      float subtotal = 0.0f;
+#pragma unroll
+      for (uint32_t w = 0; w < 4; ++w) {
+        subtotal = __fadd_rn(subtotal, warp_sum[index][4 * threadIdx.x + w]);
+      }
+      group_sum[index][threadIdx.x] = subtotal;
+    }
+    __syncthreads();
+    float total = 0.0f;
+#pragma unroll
+    for (uint32_t g = 0; g < 8; ++g) {
+      total = __fadd_rn(total, group_sum[index][g]);
+    }
+    return total;
+  }
+};
+
+/// Delay the branch and next-norm loads until the rank sum is available.
+/// For one CTA, keep only the scaled residual across the push.
+template <bool kSingleCta>
+struct ErgoDelayedNorm {
+ public:
+  using Params = ErgoBoundaryParams;
+  template <uint32_t C, uint32_t W>
+  using Smem = std::conditional_t<kSingleCta, ErgoSingleCtaSums<C, W>, ClusterRowSum<C, W, 2>>;
+
+  SGL_DEVICE ErgoDelayedNorm(const Params& p, uint32_t row, uint32_t col, uint32_t vid)
+      : m_params(p), m_row(row), m_col(col), m_vid(vid) {
+    if constexpr (kSingleCta) {
+      ergo::F8 rc, residual;
+      rc.load(p.residual_coefficient, col);
+      residual.load(p.residual, vid);
+#pragma unroll
+      for (uint32_t i = 0; i < 8; ++i) {
+        m_scaled.v[i] = __fmul_rn(rc.v[i], residual.v[i]);
+      }
+    }
+  }
+
+  template <typename SmemT>
+  SGL_DEVICE void store(const VecStorage<bf16_t>& x, SmemT& smem) const {
+    // Limit register lifetimes by keeping the loads below the push.
+    asm volatile("" ::: "memory");
+    if constexpr (!kSingleCta) {
+      ErgoNormResidualNorm<8192>{m_params, m_row, m_col, m_vid}.store(x, smem);
+    } else {
+      smem.wait_peers();
+      const auto branch = ergo::F8::from_bf16(x);
+      const auto r = ergo::rms_factor<8192>(smem.sum(branch.square_sum(), 0), m_params.eps);
+      asm volatile("" ::: "memory");
+      ergo::F8 bc, bw;
+      bc.load(m_params.branch_coefficient, m_col);
+      bw.load(m_params.branch_norm_weight, m_col);
+      auto residual = m_scaled;
+#pragma unroll
+      for (uint32_t i = 0; i < 8; ++i) {
+        const auto nb = __fmul_rn(__fmul_rn(branch.v[i], r), bw.v[i]);
+        residual.v[i] = __fmaf_rn(bc.v[i], nb, residual.v[i]);
+      }
+      residual.store(m_params.residual_out, m_vid);
+      const auto r2 = ergo::rms_factor<8192>(smem.sum(residual.square_sum(), 1), m_params.eps);
+      ergo::F8 next;
+      next.load(m_params.next_norm_weight, m_col);
+      ergo::next_norm(residual, r2, next).store(m_params.next_input, m_vid);
+    }
+  }
+
+ private:
+  const Params& m_params;
+  uint32_t m_row, m_col, m_vid;
+  ergo::F8 m_scaled;
 };
 
 /// The shared memory of `ErgoMoeOutNormResidualNorm`: three row sums and the routed half's reduced vectors.

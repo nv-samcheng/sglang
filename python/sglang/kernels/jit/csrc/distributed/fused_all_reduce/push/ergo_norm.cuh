@@ -9,6 +9,7 @@
 
 #include "launch.cuh"
 #include <cstdint>
+#include <type_traits>
 
 namespace sglang::host::distributed::push {
 
@@ -74,7 +75,8 @@ template <
     uint32_t kClusterSize,
     bool kUsePDL,
     bool kTriggerAfterPush,
-    bool kTwoShot = false>
+    bool kTwoShot = false,
+    bool kDelayed = false>
 void all_reduce_ergo_norm_residual_norm(
     CommunicatorRef comm,
     TensorView partial,
@@ -87,7 +89,9 @@ void all_reduce_ergo_norm_residual_norm(
     TensorView next_input,
     float eps) {
   using Pro = Load;
-  using Epi = ErgoNormResidualNorm<kHiddenSize>;
+  static_assert(
+      !kDelayed || (kTwoShot && kWorldSize == 8 && kHiddenSize == 8192 && (kClusterSize == 1 || kClusterSize == 8)));
+  using Epi = std::conditional_t<kDelayed, ErgoDelayedNorm<kClusterSize == 1>, ErgoNormResidualNorm<kHiddenSize>>;
   CallShape shape;
   const auto pro = Pro::make_params(shape, partial, kHiddenSize);
   const auto epi = ergo_detail::make_params<kHiddenSize>(

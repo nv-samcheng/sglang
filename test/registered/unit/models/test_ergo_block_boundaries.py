@@ -30,6 +30,7 @@ class TestErgoBoundaryKnobs(CustomTestCase):
         self.assertEqual(envs.SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_MIN_ROWS_ATTN.get(), 0)
         self.assertFalse(envs.SGLANG_OPT_ERGO_AR_NORM_TRIGGER_AFTER_PUSH.get())
         self.assertFalse(envs.SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_TRIGGER_AFTER_PUSH.get())
+        self.assertFalse(envs.SGLANG_OPT_ERGO_AR_NORM_DELAYED.get())
         self.assertFalse(envs.SGLANG_OPT_DFLASH_AR_NORM_FUSION.get())
         self.assertFalse(envs.SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE.get())
         self.assertFalse(envs.SGLANG_OPT_ERGO_PE_PUSH_BOUNDARY.get())
@@ -65,12 +66,28 @@ def _fake_model(lease=True, split_ok=True):
     )
     return SimpleNamespace(
         ar_norm_lease=lease_ if lease else None,
+        ar_norm_row_bytes=4 * 8192,
         shared_split_ok=split_ok,
         config=SimpleNamespace(hidden_size=8192),
     )
 
 
 class TestErgoArNormComm(CustomTestCase):
+    def test_delayed_uses_one_bf16_row(self):
+        from sglang.srt.models import ergo
+
+        model = _fake_model()
+        req = model.ar_norm_lease.request
+        req.push_slot_bytes = 2 << 20
+        fb = SimpleNamespace(forward_mode=_mode(verify=True))
+        comm = ergo.ErgoModel._ar_norm_comm
+        with mock.patch.multiple(ergo, _AR_NORM_FUSION=True, _AR_NORM_MAX_TOKENS=128):
+            self.assertIsNone(comm(model, fb, 128))
+            self.assertEqual(comm(model, fb, 128, delayed=True), "comm")
+            self.assertIsNone(comm(model, fb, 129, delayed=True))
+            req.push_slot_bytes -= 1
+            self.assertIsNone(comm(model, fb, 128, delayed=True))
+
     def _comm(self, rows, lease=True, on=True, **mode):
         from sglang.srt.models import ergo
 

@@ -572,13 +572,15 @@ def all_reduce_ergo_norm_residual_norm(
     cluster_size: int,
     trigger_after_push: bool = False,
     two_shot: bool = False,
+    delayed: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``ergo_norm_residual_norm(allreduce(partial), residual, ...)``: ``partial
     [T, H]`` bf16, ``residual [T, H]`` fp32, the weights and coefficients fp32
     ``[H]``. Multicast push when the plane has a multicast VA; ``two_shot``: the
     unicast 2-shot push (the row's owner sums and returns the bf16 sum).
     ``trigger_after_push``: the PDL trigger right after the (first) push instead
-    of after the epilogue.
+    of after the epilogue. ``delayed`` loads weights after the TP8 push.
+    One or eight CTAs per row use the original eight-CTA reduction order.
 
     :returns: ``(residual_out, next_input)``, fp32 and bf16 ``[T, H]``.
     """
@@ -586,13 +588,19 @@ def all_reduce_ergo_norm_residual_norm(
     next_input = torch.empty_like(partial)
     if partial.shape[0] == 0:
         return residual_out, next_input
+    args = _ergo_push_args(trigger_after_push, two_shot)
+    if delayed:
+        if not (two_shot and comm.world_size == 8 and partial.shape[1] == 8192):
+            raise ValueError("Ergo delayed loads require TP8 two-shot push at H8192")
+        args = (*args, True)
+        cluster_size = 8 if partial.shape[0] <= 104 else 1
     _module(
         "ergo_norm",
         "all_reduce_ergo_norm_residual_norm",
         comm.world_size,
         partial.shape[1],
         cluster_size,
-        *_ergo_push_args(trigger_after_push, two_shot),
+        *args,
     ).run(
         comm,
         partial,

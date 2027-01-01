@@ -343,7 +343,29 @@ def _log_shared_split(lease, hidden_size: int) -> bool:
     return True
 
 
-def _ar_norm_row_bytes(layers, hidden_size: int) -> int:
+def _delayed_ar_rows(layers, hidden_size: int, dtype):
+    """MegaMoE rows for the GB300 two-shot attention boundary with delayed loads."""
+    if not envs.SGLANG_OPT_ERGO_AR_NORM_DELAYED.get():
+        return ()
+    p = get_parallel()
+    if (
+        not _PE8_MEGA
+        and dtype == torch.bfloat16
+        and not is_dp_attention_enabled()
+        and current_arch().is_sm(10, 3)
+        and _AR_NORM_TWO_SHOT_TRIGGER
+        and p.tp_size == p.attn_tp_size == p.moe_ep_size == 8
+        and _ar_norm_row_bytes(layers, hidden_size, delayed=True) == 2 * hidden_size
+    ):
+        return tuple(
+            n
+            for n in (80, 88, 96, 104, 112, 120, 128)
+            if 0 < _AR_NORM_TWO_SHOT_ATTN <= n <= _AR_NORM_MAX_TOKENS
+        )
+    return ()
+
+
+def _ar_norm_row_bytes(layers, hidden_size: int, *, delayed=False) -> int:
     """Largest push row across the target's fused all-reduce boundaries."""
     # All-reduce EP can pack shared and routed partials in a single 2H row.
     # Under MegaMoE, forward_partials returns None on every MoE layer. The WO
@@ -351,7 +373,7 @@ def _ar_norm_row_bytes(layers, hidden_size: int) -> int:
     packed = 4 * hidden_size
     if not (
         _AR_NORM_FUSION
-        and envs.SGLANG_OPT_ERGO_AR_NORM_MEGA_ROWS.get()
+        and (delayed or envs.SGLANG_OPT_ERGO_AR_NORM_MEGA_ROWS.get())
         and hidden_size == 8192
         and get_parallel().tp_size in (6, 8)
         and get_moe_a2a_backend().is_megamoe()
@@ -365,8 +387,9 @@ def _ar_norm_row_bytes(layers, hidden_size: int) -> int:
     if not moe or any(ff.allreduce_ep or not ff.use_mega_moe for ff in moe):
         return packed
     logger.info(
-        "SGLANG_OPT_ERGO_AR_NORM_MEGA_ROWS enabled for %d MegaMoE layers, "
+        "SGLANG_OPT_ERGO_AR_NORM_%s enabled for %d MegaMoE layers, "
         "%d bytes per attention row",
+        "DELAYED" if delayed else "MEGA_ROWS",
         len(moe),
         2 * hidden_size,
     )
@@ -484,6 +507,9 @@ class ErgoModel(nn.Module):
         # Set after loading (SGLANG_OPT_ERGO_AR_NORM_FUSION / _SHARED_AR_SPLIT_PHASE).
         self.ar_norm_lease = None
         self.ar_norm_row_bytes = _ar_norm_row_bytes(self.layers, c.hidden_size)
+        self.delayed_ar_rows = _delayed_ar_rows(
+            self.layers, c.hidden_size, self.compute_dtype
+        )
         self.shared_split_ok = False
 
     @torch.no_grad()
@@ -495,8 +521,16 @@ class ErgoModel(nn.Module):
         next_norms = [layer.attention_norm for layer in self.layers[1:]] + [self.norm]
         # SGLANG_OPT_ERGO_AR_NORM_FUSION: the push communicator and the attention
         # boundary's algorithm, once per forward (not in sequence-parallel extends)
-        ar_comm = self._ar_norm_comm(forward_batch, n) if sp is None else None
+        delayed = (
+            sp is None
+            and n in self.delayed_ar_rows
+            and forward_batch.forward_mode.is_target_verify()
+            and n == 8 * forward_batch.batch_size
+        )
+        ar_comm = self._ar_norm_comm(forward_batch, n, delayed) if sp is None else None
         ar = {"ar_comm": ar_comm, "ar_two_shot": 0 < _AR_NORM_TWO_SHOT_ATTN <= n}
+        if delayed:
+            ar["ar_delayed"] = True
         # SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE: the split shared all-reduce's
         # communicator, once per forward
         ar["ar_split"] = (
@@ -520,7 +554,7 @@ class ErgoModel(nn.Module):
             return hidden, packed
         return hidden, aux or None
 
-    def _ar_norm_comm(self, fb, num_tokens: int):
+    def _ar_norm_comm(self, fb, num_tokens: int, delayed=False):
         """The push communicator of the fused TP boundaries for this batch, or None
         (SGLANG_OPT_ERGO_AR_NORM_FUSION). The same on every rank."""
         lease = self.ar_norm_lease
@@ -528,6 +562,12 @@ class ErgoModel(nn.Module):
             return None
         if not 1 <= num_tokens <= _AR_NORM_MAX_TOKENS:
             return None
+        if delayed:
+            if not fb.forward_mode.is_target_verify():
+                return None
+            if num_tokens * 2 * self.config.hidden_size > lease.request.push_slot_bytes:
+                return None
+            return lease.get_communicator()
         if not (fb.forward_mode.is_decode() or fb.forward_mode.is_target_verify()):
             return None
         # PE8 pushes a BF16 shared partial and an FP32 routed partial.
@@ -763,6 +803,7 @@ class ErgoBlock(nn.Module):
         ar_comm=None,
         ar_two_shot=False,
         ar_split=None,
+        ar_delayed=False,
     ):
         """With `sp` (a sequence-parallel extend), res, x and both outputs hold
         this rank's rows only. With `ar_comm` (SGLANG_OPT_ERGO_AR_NORM_FUSION;
@@ -777,7 +818,9 @@ class ErgoBlock(nn.Module):
         if ar_comm is not None:
             partial = self.attention(x, pos, fb, skip_all_reduce=True)
             bd = (an, ar, self.ffn_norm)
-            res, ffn_in = _ar_norm_boundary(ar_comm, partial, res, *bd, ar_two_shot)
+            res, ffn_in = _ar_norm_boundary(
+                ar_comm, partial, res, *bd, ar_two_shot, ar_delayed
+            )
             parts = self.feed_forward.forward_partials(ffn_in, fb) if moe else None
             if parts is not None:
                 return self._ar_norm_moe_boundary(ar_comm, *parts, res, next_norm)
@@ -2176,7 +2219,9 @@ def _blend(br, res, bn: ErgoRMSNorm, blend: ErgoResidual, nn_: ErgoRMSNorm):
     return ergo_norm_residual_norm(br, res, bn.weight, bc, rc, nn_.weight, eps=bn.eps)
 
 
-def _ar_norm_boundary(comm, partial, res, bn, blend, nn_, two_shot: bool):
+def _ar_norm_boundary(
+    comm, partial, res, bn, blend, nn_, two_shot: bool, delayed=False
+):
     """`_blend(allreduce(partial), res, bn, blend, nn_)` as one push kernel (2-shot
     with `two_shot`; SGLANG_OPT_ERGO_AR_NORM_FUSION)."""
     from sglang.kernels.ops.communication.fused_all_reduce import push
@@ -2193,6 +2238,7 @@ def _ar_norm_boundary(comm, partial, res, bn, blend, nn_, two_shot: bool):
         cluster_size=_ar_norm_cluster(partial.shape[1]),
         trigger_after_push=_AR_NORM_TWO_SHOT_TRIGGER if two_shot else _AR_NORM_TRIGGER,
         two_shot=two_shot,
+        delayed=delayed,
     )
 
 
