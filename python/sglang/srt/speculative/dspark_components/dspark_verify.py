@@ -222,6 +222,8 @@ class TargetVerifyExecutor:
         self._pending_commit_kv = None
         self._pending_commit_hidden = None
         self._pending_bundle_kv = None
+        if self._pre_projected(logits_output.hidden_states):
+            return
         if (
             run_compact
             or self.kv_injector is None
@@ -295,6 +297,18 @@ class TargetVerifyExecutor:
                 "DSpark commit projection runs on a side stream, overlapping the "
                 "accept (first step)."
             )
+
+    def _pre_projected(self, hidden) -> bool:
+        """Whether a verify step that rode a prefill pass came back with its
+        context rows already projected (SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS)."""
+        if (
+            hidden is None
+            or self.kv_injector is None
+            or not envs.SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS.get()
+        ):
+            return False
+        width = getattr(self.kv_injector.draft_model, "target_hidden_width", None)
+        return width is not None and hidden.shape[-1] != width
 
     def _begin_commit_hidden_projection(
         self,
@@ -692,6 +706,8 @@ class TargetVerifyExecutor:
             if bundle_kv is not None:
                 bundle_kv.record_stream(torch.cuda.current_stream())
                 extra["bundle_kv"] = bundle_kv
+        elif self._pre_projected(target_hidden):
+            extra["target_hidden_is_projected"] = True
         pending, self._pending_commit_kv = self._pending_commit_kv, None
         if pending is not None:
             # SGLANG_DSPARK_OVERLAP_COMMIT_PROJ: join the side-stream projection; its

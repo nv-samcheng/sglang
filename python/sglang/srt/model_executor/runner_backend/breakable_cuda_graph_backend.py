@@ -64,6 +64,13 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.runner.shape_key import ShapeKey
 
 
+def _aux_kind(output: Any):
+    if isinstance(output, tuple) and len(output) == 2:
+        aux = output[1]
+        return len(aux) if isinstance(aux, list) else type(aux)
+    return None
+
+
 class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend):
     """Segmented capture: graphs break at attention / mamba boundaries;
     attention metadata is recomputed at replay outside captured segments.
@@ -99,6 +106,10 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 self._model_runner.token_to_kv_pool
             )
         self._shared_output_buffer: Optional[Any] = None
+        # SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS: buckets that return projected
+        # draft rows and buckets that return raw captures keep separate buffers.
+        self._alt_output_buffer: Optional[Any] = None
+        self._alt_output_rows = 0
         self._precarve = GraphPoolPrecarve()
         self._memory_saver_adapter: Optional[Any] = TorchMemorySaverAdapter.create(
             enable=enable_memory_saver and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
@@ -128,6 +139,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         set_graph_pool_id(self._pool)
         self._capture_stream = stream
         self._shared_output_buffer = None
+        self._alt_output_buffer = None
         self.begin_cuda_graph_capture()
         try:
             with self.replay_session():
@@ -167,7 +179,16 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             self._shared_output_buffer = self._alloc_full_buffer(
                 warmup_out, capacity_rows
             )
+            self._alt_output_rows = capacity_rows
         buffer = self._shared_output_buffer
+        if envs.SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS.get() and _aux_kind(
+            warmup_out
+        ) != _aux_kind(buffer):
+            if self._alt_output_buffer is None:
+                self._alt_output_buffer = self._alloc_full_buffer(
+                    warmup_out, max(size, self._alt_output_rows)
+                )
+            buffer = self._alt_output_buffer
         with (
             self._hicache_graph_events.capture_scope()
             if self._hicache_graph_events is not None
@@ -323,3 +344,4 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         self._capture_inputs.clear()
         self._pool = None
         self._shared_output_buffer = None
+        self._alt_output_buffer = None
