@@ -1115,6 +1115,22 @@ class Envs:
     # per host full token. Unset splits the size by the device pools' bytes, so the
     # host pools keep --swa-full-tokens-ratio.
     SGLANG_HICACHE_SWA_HOST_RATIO = EnvFloat(None)
+    # Extend HiCache host pools with host DRAM of other nodes in the NVLink
+    # domain (mem_cache/pool_host/fabric_host.py). Comma-separated lender
+    # host[:port] list; empty disables.
+    SGLANG_OPT_HICACHE_FABRIC_LENDERS = EnvStr("")
+    # Remote GB each borrowing rank may map. Whatever the lenders cannot back
+    # stays in local memory.
+    SGLANG_OPT_HICACHE_FABRIC_GB = EnvFloat(0.0)
+    # Local GB per rank that the local/remote split aims at; -1 uses the
+    # measured headroom.
+    SGLANG_OPT_HICACHE_FABRIC_LOCAL_GB = EnvFloat(-1.0)
+    # Thread blocks per transfer kernel on fabric-backed pools. The stock 2 leave
+    # remote reads latency-bound (25 GB/s); 8 reach ~90 GB/s. 0 keeps the stock value.
+    SGLANG_OPT_HICACHE_FABRIC_BLOCK_QUOTA = EnvInt(8)
+    # GB of this host's DRAM to lend; >0 starts a lender beside the server.
+    SGLANG_OPT_HICACHE_FABRIC_LEND_GB = EnvFloat(0.0)
+    SGLANG_OPT_HICACHE_FABRIC_PORT = EnvInt(18950)
     SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR = EnvStr(None)
     # File-backend LRU eviction (opt-in; sizes accept SI/IEC suffixes, "0" disables).
     SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE = EnvStr(None)

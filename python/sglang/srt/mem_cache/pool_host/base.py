@@ -20,9 +20,11 @@ from sglang.srt.mem_cache.pool_host._kvcacheio import (
     xpu_transfer_ops_take_row_stride,
 )
 from sglang.srt.mem_cache.pool_host.common import (
+    FabricHostTensorAllocator,
     HostTensorAllocator,
     _cuda_host_unregister,
     device_uses_allocator,
+    fabric_remote_bytes,
     get_allocator_from_storage,
     hip_host_memory_is_gtt,
 )
@@ -254,7 +256,7 @@ def host_memory_budget_plain_hugetlb(
 
         plain_share = clamp_plain_budget(plain=plain // ranks, allocator=allocator)
         return plain_share, pool // ranks
-    return plain // ranks, pool // ranks
+    return plain // ranks + fabric_remote_bytes(allocator), pool // ranks
 
 
 def host_memory_budget_from_plain_hugetlb(
@@ -585,6 +587,8 @@ class HostKVCache(abc.ABC):
                 if buf is not None:
                     _cuda_host_unregister(buf)
         self.kv_buffer = None
+        if isinstance(getattr(self, "allocator", None), FabricHostTensorAllocator):
+            self.allocator.release()
 
     # Bytes between strided device KV rows; None (the default, and what a pool
     # built without `_init_device_row_stride` keeps) means packed rows.
