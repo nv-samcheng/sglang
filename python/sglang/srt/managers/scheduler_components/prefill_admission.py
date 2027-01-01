@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
@@ -218,6 +219,46 @@ def windows_retire_behind_checkpoints(tree_cache: Optional[BasePrefixCache]) -> 
         and tree_cache.window_sub_pools()
         and tree_cache.window_checkpoint_interval() > 0
     )
+
+
+_exact_span_stats = {"n": 0, "tokens": 0, "waits": [], "other": [], "failed": 0}
+
+
+def _quantile(values: list, f: float) -> float:
+    values = sorted(values)
+    return values[min(len(values) - 1, int(f * len(values)))] if values else 0.0
+
+
+def _count_exact_span(req: Req, hidden: int) -> None:
+    """Log how many admissions had a hidden load-back span and how long they
+    queued. Wait quantiles cover the admissions since the previous report."""
+    st = _exact_span_stats
+    entered = req.time_stats.wait_queue_entry_time
+    wait = time.perf_counter() - entered if entered else 0.0
+    if not hidden:
+        st["other"].append(wait)
+        return
+    st["n"] += 1
+    st["tokens"] += hidden
+    st["waits"].append(wait)
+    st["failed"] += req.host_loaded_length == 0
+    if st["n"] == 1 or st["n"] % 50 == 0:
+        w, o = st["waits"], st["other"]
+        logger.info(
+            "Exact load-back span (%s): affected=%d others=%d hidden_tokens=%d "
+            "refused=%d wait_p50/p90=%.3f/%.3f others_wait_p50/p90=%.3f/%.3f",
+            "fixed" if envs.SGLANG_OPT_EXACT_LOAD_BACK_SPAN.get() else "observed",
+            st["n"],
+            len(o),
+            st["tokens"],
+            st["failed"],
+            _quantile(w, 0.5),
+            _quantile(w, 0.9),
+            _quantile(o, 0.5),
+            _quantile(o, 0.9),
+        )
+        if st["n"] > 1:
+            st["waits"], st["other"] = [], []
 
 
 class PrefillAdder:
@@ -1213,11 +1254,25 @@ class PrefillAdder:
         # The temporary pin excludes this prefix from the evictable budget.
         # Selection itself neither allocates slots nor materializes host hits.
         with self._lock_node(req.last_node):
+            # Shape the admission by the span the load-back will expose. The KV
+            # charge (`total_tokens`) stays as conservative as before.
+            load_span = req.host_hit_length
+            hidden_span = 0
+            if (
+                envs.SGLANG_OPT_EXACT_LOAD_BACK_SPAN.get()
+                and req.hidden_load_back_span
+                and req.needs_host_load_back()
+                and self.dllm_config is None
+                and self.kv_shard_scratch_spec is None
+                and not self.memory_budget.prices_by_demand
+                and not self.memory_budget.requires_final_shape_check
+            ):
+                load_span += req.hidden_load_back_span
             admission = self._select_prefill_admission(
                 req,
                 total_tokens=total_tokens,
                 state_slots=state_slots,
-                host_hit_length=req.host_hit_length,
+                host_hit_length=load_span,
                 window_host_hit_lengths=req.window_host_hit_lengths,
                 truncation_align_size=truncation_align_size,
                 has_chunked_req=has_chunked_req,
@@ -1296,7 +1351,7 @@ class PrefillAdder:
                             req, pool="load_back_budget"
                         )
                         return AddReqResult.NO_TOKEN
-                    promised_host_hit = req.host_hit_length
+                    promised_host_hit = load_span
                     with self.memory_budget.load_back_scope(**load_budget):
                         loaded = self.tree_cache.init_load_back(
                             InitLoadBackParams(
@@ -1309,6 +1364,18 @@ class PrefillAdder:
                     return AddReqResult.OTHER
                 req.host_loaded_length, req.last_node = loaded
                 state_slots = self._state_slots_for_req(req)
+                if load_span != req.host_hit_length:
+                    hidden_span = load_span - req.host_hit_length
+                    if req.host_loaded_length:
+                        # The tree's own promise keeps its all-or-nothing check.
+                        promised_host_hit = min(
+                            promised_host_hit,
+                            max(req.host_hit_length, req.host_loaded_length),
+                        )
+                elif req.host_loaded_length > req.host_hit_length and (
+                    envs.SGLANG_LOG_HIDDEN_LOAD_BACK_SPAN.get()
+                ):
+                    hidden_span = req.host_loaded_length - req.host_hit_length
                 if 0 < req.host_loaded_length < promised_host_hit:
                     raise RuntimeError(
                         "HiCache load-back must commit all promised FULL tokens or none: "
@@ -1372,6 +1439,11 @@ class PrefillAdder:
                     return AddReqResult.OTHER
 
             self._commit_prefill_admission(req, admission, state_slots)
+            if (
+                envs.SGLANG_OPT_EXACT_LOAD_BACK_SPAN.get()
+                or envs.SGLANG_LOG_HIDDEN_LOAD_BACK_SPAN.get()
+            ):
+                _count_exact_span(req, hidden_span)
 
         # This verdict controls the next candidate, not the committed request.
         return self.budget_state()

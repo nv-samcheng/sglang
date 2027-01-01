@@ -859,6 +859,11 @@ class Envs:
     SGLANG_ENABLE_WAITING_PREFIX_REFRESH = EnvBool(True)
     # PD prefill: bootstrap-queued requests each refresh also touches; 0 skips them.
     SGLANG_WAITING_PREFIX_REFRESH_BOOTSTRAP_MAX = EnvInt(512)
+    # Rank and admit a request by the whole prefix its load-back will expose,
+    # including device-resident FULL rows behind a host-only window.
+    SGLANG_OPT_EXACT_LOAD_BACK_SPAN = EnvBool(False)
+    # Only count such requests and log their queue wait; scheduling is unchanged.
+    SGLANG_LOG_HIDDEN_LOAD_BACK_SPAN = EnvBool(False)
     SGLANG_INIT_NEW_TOKEN_RATIO = EnvFloat(0.7)
     SGLANG_MIN_NEW_TOKEN_RATIO_FACTOR = EnvFloat(0.14)
     SGLANG_NEW_TOKEN_RATIO_DECAY_STEPS = EnvInt(600)

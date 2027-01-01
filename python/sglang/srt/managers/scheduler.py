@@ -4474,6 +4474,9 @@ class Scheduler(
                 last_host_node = req.last_node
 
             matched_len = req.prefix_len + req.host_hit_length
+            if envs.SGLANG_OPT_EXACT_LOAD_BACK_SPAN.get():
+                # The fetched span is attached below last_host_node.
+                matched_len += req.hidden_load_back_span
             req.storage_prefetch_last_match_len = matched_len
 
             if (
@@ -4553,6 +4556,8 @@ class Scheduler(
         ):
             return False
         current_match_len = req.prefix_len + req.host_hit_length
+        if envs.SGLANG_OPT_EXACT_LOAD_BACK_SPAN.get():
+            current_match_len += req.hidden_load_back_span
         if current_match_len >= previous_match_len:
             return False
         if (
