@@ -2334,6 +2334,9 @@ class Envs:
     # MegaMoE keeps routed rows local. Count one BF16 H row when every MoE
     # layer uses MegaMoE without all-reduce EP. Keep the configured token cap.
     SGLANG_OPT_ERGO_AR_NORM_MEGA_ROWS = EnvBool(False)
+    # TP8 H8192 MegaMoE only. 0 keeps the stock workspace. With 64, 128 or
+    # 192, request the same 8 MiB layout and keep shared split at 128 rows.
+    SGLANG_OPT_ERGO_TP8_ATTN_AR_ROWS = EnvInt(0)
     # The attention boundary's 2-shot push from this many rows up (0 = never): each
     # row's owner rank (row % world) sums the ranks' partials in rank order and returns
     # the bf16 sum, so every rank runs the norms on the 1-shot kernel's bits (only the

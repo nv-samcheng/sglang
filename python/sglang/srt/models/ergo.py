@@ -174,6 +174,14 @@ _PE_LIMIT = 16 if _PE_T16 else 8
 # right after its wait.
 _SHARED_AR_SPLIT = envs.SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE.get()
 _SHARED_AR_SPLIT_MAX_ROWS = 160
+_TP8_AR_ROWS = envs.SGLANG_OPT_ERGO_TP8_ATTN_AR_ROWS.get()
+_TP8_AR_SLOT = 8 * 1024 * 1024
+if _TP8_AR_ROWS:
+    if _TP8_AR_ROWS not in (64, 128, 192) or _AR_NORM_MAX_TOKENS != 128:
+        raise ValueError("Unexpected TP8 attention limit or base token cap")
+    _AR_NORM_MAX_TOKENS = _TP8_AR_ROWS
+    # Preserve V3's original shared split limit of 2 MiB / 16 KiB.
+    _SHARED_AR_SPLIT_MAX_ROWS = 128
 _SHARED_AR_SPLIT_PUSH_CTAS = 2
 _SHARED_AR_SPLIT_PUSH_THREADS = 1024
 _SHARED_AR_SPLIT_PUSH_DELAY_US = 20
@@ -186,6 +194,30 @@ def _ar_norm_cluster(hidden_size: int) -> int:
     from sglang.srt.layers.communication.ar_fusion import get_cluster_size
 
     return get_cluster_size(hidden_size)
+
+
+def _validate_tp8_ar(m, hidden: int) -> None:
+    from sglang.srt.distributed.device_communicators import symm_workspace as sw
+
+    p = get_parallel()
+    if not (
+        not _PE8_MEGA
+        and p.tp_size == p.attn_tp_size == p.moe_ep_size == 8
+        and p.enable_shared_experts_attn_tp
+        and not is_dp_attention_enabled()
+        and current_arch().is_sm(10, 3)
+        and hidden == 8192
+        and m.ar_norm_row_bytes == 16384
+        and _ar_norm_cluster(hidden) == 8
+        and _AR_NORM_FUSION
+        and _AR_NORM_TWO_SHOT_ATTN == 17
+        and _SHARED_AR_SPLIT
+        and envs.SGLANG_OPT_DFLASH_AR_NORM_FUSION.get()
+        and envs.SGLANG_OPT_ERGO_AR_NORM_MEGA_ROWS.get()
+        and get_moe_a2a_backend().is_megamoe()
+        and sw.v2_push_slot_bytes(p.tp_group.cpu_group) == 2097152
+    ):
+        raise ValueError("Unexpected configuration for SGLANG_OPT_ERGO_TP8_ATTN_AR_ROWS")
 
 
 def _request_ar_norm_workspace(hidden_size: int):
@@ -211,7 +243,8 @@ def _request_ar_norm_workspace(hidden_size: int):
     from sglang.srt.distributed.device_communicators import symm_workspace as sw
 
     req = sw.WorkspaceRequest(
-        owner="ergo_all_reduce_norm", push_slot_bytes=sw.V2_PUSH_SLOT
+        owner="ergo_all_reduce_norm",
+        push_slot_bytes=_TP8_AR_SLOT if _TP8_AR_ROWS else sw.V2_PUSH_SLOT,
     )
     lease = sw.request_group_workspace(p.tp_group, req)
     if lease is None:
@@ -580,6 +613,8 @@ class ErgoForCausalLM(nn.Module):
 
     def precompile_kernels_after_loading(self) -> None:
         m, hidden = self.model, self.config.hidden_size
+        if _TP8_AR_ROWS:
+            _validate_tp8_ar(m, hidden)
         if (_AR_NORM_FUSION or _SHARED_AR_SPLIT) and m.ar_norm_lease is None:
             m.ar_norm_lease = _request_ar_norm_workspace(hidden)
         if _PE8_MEGA:
@@ -608,6 +643,14 @@ class ErgoForCausalLM(nn.Module):
             from sglang.srt.layers.ergo_lm_head import attach_ergo_lm_head
 
             attach_ergo_lm_head(self.output)
+        if _TP8_AR_ROWS and not (
+            m.shared_split_ok
+            and m.ar_norm_lease is not None
+            and m.ar_norm_lease.world_size == 8
+            and m.ar_norm_lease.has_multicast
+            and m.ar_norm_lease.request.push_slot_bytes == _TP8_AR_SLOT
+        ):
+            raise RuntimeError("TP8 target AR lease or shared split unavailable")
         if envs.SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM.get():
             _log_mega_moe_route_side()
         _precompile_dense_gemm_kernels(self)
