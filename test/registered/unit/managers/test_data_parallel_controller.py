@@ -753,6 +753,22 @@ class TestTotalRequestsScheduler(CustomTestCase):
             "DPBudget must record the dispatch by incrementing the counter",
         )
 
+    def test_request_tokens_weight_breaks_ties_by_context(self):
+        ctl = _make_controller(num_dp_ranks=3)
+        ctl.dp_budget = DPBudget(num_dp_ranks=3, request_tokens=100)
+        ctl.dp_budget.total_requests = [2, 2, 3]
+        ctl.dp_budget.total_tokens = [80, 10, 0]
+        ctl.total_requests_scheduler(_req(input_ids=[1] * 90))
+        ctl.workers[1].send_pyobj.assert_called_once()
+        self.assertEqual(ctl.dp_budget.total_requests, [2, 3, 3])
+        self.assertEqual(ctl.dp_budget.total_tokens, [80, 100, 0])
+        # 280 < 300 < 400
+        ctl.total_requests_scheduler(_req(input_embeds=[[0.0]] * 50))
+        ctl.workers[0].send_pyobj.assert_called_once()
+        self.assertEqual(ctl.dp_budget.total_tokens, [130, 100, 0])
+        ctl.total_requests_scheduler(_req())
+        ctl.workers[2].send_pyobj.assert_called_once()
+
 
 class TestUpdateActiveRanks(CustomTestCase):
     def test_refreshes_active_workers_and_masks_unprovisioned_slots(self):

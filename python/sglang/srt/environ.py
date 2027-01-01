@@ -2435,6 +2435,10 @@ class Envs:
     # (non-overlap schedule, no DP attention).
     SGLANG_ENABLE_PP_SPEC = EnvBool(False)
     SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION = EnvBool(False)
+    # With --load-balance-method total_requests, rank DP workers by
+    # requests * this weight + KV tokens, so ties and near-ties go to the worker
+    # holding less context. 0 keeps the plain request count.
+    SGLANG_DP_BALANCE_REQUEST_TOKENS = EnvInt(0)
     # Capture the per-replay attention-metadata prep (init_forward_metadata_out_graph)
     # into a small CUDA graph, collapsing its host dispatch cost to one launch.
     # Experimental; auto-falls back to eager if the backend's prep is not capturable.
