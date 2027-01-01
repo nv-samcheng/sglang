@@ -75,10 +75,14 @@ def _check_routing(ff):
         and get_exec().moe.ep_dispatch_algorithm is None and get_exec().moe.init_expert_location == "trivial" and not get_exec().moe.enable_eplb
     )  # fmt: skip
     # Run-time expert placement added by other patches moves experts between ranks after the copy is built.
+    # The prefill-learned mode is fine when it leaves expert_output_norm.scale in checkpoint order.
     for name in ("SGLANG_OPT_ERGO_EXPERT_BALANCE", "SGLANG_OPT_ERGO_EXPERT_BALANCE_PREFILL"):
         knob = getattr(envs, name, None)
         if knob is not None and knob.get():
-            plain = False
+            from sglang.srt.layers.moe import ergo_expert_balance
+
+            if not (name.endswith("_PREFILL") and getattr(ergo_expert_balance, "KEEPS_LOGICAL_GAINS", False)):
+                plain = False
     if getattr(ff, "replica_plan", None) is not None:
         plain = False
     if not plain:
