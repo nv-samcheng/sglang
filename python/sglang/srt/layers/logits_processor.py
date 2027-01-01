@@ -713,6 +713,7 @@ class LogitsProcessor(nn.Module):
         # SGLANG_OPT_LOGITS_NVLINK_GATHER: set by `enable_nvlink_logits_gather`.
         self._nvlink_logits_gather = None
         self._nvlink_logits_gather_dtype = None
+        self._dspark_defer_min_rows = 0
 
         chunking_group = None
         if (
@@ -1590,6 +1591,24 @@ class LogitsProcessor(nn.Module):
                 logits = self._tp_lm_head_all_to_all(logits)
                 used_tp_lm_head_all_to_all = True
             elif self._nvlink_gather_fits(logits):
+                # Only a static DSpark executor can arm this. The worker exchanges
+                # the actual unpadded rows, before any sampling stage sees them.
+                if (
+                    self._dspark_defer_min_rows
+                    and logits.shape[0] >= self._dspark_defer_min_rows
+                    and logits.dtype == torch.float32
+                    and self._nvlink_logits_gather.cols_fits(logits)
+                    and logits.shape[1] * self._nvlink_logits_gather.world_size
+                    == self.vocab_size
+                    and logits_metadata.forward_mode.is_target_verify()
+                    and use_logits_buffer
+                    and torch.cuda.is_current_stream_capturing()
+                ):
+                    logger.info(
+                        "Capturing Ergo deferred verify logits for %d rows",
+                        logits.shape[0],
+                    )
+                    return logits
                 logits = self._nvlink_logits_gather(logits)
             else:
                 logits = self._logits_gatherer(logits)

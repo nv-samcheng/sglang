@@ -87,7 +87,7 @@ def _capability(device: torch.device) -> Tuple[int, int]:
 
 
 def top_p_renorm_probs_cluster(
-    probs: torch.Tensor, top_p: torch.Tensor
+    probs: torch.Tensor, top_p: torch.Tensor, *, plan_rows: Optional[int] = None
 ) -> Optional[torch.Tensor]:
     """Renormalised probs from the cluster kernel, or None where it does not serve the
     call (see the module docstring). Never raises for an ineligible call."""
@@ -98,6 +98,10 @@ def top_p_renorm_probs_cluster(
         or not probs.is_contiguous()
         or int(probs.shape[1]) != _SERVED_VOCAB
         or not 1 <= int(probs.shape[0]) <= _SERVED_MAX_ROWS
+        or (
+            plan_rows is not None
+            and not probs.shape[0] <= plan_rows <= _SERVED_MAX_ROWS
+        )
         or probs.data_ptr() % 16
         or not isinstance(top_p, torch.Tensor)
         or top_p.dtype != torch.float32
@@ -119,7 +123,10 @@ def top_p_renorm_probs_cluster(
         return None
     out = torch.empty_like(probs)
     try:
-        module.top_p_renorm_cluster(probs, top_p, out)
+        if plan_rows is None:
+            module.top_p_renorm_cluster(probs, top_p, out)
+        else:
+            module.top_p_renorm_cluster_planned(probs, top_p, out, plan_rows)
     except Exception as exc:  # noqa: BLE001 - a rejected launch takes the AIR path
         _launch_failed_devices.add(probs.device.index)
         logger.warning(

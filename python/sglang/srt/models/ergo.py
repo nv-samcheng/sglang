@@ -1481,7 +1481,12 @@ class ErgoMoEFeedForward(nn.Module):
             # The routing front runs beside the shared expert (None: it stays in
             # forward_ergo_mega_moe).
             side_route = ErgoMegaMoeSideRoute.start(self, x)
-        sh = _up_relu2(self.shared_up_proj, x, _UP_RELU2_EARLY_TRIGGER)
+        sh = _up_relu2(
+            self.shared_up_proj,
+            x,
+            _UP_RELU2_EARLY_TRIGGER,
+            tp8_side_route=side_route is not None and self.attn_tp_size == 8,
+        )
         sh, _ = self.shared_down_proj(sh, skip_all_reduce=True)
         if sh.dtype != torch.bfloat16 or sh.shape != x.shape:
             raise RuntimeError(
@@ -1573,7 +1578,12 @@ class ErgoMoEFeedForward(nn.Module):
             # The routing front runs beside the shared expert.
             side = ErgoMegaMoeSideRoute.start(self, x)
         sh, _ = self.shared_down_proj(
-            _up_relu2(self.shared_up_proj, x, _UP_RELU2_EARLY_TRIGGER)
+            _up_relu2(
+                self.shared_up_proj,
+                x,
+                _UP_RELU2_EARLY_TRIGGER,
+                tp8_side_route=side is not None and self.attn_tp_size == 8,
+            )
         )
         routed = forward_ergo_mega_moe(self, x) if side is None else side.launch(self)
         return sh, routed
@@ -2374,8 +2384,10 @@ _UP_RELU2_TACTICS_SM103_GB_WIDE = {
         (65, 128, (64, 64, 2, 6)),
     ),
 }
-# Largest m a cluster split-K relu2 row serves (the vendored kernel's table bound).
-_UP_RELU2_SPLITK_MAX_M = 128
+# The larger TP8 shapes use one K partition, FP32 accumulation and the same
+# BF16 rounding before ReLU2. Reduction order can differ from cuBLAS.
+_UP_RELU2_TP8_MID = envs.SGLANG_OPT_ERGO_UP_RELU2_TP8_MID.get()
+_UP_RELU2_SPLITK_MAX_M = 352 if _UP_RELU2_TP8_MID else 128
 
 
 @functools.cache
@@ -2386,6 +2398,19 @@ def _sm103_up_relu2_table(tp4: bool, wide: bool) -> dict:
     if wide:
         for shape, rows in _UP_RELU2_TACTICS_SM103_GB_WIDE.items():
             table[shape] = table.get(shape, ()) + rows
+        if _UP_RELU2_TP8_MID:
+            table[(1024, 8192)] += (
+                (144, 144, (64, 32, 1, 9)),
+                (160, 160, (64, 32, 1, 9)),
+                (176, 176, (64, 40, 1, 8)),
+                (192, 192, (64, 40, 1, 8)),
+                (208, 208, (64, 48, 1, 8)),
+                (224, 224, (64, 48, 1, 8)),
+                (240, 240, (64, 56, 1, 7)),
+                (256, 256, (64, 56, 1, 7)),
+                (320, 320, (64, 40, 1, 8)),
+                (352, 352, (64, 40, 1, 8)),
+            )
     return table
 
 
@@ -2397,7 +2422,11 @@ def _up_relu2_table() -> dict:
     return _UP_RELU2_TACTICS_SM107 if _vr_gemm_table_on() else {}
 
 
-def _up_relu2_tactic(m: int, n: int, k: int):
+def _up_relu2_tactic(m: int, n: int, k: int, *, tp8_side_route: bool = False):
+    # Avoid changing solo prefill and sequence-parallel launches. The wider
+    # tiles were selected with the side-stream router and predispatch active.
+    if _UP_RELU2_TP8_MID and not tp8_side_route and m > 128 and (n, k) == (1024, 8192):
+        return None
     for first, last, tactic in _up_relu2_table().get((n, k), ()):
         if first <= m <= last:
             return tactic
@@ -2405,15 +2434,19 @@ def _up_relu2_tactic(m: int, n: int, k: int):
 
 
 def _up_relu2(
-    up_proj: nn.Module, x: torch.Tensor, early_trigger: bool = False
+    up_proj: nn.Module,
+    x: torch.Tensor,
+    early_trigger: bool = False,
+    *,
+    tp8_side_route: bool = False,
 ) -> torch.Tensor:
     """``relu2(up_proj(x))``, with the activation in the GEMM's epilogue where
-    SGLANG_OPT_ERGO_UP_RELU2_EPILOGUE covers the shape (same bits).
+    SGLANG_OPT_ERGO_UP_RELU2_EPILOGUE covers the shape.
     ``early_trigger``: a warp split-K tactic lets its PDL dependent launch at its
     start (SGLANG_OPT_ERGO_UP_RELU2_EARLY_TRIGGER; same bits)."""
     w = up_proj.weight
     tactic = (
-        _up_relu2_tactic(x.shape[0], *w.shape)
+        _up_relu2_tactic(x.shape[0], *w.shape, tp8_side_route=tp8_side_route)
         if _UP_RELU2_EPILOGUE
         and x.dim() == 2
         and x.is_cuda
@@ -2446,7 +2479,7 @@ def _up_relu2(
     )
 
     # cluster split-K (no early trigger): sm_107 rows, sm_103
-    # SGLANG_OPT_ERGO_GB_WIDE_ROWS rows (up to 128 rows)
+    # SGLANG_OPT_ERGO_GB_WIDE_ROWS rows and the optional TP8 large rows
     out = x.new_empty((x.shape[0], w.shape[0]))
     return run_splitk_dense_relu2(
         x, w.T, out, True, SplitKTactic(*tactic), max_m=_UP_RELU2_SPLITK_MAX_M

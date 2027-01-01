@@ -42,6 +42,152 @@ logger = logging.getLogger(__name__)
 _is_xpu = is_xpu()
 
 
+# This module is loaded outside graph capture. Test images may provide the
+# pinned kernel at an absolute path, as supported by load_jit.
+_ERGO_PUBLISH_SOURCE = "distributed/ergo_draft_publish.cuh"
+
+
+class _DraftPublisher:
+    """One dedicated source and multicast target per folded draft sampler."""
+
+    def __init__(self, gather, max_bs: int, device):
+        from sglang.kernels.jit.utils import load_jit
+
+        self.gather = gather
+        self.module = load_jit(
+            "ergo_draft_publish_tp8_owner_v1",
+            cuda_files=[_ERGO_PUBLISH_SOURCE],
+            cuda_wrappers=[
+                ("fence", "DraftPublish::fence"),
+                ("send", "DraftPublish::send"),
+                ("rows", "DraftPublish::rows"),
+            ],
+        )
+        # A graph-pool temporary could be reused as soon as the draft replay
+        # ends. Both source and output must instead live through target work.
+        self.shards = torch.empty(
+            (max_bs, 7, 32768), dtype=torch.bfloat16, device=device
+        )
+        self.aux = torch.cuda.Stream(device=device)
+        self.started = None
+        self.captured = set()
+        self.launches = 0
+        self.local_launches = self.recoveries = 0
+        self.pending = self.peers = None
+
+    def bind_owners(self, minimum: int, blocks: int):
+        from torch._C._distributed_c10d import _SymmetricMemory
+
+        self.handle = _SymmetricMemory.rendezvous(self.gather.pull_out.view(-1))
+        addresses = self.handle.buffer_ptrs
+        if (
+            len(addresses) != 8
+            or len(set(addresses)) != 8
+            or any(not p or p % 16 for p in addresses)
+            or minimum < 24
+            or blocks not in (1, 2, 4, 8)
+        ):
+            raise RuntimeError("Invalid TP8 draft owner mapping")
+        self.peers = torch.tensor(addresses, dtype=torch.int64, device=self.shards.device)
+        self.owner_min = minimum
+        self.blocks = blocks
+        logger.info("Ergo local draft rows armed, minimum %d CTAs %d", minimum, blocks)
+
+    def source(self, base, output):
+        if not torch.cuda.is_current_stream_capturing():
+            return None
+        bs = base.shape[0]
+        if bs * 7 * 32768 * 2 <= self.gather.slot_bytes:
+            return None
+        if (
+            base.shape != self.shards[:bs].shape
+            or base.dtype != torch.bfloat16
+            or base.device != self.shards.device
+            or not output.is_contiguous()
+            or output.data_ptr() != self.gather.pull_out.data_ptr()
+            or output.dtype != torch.bfloat16
+            or output.shape[1:] != (7, 262144)
+            or output.shape[0] < bs
+        ):
+            raise RuntimeError("Invalid Ergo draft publish buffers")
+        self.captured.add(bs)
+        return self.shards[:bs]
+
+    def begin(self, raw_bs, runner, output):
+        # Use the actual replay bucket, including its padding. A rank-local
+        # pointer must never select a different collective.
+        if self.pending is not None:
+            raise RuntimeError("Ergo draft row publication unresolved")
+        bs = runner.bs
+        if runner.raw_bs != raw_bs or bs < raw_bs:
+            raise RuntimeError("Unexpected Ergo draft replay batch")
+        if bs * 7 * 32768 * 2 <= self.gather.slot_bytes:
+            return False
+        if (
+            bs not in self.captured
+            or self.started is not None
+            or output is None
+            or output.shape != (raw_bs, 7, 262144)
+            or output.dtype != torch.bfloat16
+            or output.device != self.shards.device
+            or not output.is_contiguous()
+            or output.data_ptr() != self.gather.pull_out.data_ptr()
+        ):
+            raise RuntimeError("Missing captured Ergo draft publication")
+        source = self.shards[:bs].view(-1, 32768)
+        main = torch.cuda.current_stream(source.device)
+        # Prior consumers must have finished on every rank before remote
+        # stores. Only main is allowed to touch shared TP semaphores.
+        self.module.fence(self.gather.comm, source)
+        self.aux.wait_stream(main)
+        owners = self.peers is not None and raw_bs >= self.owner_min
+        with torch.cuda.stream(self.aux):
+            if owners:
+                self.module.rows(self.gather.comm, source, self.peers, raw_bs, self.blocks)
+            else:
+                self.module.send(self.gather.comm, source, self.gather.pull_mc_ptr, 2)
+        self.started = (main, source, owners)
+        return True
+
+    def finish(self):
+        main, source, owners = self.started
+        if torch.cuda.current_stream(source.device) != main:
+            raise RuntimeError("Ergo draft publish must join on the launch stream")
+        main.wait_stream(self.aux)
+        self.module.fence(self.gather.comm, source)
+        self.started = None
+        self.launches += 1
+        if self.launches == 1 and not owners:
+            logger.info(
+                "Ergo BF16 draft logits published with two CTAs for %d rows.",
+                source.shape[0],
+            )
+        if owners:
+            self.pending = (main, source)
+            return self
+        return None
+
+    def resolve(self, distributed_rows: bool) -> None:
+        # The verify executor's final decision depends on the actual target
+        # output (including graph fallback), grammar and sampling eligibility.
+        # After finish() every rank is done writing its owned rows. Repopulate
+        # the full padded output before the first nonlocal consumer.
+        main, source = self.pending
+        if torch.cuda.current_stream(source.device) != main:
+            raise RuntimeError("Unexpected stream resolving draft owner rows")
+        if distributed_rows:
+            self.local_launches += 1
+            if self.local_launches == 1:
+                logger.info("Ergo local BF16 draft rows used with %d CTAs", self.blocks)
+        else:
+            self.module.send(self.gather.comm, source, self.gather.pull_mc_ptr, 2)
+            self.module.fence(self.gather.comm, source)
+            self.recoveries += 1
+            if self.recoveries == 1:
+                logger.info("Ergo draft row fallback materialized all rows")
+        self.pending = None
+
+
 class DsparkDraftSampler:
     """The eager path's markov block, run as the draft cuda graph's tail."""
 
@@ -143,11 +289,50 @@ class DsparkDraftSampler:
             ),
             specialize=acceptance_estimator is None,
         )
+        self.publisher = None
         self._draft_strategy = bound_strategy.strategy
         self.step_logits = bound_strategy.step_logits
         self._markov_walker = markov_walker
         if markov_walker is not None:
             self._init_markov_walker(markov_walker)
+
+    def enable_async_publication(self):
+        from sglang.srt.distributed.device_communicators.vocab_gather import (
+            NVLinkVocabGather,
+        )
+        from sglang.srt.kernel_plugins.nvidia.dspark_binding import DsparkDraftStrategy
+        from sglang.srt.models.dspark import VanillaMarkov
+
+        shard = getattr(self.markov_head, "vocab_shard", None)
+        if (
+            self.gamma == 7
+            and 5 <= self.max_bs <= 64
+            and not self.sharded_accept
+            and not self.greedy_draft
+            and self._markov_walker is None
+            and self.acceptance_estimator is None
+            and type(self._draft_strategy) is DsparkDraftStrategy
+            and type(self.markov_head) is VanillaMarkov
+            and self.markov_head.step_logits_activation is None
+            and self.markov_head.vocab_size == 262144
+            and self.markov_head.markov_rank == 256
+            and shard is not None
+            and shard.width == 32768
+            and isinstance(shard.gather, NVLinkVocabGather)
+            and shard.gather.world_size == 8
+            and shard.gather._draft_columns(self.max_bs * 7, 32768, torch.bfloat16)
+            and envs.SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS.get() >= self.max_bs * 7
+            and envs.SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT.get()
+            and not envs.SGLANG_OPT_DSPARK_FUSED_MARKOV_STEP.get()
+            and self.out.is_cuda
+            and torch.cuda.get_device_capability(self.out.device) == (10, 3)
+        ):
+            self.publisher = _DraftPublisher(shard.gather, self.max_bs, self.out.device)
+            logger.info(
+                "Ergo two-CTA draft publisher armed for %d batches.", self.max_bs
+            )
+            return True
+        return False
 
     def _init_markov_walker(self, walker: MarkovWalker) -> None:
         assert walker.gamma == self.gamma, (walker.gamma, self.gamma)
@@ -176,9 +361,41 @@ class DsparkDraftSampler:
             )
             assert not capturing
             width = _step_logits_width(self.model, self.sharded_accept)
+            dtype = self.markov_head.step_logits_dtype(base_logits.dtype)
+            if (
+                envs.SGLANG_OPT_ERGO_DRAFT_GATHER_COLS.get() > 0
+                and envs.SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS.get() > 0
+                and envs.SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT.get()
+                and not self.sharded_accept
+            ):
+                # Restrict aliasing to a deferred full-vocabulary block.
+                # Shard storage is local and the gather happens after all
+                # Markov steps. No other gather can reuse this head's output
+                # until the next draft, as for the ordinary step_logits.
+                from sglang.srt.distributed.device_communicators.vocab_gather import (
+                    NVLinkVocabGather,
+                )
+                from sglang.srt.models.dspark import VanillaMarkov
+
+                shard = self.markov_head.vocab_shard
+                if (
+                    type(self.markov_head) is VanillaMarkov
+                    and self.markov_head.step_logits_activation is None
+                    and shard is not None
+                    and isinstance(shard.gather, NVLinkVocabGather)
+                    and shard.width == base_logits.shape[-1]
+                    and shard.width * shard.gather.world_size == width
+                    and self.markov_head.vocab_size == width
+                ):
+                    buf = shard.gather.draft_logits_buffer(
+                        self.max_bs * self.gamma, width, dtype
+                    )
+                    if buf is not None:
+                        self.step_logits = buf.view(self.max_bs, self.gamma, width)
+                        return self.step_logits
             self.step_logits = torch.empty(
                 (self.max_bs, self.gamma, width),
-                dtype=self.markov_head.step_logits_dtype(base_logits.dtype),
+                dtype=dtype,
                 device=base_logits.device,
             )
         return self.step_logits
@@ -273,6 +490,11 @@ class DsparkDraftSampler:
             else self._step_logits(base_logits)[:bs],
             greedy_draft=self.greedy_draft,
             sharded_accept=self.sharded_accept,
+            publish_source=(
+                self.publisher.source(base_logits, self.step_logits)
+                if self.publisher is not None
+                else None
+            ),
         )
         self.out[: draft_tokens.numel()].copy_(draft_tokens.reshape(-1))
         return draft_tokens, confidence_features

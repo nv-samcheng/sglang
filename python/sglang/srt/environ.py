@@ -664,6 +664,7 @@ class Envs:
     # when a green context cannot be created.
     SGLANG_OPT_DSPARK_COMMIT_PROJ_GREEN = EnvBool(False)
     SGLANG_DSPARK_COMMIT_PROJ_GREEN_SMS = EnvInt(24)
+    SGLANG_OPT_ERGO_MATCHED_COMMIT_COLUMNS = EnvBool(False)
     # With SGLANG_OPT_DSPARK_STATIC_COMMIT_PROJ_OVERLAP, dense DSpark draft, TP > 1: the
     # side stream projects the verify's TP-replicated target hidden with this rank's
     # hidden / tp output columns of the replicated fc weight (a view) and a multimem
@@ -729,6 +730,10 @@ class Envs:
     # NCCL ring plus a transpose; set it to max_bs * gamma to take the pull path. The
     # pulled rows are copied straight into the step-logits buffer. Same values.
     SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS = EnvInt(0)
+    SGLANG_OPT_ERGO_DRAFT_GATHER_COLS = EnvInt(0)
+    SGLANG_OPT_ERGO_ASYNC_DRAFT_LOGITS = EnvBool(False)
+    # For LOCAL top-p only. The actual threshold is max(24, split minimum).
+    SGLANG_OPT_ERGO_DRAFT_OWNER_CTAS = EnvInt(0)
     # SGLANG_SIMULATE_ACC_LEN with truncating sampling (top-p ...), eager DSpark accept:
     # draw the simulated bonus from the sampling accept's target probs row at the
     # simulated length instead of recomputing that row's softmax + renorm alone, and draw
@@ -736,6 +741,13 @@ class Envs:
     # its validity asserts. Benchmark path only. Same RNG draws; the probs row can differ
     # from the one-row recompute in the last bits (softmax kernel variant by row count).
     SGLANG_OPT_DSPARK_SIM_BONUS_FROM_ACCEPT_PROBS = EnvBool(False)
+    # Split eager DSpark top-p and rejection by request across the TP group.
+    # Keep both softmax launches and all RNG draws at the original batch shape.
+    SGLANG_OPT_DSPARK_TP_TOP_P = EnvBool(False)
+    SGLANG_DSPARK_TP_TOP_P_MIN_BS = EnvInt(12)
+    SGLANG_OPT_DSPARK_TP_TOP_P_GRAPH = EnvBool(False)
+    SGLANG_OPT_DSPARK_TP_TOP_P_LOCAL = EnvBool(False)
+    SGLANG_OPT_DSPARK_TP_TOP_P_REUSE = EnvBool(False)
     SGLANG_DSPARK_ENABLE_MULTI_STREAM = EnvBool(True)
     SGLANG_DSPARK_CONFIDENCE_RELAY_LAG_STEPS = EnvInt(2)
     # Static verify graphs with bs in [MIN_BS, MAX_BS] (MAX_BS 0: unbounded) run the
@@ -2216,6 +2228,8 @@ class Envs:
     # norm-blend-norm in one launch (two today); bit-identical (same per-row
     # reductions and roundings).
     SGLANG_OPT_ERGO_FUSE_FFN_OUT_NORMS = EnvBool(False)
+    # Encode unbudgeted Ergo block verification masks as per-row deny counts.
+    SGLANG_OPT_ERGO_SPARSE_VERIFY_MASK = EnvBool(False)
     # TP decode and target verify (no DP attention): each layer's two TP all-reduces
     # fused with the norm-blend-norm after them, as one push kernel over the TP group's
     # symmetric workspace (multicast where the plane has it; FP32 rank-order sum
@@ -3537,6 +3551,9 @@ class Envs:
     SGLANG_OPT_ERGO_UP_RELU2_EARLY_TRIGGER = EnvBool(False)
     # GB300 1024 x 8192 shared up: use the 16-row warp tactic at exactly M=16.
     SGLANG_OPT_ERGO_UP_RELU2_TP8_M16 = EnvBool(False)
+    # Add measured GB300 TP8 shared-up tiles only when the routing front
+    # runs on a side stream. Requires GB_WIDE_ROWS and UP_RELU2_EPILOGUE.
+    SGLANG_OPT_ERGO_UP_RELU2_TP8_MID = EnvBool(False)
     # sm_103: add the attention-TP-4 shared-expert up shard (2048 x 8192) to the
     # up+relu2 epilogue tactic table (BF16; TEP4/TP4 stacks ran cuBLAS + relu2 there).
     # Default off (changes kernels of existing TEP4 stacks).

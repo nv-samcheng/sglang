@@ -194,6 +194,7 @@ def sim_draw_ahead_enabled(
 class DSparkWorkerV2(BaseSpecWorker):
     """Non-last PP stages run only the target; draft state belongs to the last stage."""
 
+    _draft_publisher = None
     _sampling_accept_graph = None
     _rejection_noise = None
     _sim_draw_ahead = False
@@ -674,6 +675,19 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
 
             prebuild_top_p_renorm_split_apply()
+        if (
+            envs.SGLANG_OPT_DSPARK_TP_TOP_P.get()
+            and self._runtime is None
+            and not self._is_pd_prefill
+            and self._verify_epilogue is None
+            and self._sampling_accept_graph is None
+            and self._verify_planner.mode_value == "static"
+            and get_parallel().pp_size == 1
+            and not get_parallel().attn_dp_enabled
+        ):
+            self._verify_executor.bind_verify_rows(
+                getattr(self.model_runner.model, "logits_processor", None)
+            )
 
     def _publish_draft_weight_update_restriction(self):
         from sglang.srt.model_executor.model_runner_components.weight_updater import (
@@ -876,6 +890,51 @@ class DSparkWorkerV2(BaseSpecWorker):
                         self.draft_model_runner.capture_tail_hooks.append(
                             make_draft_sampler_capture_hook(self._draft_sampler)
                         )
+                if envs.SGLANG_OPT_ERGO_ASYNC_DRAFT_LOGITS.get():
+                    from sglang.srt.kernel_plugins.nvidia.binding import (
+                        megakernel_agree,
+                    )
+                    from sglang.srt.speculative.dspark_components.dspark_draft_sampler import (
+                        DsparkDraftSampler,
+                    )
+
+                    enabled = (
+                        type(self._draft_sampler) is DsparkDraftSampler
+                        and self._verify_planner.mode_value == "static"
+                        and self._verify_epilogue is None
+                        and self._sampling_accept_graph is None
+                        and self._deferred_draft_kv is None
+                        and self._runtime is None
+                        and not self._draft_is_moe
+                        and not self._is_pd_prefill
+                        and not get_parallel().attn_dp_enabled
+                        and get_parallel().pp_size == 1
+                        and get_parallel().tp_size == 8
+                        and target_model_type(self.target_worker) == "ergo"
+                        and self._draft_sampler.enable_async_publication()
+                    )
+                    # All ranks agree before the first capture. Only a dedicated
+                    # sampler buffer can outlive the draft graph replay.
+                    megakernel_agree(bool(enabled), what="Ergo async draft publication")
+                    if enabled:
+                        self._draft_publisher = self._draft_sampler.publisher
+                        blocks = envs.SGLANG_OPT_ERGO_DRAFT_OWNER_CTAS.get()
+                        ex = self._verify_executor
+                        owner = (
+                            blocks in (1, 2, 4, 8)
+                            and ex._owner_softmax is not None
+                            and ex._row_processor is not None
+                            and ex._tp_top_p is not None
+                            and ex._tp_top_p.world_size == 8
+                            and ex.gamma == 7
+                            and self._draft_sampler.max_bs >= 24
+                        )
+                        minimum = max(ex._tp_top_p_min, 24) if owner else 0
+                        megakernel_agree(
+                            (bool(owner), minimum, blocks), what="Ergo draft row ownership"
+                        )
+                        if owner:
+                            self._draft_publisher.bind_owners(minimum, blocks)
                 self._proposer.attach_draft_sampler(self._draft_sampler)
             deferred_draft_kv = self._deferred_draft_kv
             if deferred_draft_kv is not None:
@@ -1353,6 +1412,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                         else simulate_bonus_sampling_info.temperatures[:bs]
                     ),
                 )
+        draft_owner = None
         with self._observers.segment(InfoSegment.TARGET_VERIFY):
             if run_compact:
                 target_verify, hidden_strided = self._verify_executor.run_compact(
@@ -1371,12 +1431,22 @@ class DSparkWorkerV2(BaseSpecWorker):
                     and self._verify_planner.mode_value == "static"
                 ):
                     self._verify_epilogue.begin_static_step(bs, fold_eligible)
-                target_verify = self._verify_executor.run_non_compact(
-                    batch=batch,
-                    draft_input=draft_input,
-                    verify_ids_2d=verify_ids_2d,
-                    verify_window=verify_window,
+                publisher = self._draft_publisher if proposal.folded else None
+                publishing = publisher is not None and publisher.begin(
+                    bs,
+                    self.draft_model_runner.decode_cuda_graph_runner,
+                    draft_block.corrected_logits,
                 )
+                try:
+                    target_verify = self._verify_executor.run_non_compact(
+                        batch=batch,
+                        draft_input=draft_input,
+                        verify_ids_2d=verify_ids_2d,
+                        verify_window=verify_window,
+                    )
+                finally:
+                    if publishing:
+                        draft_owner = publisher.finish()
                 hidden_strided = None
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
@@ -1410,6 +1480,13 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         # run_compact scatters its rows back to (bs * chain_len), so the rows
         # line up with the verify ids on both verify paths.
+        distributed_rows = False
+        if envs.SGLANG_OPT_DSPARK_TP_TOP_P.get():
+            distributed_rows = self._verify_executor.resolve_verify_rows(
+                verify, logits_output, bs, sampling_info, simulate_bonus_sampling_info
+            )
+        if draft_owner is not None:
+            draft_owner.resolve(distributed_rows)
         target_logits, info = verify.adjust(
             logits_output,
             host_tree=host_tree,
@@ -1456,6 +1533,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 prefix_lens=prefix_lens,
                 draft_tokens=draft_tokens,
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+                distributed_rows=distributed_rows,
             )
         accept = verify.commit(accept, logits_output=logits_output)
         if batch.hisparse_coordinator is not None:
@@ -1531,6 +1609,10 @@ class DSparkWorkerV2(BaseSpecWorker):
                     run_compact=run_compact,
                 )
         logits_output.hidden_states = None
+        if distributed_rows:
+            # Unowned rows contain padding. No observer, logprob or mask consumer
+            # is enabled, and a partial result must not escape the worker.
+            logits_output.next_token_logits = None
 
         self._observers.observe_verify_step(
             forward_ct=int(batch.forward_iter),

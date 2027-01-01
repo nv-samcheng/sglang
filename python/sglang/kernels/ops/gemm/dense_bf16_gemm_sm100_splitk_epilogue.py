@@ -131,6 +131,15 @@ def _max_ab_stages_for(
     )
 
 
+# Extra kernel-N widths for the BF16 ReLU2 epilogue. Keep other epilogues
+# and public M/N/K combinations on their existing validation path.
+_WIDE_RELU2_ROWS = {
+    SplitKTactic(64, 40, 1, 8): (176, 192, 320, 352),
+    SplitKTactic(64, 48, 1, 8): (208, 224),
+    SplitKTactic(64, 56, 1, 7): (240, 256),
+}
+
+
 def validate_tactic(
     tactic: SplitKTactic,
     m: int,
@@ -139,11 +148,14 @@ def validate_tactic(
     *,
     smem_capacity: int = _SMEM_CAPACITY_BYTES,
     max_m: int = _MAX_M,
+    bf16_relu2: bool = False,
 ) -> None:
     """Reject a tactic that cannot serve ``(m, n, k)``."""
     if tactic.mma_m not in _SUPPORTED_MMA_M:
         raise ValueError(f"unsupported mma_m={tactic.mma_m}")
-    if tactic.mma_n not in _SUPPORTED_MMA_N:
+    if tactic.mma_n not in _SUPPORTED_MMA_N and not (
+        bf16_relu2 and (n, k) == (1024, 8192) and m in _WIDE_RELU2_ROWS.get(tactic, ())
+    ):
         raise ValueError(f"unsupported mma_n={tactic.mma_n}")
     if tactic.split_k not in _SUPPORTED_SPLIT_K:
         raise ValueError(f"unsupported split_k={tactic.split_k}")
@@ -1300,7 +1312,12 @@ def run_splitk_dense_relu2(
 ):
     """Run ``bf16(relu2(bf16(A[M,K] @ B[K,N])))``: the bits of ``run_splitk_dense``
     with the same split_k followed by ``relu2(..., fast_math=False)``."""
-    validate_tactic(tactic, *_validate_runtime_tensors(a, b, None, out), max_m=max_m)
+    validate_tactic(
+        tactic,
+        *_validate_runtime_tensors(a, b, None, out),
+        max_m=max_m,
+        bf16_relu2=a.dtype == _torch.bfloat16,
+    )
     cute_tensors = _to_cute_swap(a, b, out, None)
     compiled = _get_compiled_splitk_kernel(
         dtype=a.dtype,

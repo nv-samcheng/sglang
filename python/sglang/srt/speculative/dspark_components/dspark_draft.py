@@ -350,6 +350,7 @@ def draft_markov_block(
     logits_out: Optional[torch.Tensor] = None,
     greedy_draft: bool = False,
     sharded_accept: bool = False,
+    publish_source: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Returns the drafted tokens and the [bs, gamma, width] step logits, written
     to ``logits_out`` or allocated here; width is the vocab, or this rank's vocab
@@ -376,11 +377,18 @@ def draft_markov_block(
     )
     # SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT: the steps keep their logits on the
     # vocab shard and one gather after the block assembles the whole rows.
-    shard_logits = (
-        _deferred_shard_logits(markov_head, base_logits, logits_out)
-        if not greedy_draft and not sharded_accept
-        else None
-    )
+    if publish_source is not None:
+        # Only the folded, unfused TP8 draft uses this persistent buffer.
+        # Its owner publishes the result during the following target replay.
+        if greedy_draft or sharded_accept or logits_out is None or _FUSED_MARKOV_STEP:
+            raise RuntimeError("Invalid asynchronous draft path")
+        shard_logits = publish_source
+    else:
+        shard_logits = (
+            _deferred_shard_logits(markov_head, base_logits, logits_out)
+            if not greedy_draft and not sharded_accept
+            else None
+        )
     if shard_logits is not None and _fused_markov_applies(
         markov_head, base_logits, tp_sync
     ):
@@ -432,7 +440,7 @@ def draft_markov_block(
         draft_tokens.append(prev_tokens)
     if greedy_draft:
         return torch.stack(draft_tokens, dim=1), None
-    if shard_logits is not None:
+    if shard_logits is not None and publish_source is None:
         _gather_step_logits(markov_head, shard_logits, logits_out, bs * gamma)
     noise.offset.add_(1)
     return torch.stack(draft_tokens, dim=1), logits_out

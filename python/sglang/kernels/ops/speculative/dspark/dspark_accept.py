@@ -123,12 +123,15 @@ def _accept_sampling_core(
     cutoff_verify_lens: Optional[torch.Tensor],
     block_verification: bool,
     target_probs_out: Optional[list] = None,
+    top_p_requests: Optional[slice] = None,
+    owner_softmax=None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """``target_probs_out``: a list that gets the truncated target probs
     ([bs, rows, vocab]) when this call builds them (top-k / top-p / min-p)."""
     bs = candidates.shape[0]
     device = candidates.device
     plain = not sampling_info.facts.truncates
+    full_bs = bs
     if (
         _SPLIT_ACCEPT
         and plain
@@ -186,9 +189,19 @@ def _accept_sampling_core(
             bs=bs,
             max_top_k=draft_input.max_top_k,
             uniform_top_k_value=draft_input.uniform_top_k_value,
+            top_p_requests=top_p_requests,
+            owner_softmax=owner_softmax,
         )
         if target_probs_out is not None:
             target_probs_out.append(target_probs)
+    if top_p_requests is not None:
+        candidates = candidates[top_p_requests]
+        if draft_probs.shape[0] == full_bs:
+            draft_probs = draft_probs[top_p_requests]
+        assert draft_probs.shape[0] == candidates.shape[0]
+        if cutoff_verify_lens is not None:
+            cutoff_verify_lens = cutoff_verify_lens[top_p_requests]
+        bs = candidates.shape[0]
     (
         retrieve_index,
         retrieve_next_token,
@@ -205,9 +218,12 @@ def _accept_sampling_core(
     # last value is intentionally unused because candidate slot 0 is the root.
     uniform_width = candidates.shape[1] if _is_npu else gamma
     uniform_samples = torch.rand(
-        (bs, uniform_width), dtype=torch.float32, device=device
+        (full_bs, uniform_width), dtype=torch.float32, device=device
     )
-    uniform_samples_final = torch.rand((bs,), dtype=torch.float32, device=device)
+    uniform_samples_final = torch.rand((full_bs,), dtype=torch.float32, device=device)
+    if top_p_requests is not None:
+        uniform_samples = uniform_samples[top_p_requests]
+        uniform_samples_final = uniform_samples_final[top_p_requests]
     sampling_fn = chain_speculative_sampling_triton
     if block_verification:
         # Startup validation rejects NPU, whose sampler has no block mode.
@@ -322,6 +338,8 @@ def accept_sampling_triton(
     cutoff_verify_lens: Optional[torch.Tensor] = None,
     block_verification: bool = False,
     target_probs_out: Optional[list] = None,
+    top_p_requests: Optional[slice] = None,
+    owner_softmax=None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     correct_len, cap_trim_lens, accept_index, predicts = _accept_sampling_core(
         candidates=candidates,
@@ -334,6 +352,8 @@ def accept_sampling_triton(
         cutoff_verify_lens=cutoff_verify_lens,
         block_verification=block_verification,
         target_probs_out=target_probs_out,
+        top_p_requests=top_p_requests,
+        owner_softmax=owner_softmax,
     )
     bonus = gather_two_level_bonus_triton(
         accept_index=accept_index, predicts=predicts, correct_len=correct_len
@@ -408,9 +428,9 @@ def softmax_temp(
 ) -> torch.Tensor:
     num_rows = logits.shape[0]
     bs = num_rows // rows_per_request
-    assert bs * rows_per_request == num_rows, (
-        f"num_rows {num_rows} not divisible by rows_per_request {rows_per_request}"
-    )
+    assert (
+        bs * rows_per_request == num_rows
+    ), f"num_rows {num_rows} not divisible by rows_per_request {rows_per_request}"
     temp_per_row = torch.repeat_interleave(
         temperatures.reshape(bs).to(torch.float32), rows_per_request, dim=0
     )
@@ -545,9 +565,9 @@ def softmax_temp_triton(
 ) -> torch.Tensor:
     num_rows, vocab = logits.shape[0], logits.shape[-1]
     bs = num_rows // rows_per_request
-    assert bs * rows_per_request == num_rows, (
-        f"num_rows {num_rows} not divisible by rows_per_request {rows_per_request}"
-    )
+    assert (
+        bs * rows_per_request == num_rows
+    ), f"num_rows {num_rows} not divisible by rows_per_request {rows_per_request}"
     temperatures = temperatures.reshape(bs).to(torch.float32).contiguous()
     out = torch.empty((num_rows, vocab), dtype=torch.float32, device=logits.device)
     if num_rows == 0:
@@ -613,9 +633,9 @@ def softmax_temp_flashinfer(
         )
     num_rows = logits.shape[0]
     bs = num_rows // rows_per_request
-    assert bs * rows_per_request == num_rows, (
-        f"num_rows {num_rows} not divisible by rows_per_request {rows_per_request}"
-    )
+    assert (
+        bs * rows_per_request == num_rows
+    ), f"num_rows {num_rows} not divisible by rows_per_request {rows_per_request}"
     temp_per_row = torch.repeat_interleave(
         temperatures.reshape(bs).to(torch.float32), rows_per_request, dim=0
     ).contiguous()

@@ -1254,6 +1254,8 @@ def build_speculative_verify_target_probs(
     max_top_k: Optional[int] = None,
     uniform_top_k_value: Optional[int] = None,
     use_sparse_topk: bool = True,
+    top_p_requests: Optional[slice] = None,
+    owner_softmax=None,
 ) -> torch.Tensor:
     from sglang.srt.utils import is_cuda
 
@@ -1317,12 +1319,58 @@ def build_speculative_verify_target_probs(
             sparse_topk_applied = True
 
     if not sparse_topk_applied:
-        target_probs = _verify_softmax(next_token_logits, expanded_temperature)
-        if need_top_p:
-            target_probs = _dflash_top_p_renorm_prob(
-                target_probs,
-                torch.repeat_interleave(sampling_info.top_ps, draft_token_num, dim=0),
+        if owner_softmax is not None:
+            assert top_p_requests is not None and need_top_p and not need_top_k
+            part = slice(
+                top_p_requests.start * draft_token_num,
+                top_p_requests.stop * draft_token_num,
             )
+            target_probs = owner_softmax(
+                next_token_logits[part],
+                expanded_temperature[part],
+                next_token_logits.shape[0],
+            )
+        else:
+            target_probs = _verify_softmax(next_token_logits, expanded_temperature)
+        if need_top_p:
+            top_ps = torch.repeat_interleave(
+                sampling_info.top_ps, draft_token_num, dim=0
+            )
+            if top_p_requests is None:
+                target_probs = _dflash_top_p_renorm_prob(target_probs, top_ps)
+            else:
+                # Keep the logical row count for CAKE and AIR. Changing the
+                # launch plan can change rounding at the nucleus.
+                from sglang.kernels.ops.sampling.air_top_p_split import (
+                    top_p_renorm_probs_split_apply,
+                )
+                from sglang.kernels.ops.sampling.top_p_renorm_cluster import (
+                    _SERVED_MAX_ROWS,
+                    top_p_renorm_probs_cluster,
+                )
+
+                assert not need_top_k and not sampling_info.facts.need_min_p
+                start, stop = top_p_requests.start, top_p_requests.stop
+                span = slice(start * draft_token_num, stop * draft_token_num)
+                plan_rows = next_token_logits.shape[0]
+                renorm = (
+                    top_p_renorm_probs_cluster
+                    if plan_rows <= _SERVED_MAX_ROWS
+                    else top_p_renorm_probs_split_apply
+                )
+                local = renorm(
+                    target_probs if owner_softmax is not None else target_probs[span],
+                    top_ps[span],
+                    plan_rows=plan_rows,
+                )
+                if local is None:
+                    if owner_softmax is not None:
+                        target_probs = _verify_softmax(
+                            next_token_logits, expanded_temperature
+                        )
+                    local = _dflash_top_p_renorm_prob(target_probs, top_ps)[span]
+                target_probs = local
+                bs = stop - start
         if need_top_k:
             target_probs = _dflash_top_k_renorm_prob(
                 target_probs,

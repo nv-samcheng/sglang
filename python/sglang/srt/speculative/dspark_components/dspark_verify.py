@@ -18,6 +18,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     FinalizeAcceptLens,
     SelectMixedAccept,
     SoftmaxTemp,
+    accept_sampling_triton,
 )
 from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     BuildCommitInjectLayout,
@@ -38,6 +39,7 @@ from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
 from sglang.kernels.ops.speculative.dspark.static_accept_tail import static_accept_tail
 from sglang.srt.configs.model_execution import draft_model_scope, in_draft_model_scope
 from sglang.srt.environ import envs
+from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.overlap_utils import (
     FutureRelayBuffers,
@@ -177,6 +179,34 @@ class TargetVerifyExecutor:
             else None
         )
         self._simulated_bonus_seed: Optional[int] = None
+        self._row_processor = None
+        self._row_tables = None
+        self._tp_top_p = None
+        self._row_graph = None
+        self._owner_softmax = None
+        self._reuse_row_output = False
+        if (
+            envs.SGLANG_OPT_DSPARK_TP_TOP_P.get()
+            and envs.SGLANG_OPT_SPEC_VERIFY_FAST_PROBS.get()
+            and envs.SGLANG_OPT_AIR_TOP_P_SPLIT_APPLY.get()
+            and torch.version.cuda
+            and not block_verification
+            and not tp_sync.enabled(SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE)
+        ):
+            # Only use the split when sampling already relies on lockstep RNG.
+            group = get_dp_tp_group()
+            if group.world_size in (4, 8):
+                self._tp_top_p = group
+                self._tp_top_p_min = max(
+                    group.world_size, envs.SGLANG_DSPARK_TP_TOP_P_MIN_BS.get()
+                )
+                self._tp_top_p_logged = False
+                if envs.SGLANG_OPT_DSPARK_TP_TOP_P_GRAPH.get():
+                    from sglang.srt.speculative.dspark_components.dspark_row_graph import (
+                        DSparkRowGraph,
+                    )
+
+                    self._row_graph = DSparkRowGraph()
         # SGLANG_DSPARK_OVERLAP_COMMIT_PROJ: side stream, its done event, and the
         # (k_all, v_all) it computed for the step's commit_hidden.
         self._commit_proj_stream: Optional[torch.cuda.Stream] = None
@@ -190,6 +220,11 @@ class TargetVerifyExecutor:
         # SGLANG_OPT_DSPARK_COMMIT_PROJ_GREEN: the green-context side stream (False once
         # creating it failed).
         self._commit_proj_green_stream = None
+        self._matched_commit = None
+        if envs.SGLANG_OPT_ERGO_MATCHED_COMMIT_COLUMNS.get():
+            from .fc8_dispatch import CommitColumns
+
+            self._matched_commit = CommitColumns()
 
     @in_draft_model_scope
     def begin_commit_projection(
@@ -332,13 +367,18 @@ class TargetVerifyExecutor:
         # the main stream, identically on every rank.
         tp_columns = model.commit_proj_tp_columns_ready(hidden)
         side = self._commit_side_stream(hidden.device)
+        matched = self._matched_commit
+        use_columns = matched is not None and matched.select(
+            self, model, hidden, bs, side, tp_columns, stride
+        )
         side.wait_stream(main)
         with torch.cuda.stream(side), torch.inference_mode():
-            projected = (
-                model.project_target_hidden_tp_columns(hidden)
-                if tp_columns
-                else model.project_target_hidden(hidden)
-            )
+            if use_columns:
+                projected = matched.project(model, hidden, bs)
+            elif tp_columns:
+                projected = model.project_target_hidden_tp_columns(hidden)
+            else:
+                projected = model.project_target_hidden(hidden)
             self._commit_proj_done.record(side)
         hidden.record_stream(side)
         self._pending_commit_hidden = projected
@@ -391,6 +431,128 @@ class TargetVerifyExecutor:
             self._commit_proj_stream = torch.cuda.Stream(device=device)
         return self._commit_proj_stream
 
+    def bind_verify_rows(self, processor):
+        from sglang.srt.layers.logits_processor import LogitsProcessor
+
+        if (
+            self._tp_top_p is not None
+            and type(processor) is LogitsProcessor
+            and getattr(processor.config, "model_type", None) == "ergo"
+            and processor.vocab_size == 262144
+            and not processor.sharded_verify
+            and not processor.defer_verify_gather
+            and processor.verify_lm_head is None
+            and not processor.return_full_logits
+            and self.verify_num_draft_tokens == self.gamma + 1
+            and self.gamma in (6, 7)
+            and torch.cuda.get_device_capability() == (10, 3)
+            and not envs.SGLANG_ENABLE_NAN_LOGITS_CHECK.get()
+            and not envs.SGLANG_ENABLE_ASYNC_ASSERT.get()
+            and not envs.SGLANG_DSPARK_DEBUG_CONFIDENCE_METRICS.get()
+            and not envs.SGLANG_DSPARK_BLOCK_ACCEPT_ESTIMATE_PATH.get()
+            and not envs.SGLANG_DSPARK_BLOCK_ACCEPT_ONLINE_INTERVAL.get()
+            and not envs.SGLANG_DSPARK_STS_COLLECT_PATH.get()
+            and not envs.SGLANG_DSPARK_DEBUG_DUMP.get()
+        ):
+            logger.info(
+                "Ergo request split bound for TP%d at batch >= %d",
+                self._tp_top_p.world_size,
+                self._tp_top_p_min,
+            )
+            if (
+                self._tp_top_p.world_size == 8
+                and self.gamma == 7
+                and envs.SGLANG_OPT_DSPARK_TP_TOP_P_LOCAL.get()
+            ):
+                from sglang.kernels.ops.sampling.owner_softmax import (
+                    load_owner_softmax,
+                )
+
+                self._owner_softmax = load_owner_softmax()
+                self._reuse_row_output = (
+                    self._owner_softmax is not None
+                    and envs.SGLANG_OPT_DSPARK_TP_TOP_P_REUSE.get()
+                )
+            self._row_processor = processor
+            processor._dspark_defer_min_rows = (
+                self.verify_num_draft_tokens * self._tp_top_p_min
+            )
+
+    def resolve_verify_rows(self, verify, output, bs, info, sim_info):
+        """Materialize deferred columns on all ranks or on request owners.
+
+        The graph may have padded the batch past the threshold. Select by real
+        batch and by the actual set of consumers. An unsupported batch always
+        gets the regular full gather before sampling or any logit transform.
+        """
+        processor = self._row_processor
+        x = output.next_token_logits
+        if processor is None or x is None or x.shape[-1] == processor.vocab_size:
+            return False
+        group = self._tp_top_p
+        gather = processor._nvlink_logits_gather
+        stride = self.verify_num_draft_tokens
+        assert output.next_token_logits_vocab_shard is None
+        assert x.shape == (bs * stride, processor.vocab_size // group.world_size)
+        assert gather.cols_fits(x) and x.dtype == torch.float32
+        facts = info.facts
+        if not (
+            self._tp_top_p_min <= bs <= 64
+            and info is verify.batch.sampling_info
+            and not verify.batch.return_logprob
+            and not verify.batch.forward_mode.is_idle()
+            and verify.watermark is None
+            and info.sampling_mask_batch_indices is None
+            and info.sampling_support_logprobs_capture_indices is None
+            and facts.need_top_p
+            and not (
+                facts.any_greedy or facts.need_top_k or facts.need_min_p or facts.seeded
+            )
+            and not (
+                facts.penalties
+                or facts.logit_bias
+                or facts.custom_logit_processor
+                or facts.watermark
+                or facts.sanitize
+            )
+            and (
+                self._simulated_num_correct_drafts is None
+                or (_SIM_BONUS_FROM_ACCEPT_PROBS and sim_info is info)
+            )
+        ):
+            output.next_token_logits = gather(x)
+            return False
+
+        from sglang.kernels.ops.communication.shard_q_push import push_rows_to_peers
+
+        if self._row_tables is None or self._row_tables.out is not gather.cols_out:
+            self._row_tables = _VerifyRowTables(
+                gather.cols_out, group.world_size, stride
+            )
+        table = self._row_tables
+        # The local kernel only consumes overwritten rows. Initialize the
+        # whole buffer once so grammar operations never read undefined words.
+        # Both barriers are still needed when batches change ownership.
+        logits = table.out[: x.shape[0]]
+        if self._reuse_row_output:
+            if not table.initialized:
+                table.out.zero_()
+                table.initialized = True
+        else:
+            logits.zero_()
+        table.handle.barrier(channel=0)
+        push_rows_to_peers(
+            x,
+            table.peers[bs],
+            table.bounds[bs],
+            max_count=((bs + group.world_size - 1) // group.world_size) * stride,
+            dst_stride_bytes=logits.shape[1] * 4,
+            dst_col_bytes=group.rank_in_group * x.shape[1] * 4,
+        )
+        table.handle.barrier(channel=0)
+        output.next_token_logits = logits
+        return True
+
     def accept_and_finalize(
         self,
         *,
@@ -405,6 +567,7 @@ class TargetVerifyExecutor:
         prefix_lens: torch.Tensor,
         draft_tokens: torch.Tensor,
         simulate_bonus_sampling_info=None,
+        distributed_rows: bool = False,
     ) -> BlockAccept:
         """Produce the per-request accept outcome after target verify.
 
@@ -427,19 +590,48 @@ class TargetVerifyExecutor:
             and not sampling_info.facts.any_greedy
             else None
         )
-        correct_len, bonus, cap_trim_lens = accept_draft_tokens(
-            candidates=verify_ids_2d,
-            target_logits=target_logits,
-            draft_block=draft_block,
-            sampling_info=sampling_info,
-            draft_input=draft_input,
-            gamma=self.gamma,
-            verify_num_draft_tokens=self.verify_num_draft_tokens,
-            cutoff_layout=layout,
-            block_verification=self._block_verification,
-            rejection_noise=self._rejection_noise,
-            target_probs_out=accept_target_probs,
-        )
+        simulated_len = self._simulated_num_correct_drafts
+        if distributed_rows:
+            assert self._tp_top_p is not None and bs >= self._tp_top_p_min
+            assert simulated_len is None or accept_target_probs is not None
+            assert target_logits.shape == (bs * self.verify_num_draft_tokens, 262144)
+            if not self._tp_top_p_logged:
+                self._tp_top_p_logged = True
+                logger.info(
+                    "DSpark top-p split over %d TP ranks, first batch %d",
+                    self._tp_top_p.world_size,
+                    bs,
+                )
+            correct_len, bonus, cap_trim_lens = _tp_top_p_accept(
+                graph=self._row_graph,
+                owner_softmax=self._owner_softmax,
+                group=self._tp_top_p,
+                candidates=verify_ids_2d,
+                target_logits=target_logits,
+                draft_block=draft_block,
+                sampling_info=sampling_info,
+                draft_input=draft_input,
+                gamma=self.gamma,
+                verify_num_draft_tokens=self.verify_num_draft_tokens,
+                cutoff_verify_lens=None if layout is None else layout.verify_lens,
+                simulated_len=simulated_len,
+            )
+            # Each rank has already drawn its simulated bonus, when applicable.
+            simulated_len = None
+        else:
+            correct_len, bonus, cap_trim_lens = accept_draft_tokens(
+                candidates=verify_ids_2d,
+                target_logits=target_logits,
+                draft_block=draft_block,
+                sampling_info=sampling_info,
+                draft_input=draft_input,
+                gamma=self.gamma,
+                verify_num_draft_tokens=self.verify_num_draft_tokens,
+                cutoff_layout=layout,
+                block_verification=self._block_verification,
+                rejection_noise=self._rejection_noise,
+                target_probs_out=accept_target_probs,
+            )
         greedy_bonus = (
             simulate_bonus_sampling_info is None and sampling_info.facts.all_greedy
         )
@@ -458,7 +650,7 @@ class TargetVerifyExecutor:
             verify_num_draft_tokens=self.verify_num_draft_tokens,
             tp_sync=self._tp_sync,
             sync_site=sync_site,
-            simulated_num_correct_drafts=self._simulated_num_correct_drafts,
+            simulated_num_correct_drafts=simulated_len,
             target_logits=target_logits,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             simulated_bonus_seed=self._simulated_bonus_seed,
@@ -1599,6 +1791,118 @@ def _draft_probs(draft_block: DraftBlockResult, vocab: int, device) -> torch.Ten
     ).view(bs, gamma_rows, vocab)
     expect(_VERIFY_DRAFT_PROBS, draft_probs)
     return draft_probs
+
+
+def _row_boundary(bs: int, world: int, rank: int) -> int:
+    # Long partitions precede short ones. At most one more request per rank.
+    count, extra = divmod(bs, world)
+    return rank * count + min(rank, extra)
+
+
+class _VerifyRowTables:
+    """Address the original row in each peer's existing column gather buffer."""
+
+    def __init__(self, out: torch.Tensor, world: int, stride: int):
+        from torch._C._distributed_c10d import _SymmetricMemory
+
+        self.out = out
+        self.initialized = False
+        self.handle = _SymmetricMemory.rendezvous(out.view(-1))
+        peers = self.handle.buffer_ptrs
+        assert len(peers) == world
+        self.bounds = torch.tensor(
+            [
+                [stride * _row_boundary(b, world, r) for r in range(world + 1)]
+                for b in range(65)
+            ],
+            dtype=torch.int32,
+            device=out.device,
+        )
+        base = torch.tensor(peers, dtype=torch.int64, device=out.device)
+        self.peers = base + self.bounds[:, :-1].long() * (
+            out.shape[1] * out.element_size()
+        )
+
+
+def _tp_top_p_local(
+    *,
+    owner_softmax,
+    group,
+    candidates: torch.Tensor,
+    target_logits: torch.Tensor,
+    draft_block: DraftBlockResult,
+    sampling_info,
+    draft_input: DFlashDraftInputV2,
+    gamma: int,
+    verify_num_draft_tokens: int,
+    cutoff_verify_lens: Optional[torch.Tensor],
+    simulated_len: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """Keep full logical plans and RNG draws, then accept owned requests."""
+    bs = candidates.shape[0]
+    world, rank = group.world_size, group.rank_in_group
+    count, extra = divmod(bs, world)
+    width = count + int(extra > 0)
+    requests = slice(_row_boundary(bs, world, rank), _row_boundary(bs, world, rank + 1))
+    vocab = target_logits.shape[1]
+    saved = [] if simulated_len is not None else None
+    if owner_softmax is None or draft_block.greedy_draft:
+        probs = _draft_probs(draft_block, vocab, target_logits.device)
+    else:
+        logits = _whole_vocab_logits(draft_block, vocab)
+        temperature = draft_block.temperatures.reshape(bs)[requests].float()
+        probs = owner_softmax(
+            logits[requests].reshape(-1, vocab),
+            torch.repeat_interleave(temperature, gamma),
+            bs * gamma,
+        ).view(-1, gamma, vocab)
+        expect(_VERIFY_DRAFT_PROBS, probs)
+    correct, bonus, trim = accept_sampling_triton(
+        candidates=candidates,
+        target_logits=target_logits,
+        draft_probs=probs,
+        owner_softmax=owner_softmax,
+        sampling_info=sampling_info,
+        draft_input=draft_input,
+        gamma=gamma,
+        verify_num_draft_tokens=verify_num_draft_tokens,
+        cutoff_verify_lens=cutoff_verify_lens,
+        target_probs_out=saved,
+        top_p_requests=requests,
+    )
+    if simulated_len is not None:
+        correct = simulated_len.repeat(correct.shape[0]).to(correct.dtype)
+        rows = _simulated_rows(correct, verify_num_draft_tokens)
+        probs = saved[0].reshape(-1, vocab).index_select(0, rows)
+        noise = probs.new_empty((bs, vocab)).exponential_(1)[requests]
+        torch.div(probs, noise, out=noise)
+        bonus = torch.argmax(noise, dim=-1)
+
+    packed = torch.stack((correct, bonus, trim), dim=1)
+    if packed.shape[0] < width:
+        packed = torch.nn.functional.pad(packed, (0, 0, 0, width - packed.shape[0]))
+    return packed
+
+
+def _tp_top_p_accept(*, graph, **args):
+    packed = graph.try_run(_tp_top_p_local, args) if graph is not None else None
+    if packed is None:
+        packed = _tp_top_p_local(**args)
+    group = args["group"]
+    bs = args["candidates"].shape[0]
+    world = group.world_size
+    count, extra = divmod(bs, world)
+    width = count + int(extra > 0)
+    gathered = packed.new_empty((group.world_size * width, 3))
+    group.all_gather_into_tensor(gathered, packed)
+    if extra:
+        # Strip one padded record from each of the shorter partitions.
+        rank_rows = gathered.view(world, width, 3)
+        gathered = torch.cat(
+            (gathered[: extra * width], rank_rows[extra:, :count].reshape(-1, 3))
+        )
+    correct, bonus, trim = gathered.unbind(dim=1)
+    return correct.int(), bonus.contiguous(), trim.int()
 
 
 def accept_draft_tokens(
