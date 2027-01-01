@@ -2257,6 +2257,9 @@ class Envs:
     # another order (fp32 residual within ~1 ulp, bf16 next input within a few ulp at
     # rounding ties).
     SGLANG_OPT_ERGO_AR_NORM_FUSION = EnvBool(False)
+    # SM103 TP8 verify. Enable direct W_O publication for two-shot buckets up to
+    # 64 tokens. Set the minimum to a multiple of 8 from 24 to 64. Zero disables it.
+    SGLANG_OPT_ERGO_WO_OWNER_MIN_ROWS = EnvInt(0)
     # Most rows (decode / verify) that take the fused boundaries: 16 by default (the
     # c1 / c8 tuning); up to 128 (values outside 1..128 clamp). The MoE boundary's
     # 2 * hidden row (32 KiB at hidden 8192) must also fit the push slot, checked per

@@ -355,6 +355,83 @@ _GATE_BARRIER_ID = 7
 _GATE_TILE_ALIGN_BYTES = 16
 
 
+@dsl_user_op
+def _rows_base(counter, table, owner, *, loc=None, ip=None):
+    # owner is even. The aligned table contains 8 uint64 rank-local bases.
+    i64 = cutlass.Int64.mlir_type
+    p = llvm.inline_asm(
+        llvm.StructType.get_literal([i64, i64]),
+        [
+            counter.toint(loc=loc, ip=ip).ir_value(),
+            table.toint(loc=loc, ip=ip).ir_value(),
+            owner.ir_value(loc=loc, ip=ip),
+        ],
+        """{
+            .reg .u32 phase;
+            .reg .u64 addr, peer0, peer1;
+            mad.wide.u32 addr, $4, 8, $3;
+            ld.global.v2.u64 {peer0, peer1}, [addr];
+            griddepcontrol.wait;
+            ld.relaxed.gpu.global.u32 phase, [$2+4];
+            and.b32 phase, phase, 1;
+            mad.wide.u32 $0, phase, 16777216, peer0;
+            mad.wide.u32 $1, phase, 16777216, peer1;
+        }""",
+        "=l,=l,l,l,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+    return cutlass.Int64(llvm.extractvalue(i64, p, [0])), cutlass.Int64(
+        llvm.extractvalue(i64, p, [1])
+    )
+
+
+@dsl_user_op
+def _two_rows(
+    base0, base1, elem, row, rows, half, lo0, lo1, hi0, hi1, *, loc=None, ip=None
+):
+    # First four lanes deliver features 0..7. Their xor-4 mates deliver 8..15.
+    # One store instruction per row spans 16 features in each of four peers.
+    llvm.inline_asm(
+        None,
+        [
+            v.ir_value(loc=loc, ip=ip)
+            for v in (base0, base1, elem, row, rows, half, lo0, lo1, hi0, hi1)
+        ],
+        """{
+            .reg .u64 addr0, addr1;
+            .reg .u32 row1;
+            .reg .b32 left, right, tx, rx, pair0, pair1, low, high;
+            .reg .pred odd, live0, live1, zero0, zero1;
+            setp.ne.u32 odd, $5, 0;
+            mad.wide.u32 addr0, $2, 2, $0;
+            mad.wide.u32 addr1, $2, 2, $1;
+            add.u32 row1, $3, 1;
+            setp.lt.u32 live0, $3, $4;
+            setp.lt.u32 live1, row1, $4;
+            cvt.rn.bf16x2.f32 low, $7, $6;
+            cvt.rn.bf16x2.f32 high, $9, $8;
+            selp.b32 tx, low, high, odd;
+            shfl.sync.bfly.b32 rx, tx, 4, 31, 0xffffffff;
+            selp.b32 left, rx, low, odd;
+            selp.b32 right, high, rx, odd;
+            prmt.b32 pair0, left, right, 0x5410;
+            prmt.b32 pair1, left, right, 0x7632;
+            setp.eq.u32 zero0, pair0, 0;
+            setp.eq.u32 zero1, pair1, 0;
+            selp.b32 pair0, 0x00008000, pair0, zero0;
+            selp.b32 pair1, 0x00008000, pair1, zero1;
+            @live0 st.relaxed.sys.global.b32 [addr0], pair0;
+            @live1 st.relaxed.sys.global.b32 [addr1+16384], pair1;
+        }""",
+        "l,l,r,r,r,r,f,f,f,f,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
 class SplitKDenseGemmKernel:
     """Standalone BF16/FP16 GEMM with a cluster-local split-K reduction."""
 
@@ -437,9 +514,10 @@ class SplitKDenseGemmKernel:
         x: cute.Tensor,
         out: cute.Tensor,
         stream: _cuda.CUstream,
+        wo_args=None,
     ):
         # Grid-y packs output-N tile and cluster rank.
-        self.kernel(a, b, c, bias, x, out).launch(
+        self.kernel(a, b, c, bias, x, wo_args, out).launch(
             grid=(
                 cute.ceil_div(c.layout.shape[0], self.cta_m),
                 cute.ceil_div(c.layout.shape[1], self.cta_n) * self.split_k,
@@ -460,6 +538,7 @@ class SplitKDenseGemmKernel:
         mC: cute.Tensor,  # (Gemm_M, Gemm_N, Gemm_L), M-major
         mBias: cute.Tensor,  # Broadcast bias; dead when has_bias=False
         mX: cute.Tensor,  # Gate activation; dead unless epilogue_mode="gate"
+        wo_args,
         mOut: cute.Tensor,  # Gate output; dead unless epilogue_mode="gate"
     ):
         """Allocate storage and dispatch the specialized warps."""
@@ -651,6 +730,7 @@ class SplitKDenseGemmKernel:
                 gate_tile,
                 mX,
                 mOut,
+                wo_args,
                 bidx,
                 n_idx,
             )
@@ -793,9 +873,15 @@ class SplitKDenseGemmKernel:
         gate_tile,
         mX: cute.Tensor,
         mOut: cute.Tensor,
+        wo_args,
         bidx: cutlass.Int32,
         n_idx: cutlass.Int32,
     ):
+        if cutlass.const_expr(wo_args is not None):
+            assert self.cta_m == 64 and self.cta_n in (32, 64) and self.split_k == 1
+            assert not self.has_bias and self.epilogue_mode == "none"
+            owner = cutlass.Int32((epi_tid % 4) * 2)
+            base0, base1 = _rows_base(wo_args[0], wo_args[1], owner)
         # Wait until MMA publishes the TMEM base pointer.
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
         cute.arch.mbarrier_wait(bar_tmem_alloc, 0)
@@ -910,7 +996,30 @@ class SplitKDenseGemmKernel:
                             ]
                         )
 
-        if split_rank == OWNER_RANK:
+        if cutlass.const_expr(wo_args is not None):
+            # One CTA covers 64 features by a full rectangular token tile.
+            rows = cutlass.Int32(cute.size(mOut, mode=[1]))
+            half = cutlass.Int32((epi_tid // 4) % 2)
+            feature = (
+                bidx * 64 + (epi_tid // 32) * 16 + ((epi_tid // 8) % 4) * 2 + 8 * half
+            )
+            for i in cutlass.range_constexpr(self.cta_n // 8):
+                row = cutlass.Int32(i * 8 + owner)
+                elem = cutlass.Int32(row * 8192 + feature)
+                v = i * 4
+                _two_rows(
+                    base0,
+                    base1,
+                    elem,
+                    row,
+                    rows,
+                    half,
+                    rAcc[v],
+                    rAcc[v + 1],
+                    rAcc[v + 2],
+                    rAcc[v + 3],
+                )
+        elif split_rank == OWNER_RANK:
             if cutlass.const_expr(self.has_bias):
                 rAcc.store(rAcc.load() + rBiasAcc.load())
 
@@ -975,6 +1084,29 @@ class SplitKDenseGemmKernel:
 import torch as _torch
 
 _SUPPORTED_TORCH_DTYPES = (_torch.bfloat16, _torch.float16)
+
+
+@cute.experimental.jit
+def _bmm_wo_owner(
+    gemm_op: cutlass.Constexpr,
+    a: cute.Tensor,
+    b: cute.Tensor,
+    c: cute.Tensor,
+    counter,
+    table,
+    stream: _cuda.CUstream,
+):
+    c = cute.make_tensor(c.iterator, cute.select(c.layout, mode=[1, 2, 0]))
+    gemm_op(
+        cute.make_tensor(a.iterator, cute.select(a.layout, mode=[1, 2, 0])),
+        cute.make_tensor(b.iterator, cute.select(b.layout, mode=[2, 1, 0])),
+        c,
+        cute.make_tensor(c.iterator, cute.select(c.layout, mode=[0, 1, 2])),
+        c,
+        c,
+        stream,
+        (counter, table),
+    )
 
 
 @cute.experimental.jit

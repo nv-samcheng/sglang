@@ -426,6 +426,7 @@ class ErgoModel(nn.Module):
                         plane.max_rows,
                     )
         # Set after loading (SGLANG_OPT_ERGO_AR_NORM_FUSION / _SHARED_AR_SPLIT_PHASE).
+        self.direct_wo = None
         self.ar_norm_lease = None
         self.ar_norm_row_bytes = _ar_norm_row_bytes(self.layers, c.hidden_size)
         self.shared_split_ok = False
@@ -441,6 +442,10 @@ class ErgoModel(nn.Module):
         # boundary's algorithm, once per forward (not in sequence-parallel extends)
         ar_comm = self._ar_norm_comm(forward_batch, n) if sp is None else None
         ar = {"ar_comm": ar_comm, "ar_two_shot": 0 < _AR_NORM_TWO_SHOT_ATTN <= n}
+        if self.direct_wo is not None:
+            ar["direct_wo"] = self.direct_wo.prepare(
+                forward_batch, ar_comm, ar["ar_two_shot"], n
+            )
         # SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE: the split shared all-reduce's
         # communicator, once per forward
         ar["ar_split"] = (
@@ -550,6 +555,23 @@ class ErgoForCausalLM(nn.Module):
         if envs.SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM.get():
             _log_mega_moe_route_side()
         _precompile_dense_gemm_kernels(self)
+        min_rows = envs.SGLANG_OPT_ERGO_WO_OWNER_MIN_ROWS.get()
+        if min_rows and m.direct_wo is None:
+            from sglang.kernels.ops.communication.ergo_direct_wo import DirectWO
+
+            if not (_AR_NORM_FUSION and hidden == 8192 and _AR_NORM_MAX_TOKENS >= 64):
+                raise ValueError(
+                    "Direct WO requires H8192 and the fused boundary through M64"
+                )
+            if not 0 < _AR_NORM_TWO_SHOT_ATTN <= min_rows:
+                raise ValueError("Direct WO requires two-shot for each enabled shape")
+            m.direct_wo = DirectWO(
+                m,
+                min_rows,
+                get_parallel().tp_rank,
+                _AR_NORM_TWO_SHOT_TRIGGER,
+                _ar_norm_cluster(hidden),
+            )
 
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
@@ -662,6 +684,7 @@ class ErgoBlock(nn.Module):
         ar_comm=None,
         ar_two_shot=False,
         ar_split=None,
+        direct_wo=None,
     ):
         """With `sp` (a sequence-parallel extend), res, x and both outputs hold
         this rank's rows only. With `ar_comm` (SGLANG_OPT_ERGO_AR_NORM_FUSION;
@@ -675,9 +698,13 @@ class ErgoBlock(nn.Module):
         moe = isinstance(self.feed_forward, ErgoMoEFeedForward)
         vector = _vector_norms(fb, sp)
         if ar_comm is not None:
-            partial = self.attention(x, pos, fb, skip_all_reduce=True)
             bd = (an, ar, self.ffn_norm)
-            res, ffn_in = _ar_norm_boundary(ar_comm, partial, res, *bd, ar_two_shot)
+            if direct_wo is None:
+                partial = self.attention(x, pos, fb, skip_all_reduce=True)
+                res, ffn_in = _ar_norm_boundary(ar_comm, partial, res, *bd, ar_two_shot)
+            else:
+                act = self.attention(x, pos, fb, skip_all_reduce=True, before_wo=True)
+                res, ffn_in = direct_wo.run(ar_comm, self.attention.wo, act, res, *bd)
             parts = self.feed_forward.forward_partials(ffn_in, fb) if moe else None
             if parts is not None:
                 return self._ar_norm_moe_boundary(ar_comm, *parts, res, next_norm)
@@ -877,10 +904,19 @@ class ErgoAttention(nn.Module):
         )
 
     def forward(
-        self, hidden_states, positions, forward_batch, sp=None, skip_all_reduce=False
+        self,
+        hidden_states,
+        positions,
+        forward_batch,
+        sp=None,
+        skip_all_reduce=False,
+        before_wo=False,
     ):
         """With `skip_all_reduce` (SGLANG_OPT_ERGO_AR_NORM_FUSION; not with `sp`),
-        this rank's partial of `wo`, for a caller that all-reduces it."""
+        this rank's partial of `wo`, for a caller that all-reduces it.
+        With before_wo, return the input to wo for direct publication."""
+        if before_wo and (sp is not None or not skip_all_reduce):
+            raise ValueError("Direct WO requires TP attention with external reduction")
         # Idle DP ranks run empty batches, which RoPE cannot reshape.
         if hidden_states.shape[0] == 0:
             return hidden_states
@@ -888,7 +924,11 @@ class ErgoAttention(nn.Module):
             q = self._qkv_norm_rope_store_kv(hidden_states, positions, forward_batch)
             if q is not None:
                 out = self.attn(q, None, None, forward_batch, save_kv_cache=False)
-                return self.wo(out, skip_all_reduce=skip_all_reduce)[0]
+                return (
+                    out
+                    if before_wo
+                    else self.wo(out, skip_all_reduce=skip_all_reduce)[0]
+                )
         qkv = self._project_qkv(hidden_states, sp)
         qs, kvs = self.wqkv.q_proj_shard_size, self.wqkv.kv_proj_shard_size
         if (
@@ -903,12 +943,12 @@ class ErgoAttention(nn.Module):
             q = self._prefill_norm_rope_store_kv(qkv, positions, forward_batch)
             if q is not None:
                 out = self.attn(q, None, None, forward_batch, save_kv_cache=False)
-                return self._project_out(out, sp, skip_all_reduce)
+                return out if before_wo else self._project_out(out, sp, skip_all_reduce)
         if _FUSE_QK_NORM_ROPE_KV:
             q = self._norm_rope_store_kv(qkv, positions, forward_batch)
             if q is not None:
                 out = self.attn(q, None, None, forward_batch, save_kv_cache=False)
-                return self._project_out(out, sp, skip_all_reduce)
+                return out if before_wo else self._project_out(out, sp, skip_all_reduce)
         if _FUSE_QK_NORM:
             qn, kn = self.q_norm, self.k_norm
             q, k = fused_qk_rmsnorm_from_qkv(
@@ -927,7 +967,7 @@ class ErgoAttention(nn.Module):
         if self.rotary_emb is not None:
             q, k = self.rotary_emb(positions, q, k)
         out = self.attn(q, k, v, forward_batch)
-        return self._project_out(out, sp, skip_all_reduce)
+        return out if before_wo else self._project_out(out, sp, skip_all_reduce)
 
     def _project_qkv(self, hidden_states, sp) -> torch.Tensor:
         """wqkv of every token of the pass. Under a sequence-parallel extend
