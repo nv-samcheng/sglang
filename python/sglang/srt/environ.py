@@ -3469,6 +3469,25 @@ class Envs:
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_MIN_HITS = EnvInt(2)
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_MAX_SEQLEN = EnvInt(6144)
 
+    # Opt-in savings in Ergo sequence-parallel extends (models/ergo_prefill_opt.py).
+    # The DSpark context projection on each rank's rows, before the output gather.
+    SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS = EnvBool(False)
+    SGLANG_ERGO_PREFILL_DRAFT_FC_MIN_TOKENS = EnvInt(1024)
+    # Embedding rows read from the owning rank's shard (bit-identical).
+    SGLANG_OPT_ERGO_PREFILL_PEER_EMBED = EnvBool(False)
+    # Bit-identical one-launch boundaries: 1 after attention, 2 after the MoE
+    # (explicit FP32 routed + shared add), 3 both.
+    SGLANG_OPT_ERGO_PREFILL_STRICT_NORMS = EnvInt(0)
+    # Eager extends finish the last layer only for the rows that are read: 1 after
+    # attention, 2 attention included. K/V is written for every row.
+    SGLANG_OPT_ERGO_PREFILL_LAST_ROWS = EnvInt(0)
+    SGLANG_ERGO_PREFILL_LAST_ROWS_MIN_TOKENS = EnvInt(2048)
+    # FA4 context attention for passes above 1M KV rows, in groups.
+    SGLANG_OPT_ERGO_CTX_FA4_WIDE = EnvBool(False)
+    # SM103, CUDA 13.4. Keep the FP32 accumulation and round once, in the
+    # GEMM epilogue. Reserves three private 64 MiB stream workspaces per rank.
+    SGLANG_ERGO_SP_PEER_DIRECT_BF16 = EnvBool(False)
+
     # ===================================================================
     # ERNIE 5.5
     # ===================================================================

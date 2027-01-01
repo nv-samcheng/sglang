@@ -148,6 +148,17 @@ def _configure_target_hidden_projection(
         return False
     if not draft_model.supports_pre_gather_target_hidden_projection:
         return False
+    if (
+        envs.SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS.get()
+        and type(target_model).__name__ == "ErgoForCausalLM"
+    ):
+        from sglang.srt.models import ergo_prefill_opt
+
+        return ergo_prefill_opt.install_projector(
+            target_model,
+            draft_model.project_target_hidden,
+            int(draft_model.num_context_features),
+        )
     if not isinstance(target_model, _SupportsDSparkTargetHiddenProjection):
         return False
     return bool(
@@ -1046,7 +1057,13 @@ class DSparkWorkerV2(BaseSpecWorker):
             capture_hidden_mode=CaptureHiddenMode.FULL,
         )
         # BCG replay skips model-side Python, so re-evaluate the same pure predicate.
-        target_hidden_is_projected = (
+        ergo_rows = (
+            self._target_hidden_projection_enabled
+            and envs.SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS.get()
+            and type(self.target_worker.model_runner.model).__name__
+            == "ErgoForCausalLM"
+        )
+        target_hidden_is_projected = ergo_rows or (
             self._target_hidden_projection_enabled
             and self.target_worker.model_runner.model.should_project_dspark_target_hidden(
                 forward_mode=batch.forward_mode,
@@ -1054,6 +1071,12 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
         )
         logits_output = batch_output.logits_output
+        if ergo_rows:
+            # Ergo projects only some extend passes; projected rows are hidden-wide.
+            h = logits_output.hidden_states
+            target_hidden_is_projected = (
+                h is not None and h.shape[-1] != self.draft_model.target_hidden_width
+            )
         next_token_ids = batch_output.next_token_ids
         self._tp_sync.sync(SpecTpSyncSite.DSPARK_TARGET, next_token_ids)
         new_seq_lens = batch.seq_lens
