@@ -2174,6 +2174,12 @@ def _rms_norm_rows_(rows: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Te
     return rows if rows.shape[0] == 0 else fused_rmsnorm(rows, w, eps, inplace=True)
 
 
+from sglang.srt.layers.moe import ergo_wide_tp_experts as _wtx  # noqa: E402
+
+if _wtx.ENABLED:  # SGLANG_OPT_ERGO_WIDE_TP_EXPERTS: wrap weight loading and the MoE half of each block.
+    _wtx.attach(globals())
+
+
 def _checkpoint_weight_names(model: nn.Module) -> set[str]:
     sfx = _SHARED_EXPERT_WEIGHT_SUFFIXES
     names = {
