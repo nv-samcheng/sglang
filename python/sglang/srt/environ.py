@@ -2130,6 +2130,12 @@ class Envs:
     # rows/rank; 19 vs 3 a further -2.3 to -4.3 us at 1-16 rows/rank.
     SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M = EnvInt(0)
     SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M_MAX_ROWS = EnvInt(16)
+    # Ergo TP8 decode: load DeepGEMM from a private copy whose MegaMoE header has
+    # tuned register budgets and TMA cache hints for the EP8 kernel (256 or 320
+    # experts, 3840-row capacity, SMALL_M=19), and extend the small-M range to
+    # 96 rows per rank, where the eight-chunk combine keeps the grid barrier.
+    # No arithmetic changes. See srt/ergo_dg_overlay.py.
+    SGLANG_OPT_ERGO_MEGA_MOE_DG_TUNE = EnvBool(False)
     # Ergo MoE layers on DeepGEMM MegaMoE, decode / target verify with this rank's
     # slice in one launch: the routing front (router, top-k, MegaMoE pre-dispatch
     # quant into the symmetric buffer) on a side stream forked at the MoE input,
@@ -2138,6 +2144,56 @@ class Envs:
     SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM = EnvBool(False)
     # Fuse the Ergo top-8 gate with MegaMoE input quantization on GB300.
     SGLANG_OPT_ERGO_MEGA_MOE_FUSED_GATE = EnvBool(False)
+    # Largest launch (rows per rank, at most 128) that takes that fused gate.
+    SGLANG_OPT_ERGO_MEGA_MOE_FUSED_GATE_MAX_ROWS = EnvInt(8)
+    # From this many rows per rank (0: never), MegaMoE routing takes the default
+    # bf16 GEMM router with fp32 output in place of the optional router GEMV, which
+    # is slower there. Same dtypes and fp32 accumulation, another summation order.
+    SGLANG_OPT_ERGO_MEGA_MOE_GEMM_ROUTER_MIN_ROWS = EnvInt(0)
+    # Limit per-step dynamic replica choice to this inclusive per-rank range.
+    SGLANG_OPT_ERGO_EP_REPLICAS_MAX_ROWS = EnvInt(8)
+    # Launches of fewer rows per rank skip the per-step choice and take the fused
+    # gate with owner slots (stock routing cost; one row per rank gains little).
+    SGLANG_OPT_ERGO_EP_REPLICAS_MIN_ROWS = EnvInt(1)
+    # From this many rows per rank (0: never), where one token-major router call does
+    # not cover every row, this rank's routes come from the all-row bf16 GEMM that
+    # chooses the replicas instead of the router GEMV: same dtypes and fp32
+    # accumulation, a different summation order, so not the GEMV's bits. On launches
+    # that take the wide XOR gate the GEMM also replaces the token-major router.
+    SGLANG_OPT_ERGO_EP_REPLICAS_GEMM_ROUTER_MIN_ROWS = EnvInt(0)
+    # Ergo MegaMoE EP8. Zero disables slots, eight enables dynamic copies.
+    # Slots start empty. Eager prefill passes of at least
+    # VOTE_ROWS rows count their live top-8 routes, and after REFRESH_TOKENS of their
+    # rows each owner's most used experts are copied into them, LAYERS_PER_PASS layers
+    # per such pass. VERIFY reads every copy back and compares bytes.
+    SGLANG_OPT_ERGO_EP8_REPLICAS = EnvInt(0)
+    SGLANG_OPT_ERGO_EP8_REPLICAS_REFRESH_TOKENS = EnvInt(1 << 20)
+    SGLANG_OPT_ERGO_EP8_REPLICAS_LAYERS_PER_PASS = EnvInt(8)
+    SGLANG_OPT_ERGO_EP8_REPLICAS_VOTE_ROWS = EnvInt(4096)
+    SGLANG_OPT_ERGO_EP8_REPLICAS_VERIFY = EnvBool(False)
+    # Up to 64 rows. Seven rounds of parallel rank pairs replace the greedy
+    # selector for dynamic replicas with at most two alternatives per pair.
+    SGLANG_OPT_ERGO_EP8_REPLICAS_XOR = EnvBool(False)
+    # Supplement eager prefill votes with presence (1) or occurrence (2)
+    # counts from the small token-major XOR gate. Zero leaves voting unchanged.
+    SGLANG_OPT_ERGO_EP8_REPLICAS_STEP_VOTES = EnvInt(0)
+    # With the XOR gate: from this many rows per rank (0: never) up to 64, use the
+    # wide XOR gate (512 rows over all ranks), which also records step votes. While
+    # set, launches of at most 64 rows compute their all-row logits with the
+    # token-major router even without SGLANG_OPT_ERGO_ROUTER_GEMV_TOKEN_MAJOR (same
+    # bits as the flat GEMV). With --disable-attn-tp-gather it masks the pass's
+    # padded graph rows on every rank.
+    SGLANG_OPT_ERGO_EP8_REPLICAS_WIDE_XOR = EnvInt(0)
+    # The wide gate balances MegaMoE M tiles per rank where tiles hold 64 rows or
+    # more; off, and with smaller tiles, it balances distinct experts.
+    SGLANG_OPT_ERGO_EP8_REPLICAS_WIDE_TILES = EnvBool(True)
+    # With WIDE_TILES, weigh each expert by a cost fitted to measured MegaMoE time
+    # (first tile about twice each further one, plus a small per-route term).
+    SGLANG_OPT_ERGO_EP8_REPLICAS_WIDE_FITTED = EnvBool(True)
+    # With the XOR gate, on row-sharded verify: from this many rows per rank (0:
+    # never) up to 128, each rank routes only its own rows and the ranks exchange
+    # their routes to choose replicas. Needs no gathered copy of every row.
+    SGLANG_OPT_ERGO_EP8_REPLICAS_EXCHANGE = EnvInt(0)
 
     # ===================================================================
     # Top-k kernels
