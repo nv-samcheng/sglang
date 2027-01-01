@@ -3291,6 +3291,10 @@ class Envs:
     # one-warp route kernel) on that side stream right after the logits, so the main
     # stream joins at the routed experts with the routes ready (bit-identical).
     SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM_EP_TOPK = EnvBool(False)
+    # Attention DP with 2 TP8 groups: captured decode / verify steps run their routed experts on a second
+    # expert copy split by output channel, with MegaMoE's arithmetic. CFG: optional JSON {"min", "max"}.
+    SGLANG_OPT_ERGO_EXACT_SPLIT_EXPERTS = EnvBool(False)
+    SGLANG_OPT_ERGO_EXACT_SPLIT_EXPERTS_CFG = EnvStr("")
     # Ergo all-reduce EP (flashinfer_mxfp4 expert-sorted rows): the routed-output
     # finalize maps global expert ids to local ones itself (no eager id-map ops), reads
     # only the token's local routes, and with the shared expert's partial sums reduced

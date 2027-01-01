@@ -1669,6 +1669,10 @@ class ErgoMoEFeedForward(nn.Module):
             return None
         from sglang.kernels.ops.communication.fused_all_reduce import push
 
+        if _xsx.ENABLED:
+            routed = _xsx.overlapped(self, x, fb, comm, globals())
+            if routed is not None:
+                return routed
         side_route = None
         if envs.SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM.get():
             # The routing front runs beside the shared expert (None: it stays in
@@ -2857,6 +2861,12 @@ def _up_relu2_shapes(model: nn.Module) -> tuple[set, set]:
         elif isinstance(mod, ErgoDenseFeedForward) and not mod._gated:
             shapes.add(tuple(mod.up.weight.shape))
     return shapes, early_shapes
+
+
+from sglang.srt.layers.moe import ergo_exact_split_experts as _xsx  # noqa: E402
+
+if _xsx.ENABLED:  # SGLANG_OPT_ERGO_EXACT_SPLIT_EXPERTS: second, channel-split expert copy
+    _xsx.attach(globals())
 
 
 def _precompile_up_relu2(model: nn.Module) -> int:
