@@ -265,6 +265,8 @@ class UnifiedRadixCache(BasePrefixCache):
     # Set by the scheduler: whether a retraction backup returns before its copies end.
     nonblocking_retraction_backup: bool = False
     linker: Optional[UnifiedCacheLinkerWrapper] = None
+    # SGLANG_OPT_LINKER_OFFLOAD's commit; None keeps the stock reductions.
+    linker_committer = None
 
     def __init__(
         self,
@@ -548,6 +550,13 @@ class UnifiedRadixCache(BasePrefixCache):
         self.linker = UnifiedCacheLinkerWrapper(
             self, cache_linker, pp_offload_store=pp_offload_store
         )
+        self.linker_committer = None
+        if envs.SGLANG_OPT_LINKER_OFFLOAD.get():
+            from sglang.srt.mem_cache.unified_cache.linker_offload import (
+                make_committer,
+            )
+
+            self.linker_committer = make_committer(self, cache_linker)
 
     def reset(self) -> None:
         if self.linker is not None:
@@ -5317,6 +5326,9 @@ class UnifiedRadixCache(BasePrefixCache):
             self.storage_metrics_collector.log_storage_metrics(storage_metrics)
 
     def _commit_linker_offloads(self) -> None:
+        if self.linker_committer is not None:
+            self.linker_committer.commit()
+            return
         finish_counts = torch.tensor(
             [self.linker.num_completed_offloads()],
             dtype=torch.int,

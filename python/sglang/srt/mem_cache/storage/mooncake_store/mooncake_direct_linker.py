@@ -14,6 +14,7 @@ import numpy as np
 import torch
 
 from sglang.kernels.ops.memory.scatter_ranges import scatter_ranges
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
@@ -146,6 +147,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
     offload_chunk_pages = 0
     swa_tail_pages = 0
     trace = False
+    fast_offload = False
 
     def __init__(
         self,
@@ -347,8 +349,17 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             name=f"mooncake-load-tp{tp_rank}",
         )
         self.load_thread.start()
+        offload_target = self.offload_thread_func
+        if envs.SGLANG_OPT_LINKER_OFFLOAD.get():
+            from sglang.srt.mem_cache.unified_cache.linker_offload import make_writer
+
+            self.fast_offload = True
+            writer = make_writer(self)
+            if writer is not None:
+                offload_target = writer.run
+            logger.info("Linker fast offload on: merged writes=%s", writer is not None)
         self.offload_thread = threading.Thread(
-            target=self.offload_thread_func,
+            target=offload_target,
             daemon=True,
             name=f"mooncake-offload-tp{tp_rank}",
         )
