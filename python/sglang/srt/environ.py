@@ -2110,6 +2110,10 @@ class Envs:
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
+    # TP8/EP8 Ergo MegaMoE: captured decode / verify steps run their routed experts on a second expert copy
+    # split by output channel, with MegaMoE's arithmetic. CFG is an optional JSON object.
+    SGLANG_OPT_ERGO_EXACT_SPLIT_EXPERTS8 = EnvBool(False)
+    SGLANG_OPT_ERGO_EXACT_SPLIT_EXPERTS8_CFG = EnvStr("")
     # Ergo under --moe-a2a-backend megamoe: rows per rank of its symmetric buffer
     # (DeepGEMM rounds up to a multiple of 1920). Larger attention-TP slices, e.g.
     # a 16K prefill chunk over 8 ranks, run as several launches.

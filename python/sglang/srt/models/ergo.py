@@ -2869,6 +2869,12 @@ if _xsx.ENABLED:  # SGLANG_OPT_ERGO_EXACT_SPLIT_EXPERTS: second, channel-split e
     _xsx.attach(globals())
 
 
+from sglang.srt.layers.moe import ergo_exact_split_experts8 as _xsx8  # noqa: E402
+
+if _xsx8.ENABLED:  # SGLANG_OPT_ERGO_EXACT_SPLIT_EXPERTS8: second, channel-split expert copy
+    _xsx8.attach(globals())
+
+
 def _precompile_up_relu2(model: nn.Module) -> int:
     """Compile the relu2-epilogue tactics of the up weights before CUDA graph
     capture (one compile per tactic serves every m; a cluster split-K tactic by
