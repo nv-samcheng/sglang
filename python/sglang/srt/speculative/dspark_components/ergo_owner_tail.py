@@ -87,7 +87,7 @@ def cols_allowed(model, hidden, side):
     ok = _COLS_EXACT.get(rows)
     if ok is None:
         import torch.distributed as dist
-        from sglang.srt.runtime_context import get_parallel
+        from sglang.srt.layers.dp_attention import get_dp_tp_group
 
         side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side), torch.inference_mode():
@@ -111,7 +111,7 @@ def cols_allowed(model, hidden, side):
                 bad += int((_bits(raw) != _bits(local)).sum()) + int((_bits(ref) != _bits(out)).sum())
         side.synchronize()
         total = torch.tensor([bad], dtype=torch.int64)
-        dist.all_reduce(total, group=get_parallel().tp_group.cpu_group)
+        dist.all_reduce(total, group=get_dp_tp_group().cpu_group)
         ok = _COLS_EXACT[rows] = int(total) == 0
         logger.info("Ergo commit columns check: %d rows, %d differing words, %s",
                     rows, int(total), "on" if ok else "off")
@@ -624,7 +624,16 @@ def bind_owner_tail(worker):
         and worker._sampling_accept_graph is None
         and worker._verify_planner.mode_value == "static"
         and get_parallel().pp_size == 1
-        and not get_parallel().attn_dp_enabled
+        # Under attention DP each group splits its own requests over its
+        # attention-TP ranks; every collective below stays inside that group.
+        and (
+            not get_parallel().attn_dp_enabled
+            or (
+                envs.SGLANG_OPT_ERGO_DP_FAST_PATHS.get()
+                and get_parallel().enable_dp_lm_head
+                and get_parallel().attn_cp_size == 1
+            )
+        )
         and group.world_size == WORLD
         and envs.SGLANG_OPT_SPEC_VERIFY_FAST_PROBS.get()
         and envs.SGLANG_OPT_AIR_TOP_P_SPLIT_APPLY.get()
@@ -670,7 +679,9 @@ def bind_owner_tail(worker):
             probes = sorted({b * w for b in (lo, hi) for w in (ex.gamma, ex.gamma + 1)})
             if lo <= hi and not _softmax_serves(softmax, probes):
                 softmax = None
-    megakernel_agree((softmax is not None, int(CFG.min_bs)), what="Ergo owner tail")
+    megakernel_agree(
+        (softmax is not None, int(CFG.min_bs)), what="Ergo owner tail", group=group
+    )
     if softmax is None:
         logger.warning(
             "SGLANG_OPT_ERGO_OWNER_TAIL: unsupported setup, owned verification off"

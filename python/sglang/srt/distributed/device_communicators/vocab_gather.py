@@ -454,11 +454,20 @@ def owner_tail_rows(rows: int, *, draft: bool) -> int:
 
     if not envs.SGLANG_OPT_ERGO_OWNER_TAIL.get():
         return rows
-    from sglang.srt.runtime_context import get_exec, get_schedule, get_spec
+    from sglang.srt.runtime_context import (
+        get_exec,
+        get_parallel,
+        get_schedule,
+        get_spec,
+    )
 
     try:
+        running = int(get_schedule().max_running_requests or 0)
+        if get_parallel().attn_dp_enabled:
+            # The cap counts every attention-DP group; a gather serves one.
+            running //= max(1, int(get_parallel().num_dp_ranks))
         bs = max(
-            [int(get_schedule().max_running_requests or 0)]
+            [running]
             + [int(b) for b in (get_exec().graph.cuda_graph_config.decode.bs or [])]
         )
         width = int(get_spec().speculative_num_draft_tokens or 0)
