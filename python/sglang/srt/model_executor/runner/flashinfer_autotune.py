@@ -357,6 +357,14 @@ def _process_managed_cache_root(model_runner: ModelRunner) -> Optional[Path]:
             if uses_flashinfer_managed_autotune_cache()
             else False
         )
+        if resources.flashinfer_autotune_root:
+            from sglang.srt.model_executor.runner import ergo_tune_once
+
+            if ergo_tune_once.ENABLED:
+                ergo_tune_once.install()
+                resources.flashinfer_autotune_root = ergo_tune_once.fresh_root(
+                    resources.flashinfer_autotune_root
+                )
     return resources.flashinfer_autotune_root or None
 
 
@@ -556,6 +564,10 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
             yield
     torch.cuda.current_stream().wait_stream(mr.forward_stream)
     logger.info("FlashInfer autotune completed.")
+    if root is not None:
+        from sglang.srt.model_executor.runner import ergo_tune_once
+
+        ergo_tune_once.report()
 
 
 def _megamoe_autotune(model_runner: ModelRunner, *, managed: bool):
