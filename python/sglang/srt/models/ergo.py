@@ -1732,7 +1732,11 @@ class ErgoMoEFeedForward(nn.Module):
         # routes, and all-reduces them with the shared partial (pack) itself.
         side = None
         if _ROUTER_SIDE_STREAM and x.is_cuda:
-            side = _SideRouterLogits(x, self.gate_kernel)
+            # PE8 does not use the global token-major replica gate. Use the
+            # flat two-slice router alongside the shared expert on these rows.
+            side = _SideRouterLogits(
+                x, self.gate_kernel, allow_token_major=not self.replica_dynamic
+            )
         sh = _up_relu2(self.shared_up_proj, x, _UP_RELU2_EARLY_TRIGGER)
         sh, _ = self.shared_down_proj(sh, skip_all_reduce=pack)
         routed, sh_sum = forward_ergo_persistent_experts(
@@ -1753,7 +1757,11 @@ class ErgoMoEFeedForward(nn.Module):
         # experts' raw outputs, summed in the push boundary's prologue.
         side = None
         if _ROUTER_SIDE_STREAM and x.is_cuda:
-            side = _SideRouterLogits(x, self.gate_kernel)
+            # PE8 does not use the global token-major replica gate. Use the
+            # flat two-slice router alongside the shared expert on these rows.
+            side = _SideRouterLogits(
+                x, self.gate_kernel, allow_token_major=not self.replica_dynamic
+            )
         sh = _up_relu2(self.shared_up_proj, x, _UP_RELU2_EARLY_TRIGGER)
         sh, _ = self.shared_down_proj(sh, skip_all_reduce=True)
         raw = _PE_RAW_TAIL and persistent_experts_raw_tail()
@@ -2111,7 +2119,14 @@ class _SideRouterLogits:
     the join. Router launches of successive layers never overlap: each fork follows
     the previous layer's join."""
 
-    def __init__(self, x: torch.Tensor, gate_kernel: torch.Tensor, topk=None):
+    def __init__(
+        self,
+        x: torch.Tensor,
+        gate_kernel: torch.Tensor,
+        topk=None,
+        *,
+        allow_token_major: bool = True,
+    ):
         main = torch.cuda.current_stream(x.device)
         side = _ROUTER_STREAMS.get(x.device)
         if side is None:
@@ -2122,7 +2137,7 @@ class _SideRouterLogits:
         side.wait_stream(main)
         topk_output = None
         with torch.cuda.stream(side):
-            logits = _router_logits(x, gate_kernel)
+            logits = _router_logits(x, gate_kernel, allow_token_major=allow_token_major)
             if topk is not None:
                 # SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM_EP_TOPK: the routes too.
                 topk_output = topk(x, logits)
@@ -2144,7 +2159,9 @@ class _SideRouterLogits:
         return self.get(), self._topk_output
 
 
-def _router_logits(x: torch.Tensor, gate_kernel: torch.Tensor) -> torch.Tensor:
+def _router_logits(
+    x: torch.Tensor, gate_kernel: torch.Tensor, *, allow_token_major: bool = True
+) -> torch.Tensor:
     # fp32 logits of the bf16 rows and the bf16 gate: bf16 x bf16 products are exact
     # in fp32, so both paths match the trainer's fp32 routing (and an fp32 GEMM) up to
     # the order of the fp32 sums. Decode-size batches take the JIT GEMV
@@ -2156,7 +2173,8 @@ def _router_logits(x: torch.Tensor, gate_kernel: torch.Tensor) -> torch.Tensor:
         and router_gemv_covered(*x.shape, gate_kernel.shape[0])
     ):
         if (
-            _ROUTER_GEMV_TOKEN_MAJOR
+            allow_token_major
+            and _ROUTER_GEMV_TOKEN_MAJOR
             and x.shape[1] == 8192
             and gate_kernel.shape == (256, 8192)
             and current_arch().is_sm(10, 3)
@@ -2263,8 +2281,18 @@ def _ergo_replica_plan(
     slots = envs.SGLANG_OPT_ERGO_EP8_REPLICAS.get()
     if slots == 0:
         return None
-    if _PE8_MEGA:
-        raise ValueError("EP8 replica slots and PE8 require different expert layouts")
+    # PE8 packs its own [owner, predecessor] images and gains from logical
+    # checkpoint ids. Only MegaMoE uses the 40 physical slots, and only
+    # its dispatch observes replica table updates. PE8 steps do not vote.
+    if _PE8_MEGA and not (
+        envs.SGLANG_OPT_ERGO_EP8_REPLICAS_XOR.get()
+        and envs.SGLANG_OPT_ERGO_ROUTER_GEMV_TOKEN_MAJOR.get()
+        and envs.SGLANG_OPT_ERGO_EP8_REPLICAS_VOTE_ROWS.get() > 2047
+    ):
+        raise ValueError(
+            "PE8 with EP8 replicas requires XOR, token-major router and "
+            "eager prefill voting above 2047 rows"
+        )
     return _ergo_dynamic_replica_plan(
         num_experts=num_experts,
         ep_size=ep_size,
