@@ -28,6 +28,9 @@ class VocabGather(ABC):
         """Gather compact row blocks as [world_size * rows, local_width]."""
         ...
 
+    def try_ergo_tp8_push_into(self, local: torch.Tensor, out: torch.Tensor) -> bool:
+        return False
+
     def gather_into(self, local: torch.Tensor, out: torch.Tensor) -> None:
         """``out[:] = self(local)[:, :out.shape[1]]``; a subclass may write the
         gathered rows into ``out`` without the intermediate whole-row tensor."""
@@ -121,6 +124,11 @@ class NVLinkVocabGather(VocabGather):
         self._draft_col_blocks = 64 if envs.SGLANG_OPT_ERGO_OWNER_TAIL.get() else 0
         self._lease = lease
         self.world_size = int(group.world_size)
+        self._ergo_push_into = (
+            self.world_size == 8
+            and local_width == 32768
+            and envs.SGLANG_OPT_ERGO_TP8_VOCAB_PUSH_INTO.get()
+        )
         self.fallback = fallback
         self.pull_out: Optional[torch.Tensor] = None
         self.pull_mc_ptr = 0
@@ -270,6 +278,27 @@ class NVLinkVocabGather(VocabGather):
         if remainder or not self._draft_columns(rows, width, dtype):
             return None
         return self.pull_out.view(-1, vocab)[:rows]
+
+    def try_ergo_tp8_push_into(self, local: torch.Tensor, out: torch.Tensor) -> bool:
+        if not (
+            self._ergo_push_into
+            and local.is_cuda
+            and local.dim() == 2
+            and local.shape[1] == 32768
+            and 0 < local.nbytes <= min(self.slot_bytes, 2 << 20)
+            and local.dtype in (torch.bfloat16, torch.float32)
+            and out.device == local.device
+            and out.dtype == local.dtype
+            and out.shape == (local.shape[0], 262144)
+            and out.is_contiguous()
+            and out.data_ptr() % 16 == 0
+            and out.untyped_storage().data_ptr() != local.untyped_storage().data_ptr()
+        ):
+            return False
+        from sglang.kernels.ops.communication import nvlink_comm
+
+        nvlink_comm.ergo_tp8_push_cols(self.comm, self._kernel_input(local), out)
+        return True
 
     def gather_into(self, local: torch.Tensor, out: torch.Tensor) -> None:
         # SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS: the rank-major gathered rows go

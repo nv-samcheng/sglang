@@ -104,6 +104,11 @@ _ROUTER_GEMV_TOKEN_MAJOR = (
     and _ROUTER_GEMV_STAGE_W
     and _ROUTER_GEMV_SLICES_PER_CTA == 2
 )
+# SGLANG_OPT_ERGO_SIDE_GLUE: the aux hidden casts beside the LM head.
+_SIDE_GLUE = envs.SGLANG_OPT_ERGO_SIDE_GLUE.get()
+_AUX_STREAMS: dict = {}
+# Row count -> whether every layer of an eager forward wrote a fresh residual.
+_AUX_FRESH: dict = {}
 # SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM: the persistent experts layers' router beside the shared expert.
 _ROUTER_SIDE_STREAM = envs.SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM.get()
 # Debug: on each layer's first sequence-parallel extend, also run the TP-sharded
@@ -170,6 +175,11 @@ _PE_PUSH_BOUNDARY = envs.SGLANG_OPT_ERGO_PE_PUSH_BOUNDARY.get()
 # With it: the routed partial's weighted sum in the push MoE boundary's prologue
 # (SGLANG_OPT_ERGO_PE_RAW_TAIL).
 _PE_RAW_TAIL = _PE_PUSH_BOUNDARY and envs.SGLANG_OPT_ERGO_PE_RAW_TAIL.get()
+# SGLANG_OPT_ERGO_PE8_FRONT: routing and X quantization of the eight-row producer
+# on the router's side stream.
+_PE8_FRONT = None
+if _PE_RAW_TAIL and envs.SGLANG_OPT_ERGO_PE8_FRONT.get():
+    from sglang.srt.layers.moe import ergo_pe8_front as _PE8_FRONT
 # MegaMoE owns prefill and larger batches. The SM103 short-row path has
 # two packed windows, MegaMoE scale rules, and FP32 routed partials.
 _PE8_MEGA = envs.SGLANG_OPT_ERGO_PE8_MEGA.get()
@@ -477,12 +487,49 @@ class ErgoModel(nn.Module):
             self._shared_split_comm(forward_batch, n) if sp is None else None
         )
         aux = []
+        # Where every boundary writes a fresh residual, the casts can wait until
+        # after the layers and leave each boundary -> QKV PDL edge intact. The
+        # first eager forward of a row count checks that no residual is reused.
+        glue = (
+            _SIDE_GLUE
+            and ar["ar_comm"] is not None
+            and forward_batch.forward_mode.is_target_verify()
+            and forward_batch.capture_hidden_mode is not None
+            and forward_batch.capture_hidden_mode.is_full()
+            and len(self.aux_capture_layer_ids) > 1
+            and hidden.is_cuda
+        )
+        fresh = _AUX_FRESH.get(n) if glue else False
+        defer = fresh is True
+        seen = None
+        if fresh is None and not torch.cuda.is_current_stream_capturing():
+            seen = {res.data_ptr(): res}
+        held = set()
         for lid, layer in enumerate(self.layers):
             res, hidden = layer(
                 res, hidden, next_norms[lid], positions, forward_batch, sp, **ar
             )
+            if seen is not None:
+                ptr = res.data_ptr()
+                if ptr in seen:
+                    _AUX_FRESH[n] = False
+                    seen = None
+                else:
+                    seen[ptr] = res
+            if defer:
+                ptr = res.data_ptr()
+                if ptr in held:
+                    raise RuntimeError(
+                        "SGLANG_OPT_ERGO_SIDE_GLUE: a layer overwrote a held residual"
+                    )
             if lid in self.aux_capture_layer_ids:
-                aux.append(res.to(self.compute_dtype))
+                aux.append(res if defer else res.to(self.compute_dtype))
+                if defer:
+                    held.add(ptr)
+        if seen is not None:
+            _AUX_FRESH[n] = True
+        if defer and aux:
+            return hidden, _DeferredAux(aux, self.compute_dtype)
         if sp is not None:
             # Every token's outputs: the LM head and the draft read all of them.
             hidden, packed = sp.gather_outputs(hidden, aux)
@@ -540,6 +587,25 @@ class ErgoModel(nn.Module):
         return x.float() if sp is None else sp.shard(x.float())
 
 
+class _DeferredAux:
+    """FP32 residuals whose cast and pack run on a side stream beside the LM head."""
+
+    def __init__(self, rows: list, dtype: torch.dtype) -> None:
+        self.rows, self.dtype = rows, dtype
+
+    def start(self):
+        n, width = self.rows[0].shape
+        # Allocated on the current stream, which reads it after the join.
+        packed = self.rows[0].new_empty((n, width * len(self.rows)), dtype=self.dtype)
+        side = _AUX_STREAMS.get(packed.device)
+        if side is None:
+            side = _AUX_STREAMS[packed.device] = torch.cuda.Stream(device=packed.device)
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            torch.cat([r.to(self.dtype) for r in self.rows], dim=-1, out=packed)
+        return packed, side
+
+
 class ErgoForCausalLM(nn.Module):
     def __init__(self, config: ErgoConfig, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -587,6 +653,21 @@ class ErgoForCausalLM(nn.Module):
             )
         if _SHARED_AR_SPLIT:
             m.shared_split_ok = _log_shared_split(m.ar_norm_lease, hidden)
+        if _PE8_FRONT is not None:
+            _PE8_FRONT.self_check(
+                [
+                    ff
+                    for ff in m.modules()
+                    if isinstance(ff, ErgoMoEFeedForward)
+                    and ff.persistent_experts is not None
+                ],
+                get_parallel().attn_tp_group.cpu_group,
+                envs.SGLANG_ERGO_PE8_FRONT_CHECK_CASES.get(),
+            )
+        if envs.SGLANG_OPT_ERGO_LM_HEAD_WARP_SPLITK.get():
+            from sglang.srt.layers.ergo_lm_head import attach_ergo_lm_head
+
+            attach_ergo_lm_head(self.output)
         if envs.SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM.get():
             _log_mega_moe_route_side()
         if envs.SGLANG_OPT_ERGO_EP8_REPLICAS_DECODE.get():
@@ -620,6 +701,14 @@ class ErgoForCausalLM(nn.Module):
         if voting:
             refresh.finish(get_parallel().moe_ep_group.device_group)
         lp = self.logits_processor
+        if isinstance(aux, _DeferredAux):
+            packed, side = aux.start()
+            try:
+                return lp(
+                    input_ids, h, self.output, forward_batch, aux_hidden_states=packed
+                )
+            finally:
+                torch.cuda.current_stream().wait_stream(side)
         return lp(input_ids, h, self.output, forward_batch, aux_hidden_states=aux)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
@@ -1736,6 +1825,36 @@ class ErgoMoEFeedForward(nn.Module):
         # rank's shared and routed partials for the caller's push MoE boundary.
         # With SGLANG_OPT_ERGO_PE_RAW_TAIL the routed "partial" is a dict of the
         # experts' raw outputs, summed in the push boundary's prologue.
+        front = _PE8_FRONT.select(x) if _PE8_FRONT is not None else None
+        if front is not None:
+            x = x.contiguous()
+
+            def route(xx, logits):
+                _PE8_FRONT.front(
+                    front, xx, logits, self.router_bias, self.routed_scaling_factor
+                )
+
+            side = (
+                _SideRouterLogits(x, self.gate_kernel, topk=route)
+                if _ROUTER_SIDE_STREAM
+                else None
+            )
+            sh = _up_relu2(self.shared_up_proj, x, _UP_RELU2_EARLY_TRIGGER)
+            sh, _ = self.shared_down_proj(sh, skip_all_reduce=True)
+            if side is None:
+                logits = self.compute_router_logits(x)
+                route(x, logits)
+            else:
+                logits = side.get()
+            return sh, _PE8_FRONT.forward(
+                front,
+                self.persistent_experts,
+                x,
+                logits,
+                self.router_bias,
+                self.routed_scaling_factor,
+                self.rms_norm_eps,
+            )
         side = None
         if _ROUTER_SIDE_STREAM and x.is_cuda:
             side = _SideRouterLogits(x, self.gate_kernel)

@@ -309,6 +309,10 @@ class ErgoPersistentExpertsRuntime:
             logger.info(
                 "Persistent experts raw tail: the weighted sum runs in the push MoE boundary"
             )
+        if envs.SGLANG_OPT_ERGO_PE8_FRONT.get():
+            from sglang.srt.layers.moe import ergo_pe8_front
+
+            ergo_pe8_front.init(self, dev)
         # Lamport receive area: [3 copies][2 planes][8 sources][8 rows][4096 words], every word empty (all ones).
         num_words = 3 * 2 * _RANKS * _MAX_ROWS * (_HIDDEN // 2)
         self._ar = symm_mem.empty((num_words,), dtype=torch.int32, device=dev)

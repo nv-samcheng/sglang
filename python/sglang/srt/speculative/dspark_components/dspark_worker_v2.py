@@ -714,6 +714,12 @@ class DSparkWorkerV2(BaseSpecWorker):
         """Before either graph captures: a megakernel runtime's graph runners replace
         SGLang's, and its target runner records its own epilogue."""
         self._runtime = bind_dspark_runtime(self, self.model_runner.model)
+        if envs.SGLANG_OPT_ERGO_TAIL_GRAPH.get():
+            from sglang.srt.speculative.dspark_components.ergo_tail_graph import (
+                bind_tail_graph,
+            )
+
+            bind_tail_graph(self)
         if self._runtime is not None:
             self.model_runner.decode_graph_runner_cls = (
                 self._runtime.target_graph_runner

@@ -207,6 +207,7 @@ _DRAFT_NOISE_DOMAIN = 0x2D2A9C317E44B1F3
 
 _VOCAB_PARALLEL_DRAFT = envs.SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT.get()
 _FUSED_MARKOV_STEP = envs.SGLANG_OPT_DSPARK_FUSED_MARKOV_STEP.get()
+_FUSED_MARKOV_MAX_BS = envs.SGLANG_OPT_ERGO_FUSED_MARKOV_MAX_BS.get()
 _DRAFT_VOCAB_GATHER_ROWS = envs.SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS.get() or int(
     envs.SGLANG_OPT_ERGO_OWNER_TAIL.get()
 )
@@ -452,6 +453,8 @@ def _gather_step_logits(markov_head, shard_logits, logits_out, rows: int) -> Non
     """The vocab-parallel block's one gather of its kept step logits."""
     local = shard_logits.view(rows, -1)
     out = logits_out.view(rows, -1)
+    if markov_head.vocab_shard.gather.try_ergo_tp8_push_into(local, out):
+        return
     if _DRAFT_VOCAB_GATHER_ROWS > 0:
         markov_head.vocab_shard.gather.gather_into(local, out)
         return
@@ -463,6 +466,8 @@ def _fused_markov_applies(markov_head, base_logits: torch.Tensor, tp_sync) -> bo
     """SGLANG_OPT_DSPARK_FUSED_MARKOV_STEP for a vocab-parallel block: a vanilla
     head whose bias is exactly the w2-shard GEMV of the previous token's w1 row."""
     if not _FUSED_MARKOV_STEP or not base_logits.is_cuda:
+        return False
+    if _FUSED_MARKOV_MAX_BS and base_logits.shape[0] > _FUSED_MARKOV_MAX_BS:
         return False
     from sglang.srt.models.dspark import VanillaMarkov
 

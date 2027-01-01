@@ -12,6 +12,7 @@ from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_draft_sampler
 from sglang.srt.kernel_plugins.nvidia.dspark_binding import (
+    DsparkDraftStrategy,
     bind_dspark_draft_strategy,
 )
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
@@ -40,6 +41,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _is_xpu = is_xpu()
+_SIDE_GLUE = envs.SGLANG_OPT_ERGO_SIDE_GLUE.get()
 
 
 class DsparkDraftSampler:
@@ -47,6 +49,10 @@ class DsparkDraftSampler:
 
     verify_ids = None
     publisher = None  # ergo_owner_tail.DraftRows
+    # SGLANG_OPT_ERGO_SIDE_GLUE: side stream of the parameter reads, and whether a
+    # fork on it is still open.
+    _params_stream = None
+    _params_pending = False
 
     def __init__(
         self,
@@ -197,14 +203,31 @@ class DsparkDraftSampler:
     def prepare_step(self, *, bs: int, sampling_info) -> None:
         self._force_greedy.set(sampling_info.facts.all_greedy)
 
-    def __call__(self, hidden_states, input_ids, req_pool_indices):
-        bs = hidden_states.shape[0] // self.query_token_num
+    def _resolve_params(self, req_pool_indices, bs: int) -> None:
         resolve_draft_params_by_slot(
             self.sampling_params_table,
             req_pool_indices[:bs],
             force_greedy=self._force_greedy.flag,
             out=self.params,
         )
+
+    def __call__(self, hidden_states, input_ids, req_pool_indices):
+        bs = hidden_states.shape[0] // self.query_token_num
+        if (
+            _SIDE_GLUE
+            and hidden_states.is_cuda
+            and type(self._draft_strategy) is DsparkDraftStrategy
+        ):
+            # Only the Markov walk reads the parameters: resolve them beside the
+            # LM head and join before the walk.
+            if self._params_stream is None:
+                self._params_stream = torch.cuda.Stream(device=hidden_states.device)
+            self._params_stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(self._params_stream):
+                self._resolve_params(req_pool_indices, bs)
+            self._params_pending = True
+        else:
+            self._resolve_params(req_pool_indices, bs)
         if self.sample_from_anchor:
             model_hidden = hidden_states
             sample_hidden = hidden_states.view(bs, self.gamma, -1)
@@ -258,6 +281,9 @@ class DsparkDraftSampler:
                 model_hidden
             )
         base_logits = base_logits.view(bs, self.gamma, -1)
+        if self._params_pending:
+            torch.cuda.current_stream().wait_stream(self._params_stream)
+            self._params_pending = False
         # bs is the padded graph bucket, a Python int: fixed per captured graph.
         if self._markov_walker is not None and self._markov_walker.supports(bs):
             draft_tokens = self._markov_walker.walk(

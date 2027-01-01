@@ -165,6 +165,11 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
         ):
             return _mxfp8_lm_head_matmul(hidden, lm_head)
     hidden = hidden.to(weight.dtype)
+    wsk_head = getattr(lm_head, "ergo_warp_splitk_head", None)
+    if wsk_head is not None:
+        logits = wsk_head(hidden, weight, torch.bfloat16)
+        if logits is not None:
+            return logits
     if sm12x_bf16_lm_head_applies(x=hidden, weight=weight):
         return sm12x_bf16_lm_head(x=hidden, weight=weight)
     return torch.matmul(hidden, weight.T)
@@ -980,6 +985,12 @@ class DSparkDraftMixin:
         w_all = torch.cat(weights, dim=0).contiguous()
         return self._fused_kv_write_layout(pool, project=lambda x: F.linear(x, w_all))
 
+    def commit_kv_projector(self, pool):
+        """SGLANG_OPT_ERGO_SIDE_GLUE: the stacked K/V projection the fused write
+        applies to projected rows, or None without the fused write."""
+        bundle = self._fused_kv_write_bundle(pool)
+        return None if bundle is None else bundle.project
+
     def _fused_k_norm_weights(self) -> list[torch.Tensor]:
         """Per-layer multipliers the K norm applies to the normalized row."""
         return [layer.self_attn.k_norm.weight.data for layer in self.layers]
@@ -1139,8 +1150,10 @@ class DSparkDraftMixin:
         target_hidden_is_projected: bool = False,
         swa_loc: Optional[torch.Tensor] = None,
         ctx_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        bundle_kv: Optional[torch.Tensor] = None,
     ) -> None:
         # ctx_kv: precompute_ctx_kv's result for this target_hidden and positions.
+        # bundle_kv: commit_kv_projector's result for this projected target_hidden.
         if ctx_kv is not None:
             ctx_hidden = None
         else:
@@ -1165,7 +1178,7 @@ class DSparkDraftMixin:
                 write_commit_lens = None
                 locs_row_width = None
             fused_kv_norm_rope_write(
-                bundle.project(ctx_hidden),
+                bundle.project(ctx_hidden) if bundle_kv is None else bundle_kv,
                 bundle.meta,
                 bundle.k_norm_weights,
                 bundle.cos_sin,

@@ -659,6 +659,10 @@ def ergo_moe_out_all_reduce_norm_residual_norm(
     return residual_out, next_input
 
 
+# SGLANG_OPT_ERGO_PE_RAW_PRELOAD, read on first use.
+_PE_RAW_PRELOAD: Optional[int] = None
+
+
 def ergo_pe_raw_moe_out_all_reduce_norm_residual_norm(
     comm: Communicator,
     shared: torch.Tensor,
@@ -685,14 +689,34 @@ def ergo_pe_raw_moe_out_all_reduce_norm_residual_norm(
     next_input = torch.empty_like(shared)
     if shared.shape[0] == 0:
         return residual_out, next_input
-    _module(
-        "ergo_norm",
-        "ergo_pe_raw_moe_out_all_reduce_norm_residual_norm",
-        comm.world_size,
-        shared.shape[1],
-        cluster_size,
-        trigger_after_push,
-    ).run(
+    global _PE_RAW_PRELOAD
+    if _PE_RAW_PRELOAD is None:
+        from sglang.srt.environ import envs
+
+        _PE_RAW_PRELOAD = envs.SGLANG_OPT_ERGO_PE_RAW_PRELOAD.get()
+        if not 0 <= _PE_RAW_PRELOAD <= 8:
+            raise ValueError("SGLANG_OPT_ERGO_PE_RAW_PRELOAD must be in 0..8")
+    if _PE_RAW_PRELOAD:
+        module = _module(
+            "ergo_norm_pre",
+            "ergo_pe_raw_pre_moe_out_all_reduce_norm_residual_norm",
+            comm.world_size,
+            shared.shape[1],
+            cluster_size,
+            trigger_after_push,
+            _PE_RAW_PRELOAD,
+            1,
+        )
+    else:
+        module = _module(
+            "ergo_norm",
+            "ergo_pe_raw_moe_out_all_reduce_norm_residual_norm",
+            comm.world_size,
+            shared.shape[1],
+            cluster_size,
+            trigger_after_push,
+        )
+    module.run(
         comm,
         shared,
         pe_raw["y"],

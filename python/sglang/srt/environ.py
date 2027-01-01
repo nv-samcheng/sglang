@@ -682,6 +682,9 @@ class Envs:
     # CFG is a JSON object of knobs (see DEFAULTS in that module).
     SGLANG_OPT_ERGO_OWNER_TAIL = EnvBool(False)
     SGLANG_ERGO_OWNER_TAIL_CFG = EnvStr("")
+    # With it: use the column split only for row counts where, on first use, its
+    # output matched the replicated projection bit for bit on the same stream.
+    SGLANG_OPT_DSPARK_COMMIT_PROJ_COLUMNS_EXACT = EnvBool(False)
     # DSpark/DFlash verify target probs under top-p (no top-k): softmax(logits / T) on
     # FlashInfer's softmax and the top-p renorm on FlashInfer's one-launch cluster kernel
     # (#9598), launched from SGLang on compute capability 10.3 / 10.7 with the VR plan
@@ -738,12 +741,18 @@ class Envs:
     # the in-kernel bias GEMV sums in another order than cuBLAS (last bf16 bit of
     # a bias), which can move a near-tie draft token.
     SGLANG_OPT_DSPARK_FUSED_MARKOV_STEP = EnvBool(False)
+    # With SGLANG_OPT_DSPARK_FUSED_MARKOV_STEP: largest draft batch that takes the
+    # fused step (0 = no limit). Each row re-reads the w2 shard, so larger batches
+    # keep the cuBLAS path.
+    SGLANG_OPT_ERGO_FUSED_MARKOV_MAX_BS = EnvInt(0)
     # With SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT: row capacity of the NVLink pull
     # output of the draft's vocab gather (the kept step logits, bs * gamma rows). 0
     # keeps the default (max_running_requests rows), which sends B >= 3 blocks to the
     # NCCL ring plus a transpose; set it to max_bs * gamma to take the pull path. The
     # pulled rows are copied straight into the step-logits buffer. Same values.
     SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS = EnvInt(0)
+    # Place small TP8 Ergo vocab pushes directly in the target/draft output.
+    SGLANG_OPT_ERGO_TP8_VOCAB_PUSH_INTO = EnvBool(False)
     # SGLANG_SIMULATE_ACC_LEN with truncating sampling (top-p ...), eager DSpark accept:
     # draw the simulated bonus from the sampling accept's target probs row at the
     # simulated length instead of recomputing that row's softmax + renorm alone, and draw
@@ -752,6 +761,12 @@ class Envs:
     # from the one-row recompute in the last bits (softmax kernel variant by row count).
     SGLANG_OPT_DSPARK_SIM_BONUS_FROM_ACCEPT_PROBS = EnvBool(False)
     SGLANG_DSPARK_ENABLE_MULTI_STREAM = EnvBool(True)
+    # Ergo static DSpark, small all-sampled top-p batches: replay the accept and the
+    # draft KV commit from CUDA graphs (speculative/dspark_components/ergo_tail_graph.py).
+    # Needs SGLANG_OPT_DSPARK_COMMIT_PROJ_TP_COLUMNS and SGLANG_OPT_SPEC_VERIFY_FAST_PROBS.
+    # CFG is a JSON object of knobs (see DEFAULTS in that module).
+    SGLANG_OPT_ERGO_TAIL_GRAPH = EnvBool(False)
+    SGLANG_ERGO_TAIL_GRAPH_CFG = EnvStr("")
     SGLANG_DSPARK_CONFIDENCE_RELAY_LAG_STEPS = EnvInt(2)
     # Static verify graphs with bs in [MIN_BS, MAX_BS] (MAX_BS 0: unbounded) run the
     # greedy accept and its bookkeeping as one kernel.
@@ -3416,6 +3431,16 @@ class Envs:
     # TP8 MegaMoE with persistent experts on short decode and verify batches.
     # Requires SM103, raw PDL, the FP32 push boundary and two windows.
     SGLANG_OPT_ERGO_PE8_MEGA = EnvBool(False)
+    # SM103 persistent experts (stock scale rule, raw-tail PDL, two windows): route,
+    # place and quantize once in a small launch after the router GEMV, beside the
+    # shared expert, and run a coalesced, pipelined producer. Bit-identical outputs,
+    # checked against the stock producer at startup.
+    SGLANG_OPT_ERGO_PE8_FRONT = EnvBool(False)
+    # Cases per checked layer in that startup check.
+    SGLANG_ERGO_PE8_FRONT_CHECK_CASES = EnvInt(16)
+    # Raw-tail push boundary: load only this many picks (1-8) before the barrier and
+    # the rest on demand. Same arithmetic and order. 0 keeps the stock kernel.
+    SGLANG_OPT_ERGO_PE_RAW_PRELOAD = EnvInt(0)
 
     # ===================================================================
     # MiniMax M3
@@ -3778,6 +3803,18 @@ class Envs:
     # only, so a no-op on VR (sm_107), whose rows are cluster split-K (which keeps
     # its trigger at exit).
     SGLANG_OPT_ERGO_UP_RELU2_EARLY_TRIGGER = EnvBool(False)
+    # Ergo on GB300 (sm_103), TP8 vocab shard (32768 x 8192), 1-16 rows: the target
+    # LM head (FP32 out) and the DSpark draft's projection through it (BF16 out) run
+    # on the warp split-K GEMM instead of cuBLAS's split-K GEMM + splitKreduce.
+    # BF16 operands, FP32 accumulation and partials, same output dtype; another FP32
+    # summation order (not bitwise to cuBLAS). Other shapes keep cuBLAS.
+    SGLANG_OPT_ERGO_LM_HEAD_WARP_SPLITK = EnvBool(False)
+    # Ergo + DSpark decode: move independent glue off the critical path. The aux
+    # hidden casts run on a side stream beside the LM head, the draft sampler's
+    # parameter reads beside the draft LM head, and (with
+    # SGLANG_OPT_DSPARK_COMMIT_PROJ_TP_COLUMNS) the commit's stacked K/V projection
+    # on a side stream beside the accept. Same operations on the same inputs.
+    SGLANG_OPT_ERGO_SIDE_GLUE = EnvBool(False)
     # GB300 1024 x 8192 shared up: use the 16-row warp tactic at exactly M=16.
     SGLANG_OPT_ERGO_UP_RELU2_TP8_M16 = EnvBool(False)
     # sm_103: add the attention-TP-4 shared-expert up shard (2048 x 8192) to the
