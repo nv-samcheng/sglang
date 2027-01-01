@@ -3,6 +3,7 @@ their routed experts on a second, TP-sharded copy of the weights (sgl_nvidia_meg
 prefill and larger steps."""
 
 import logging
+import os
 import time
 
 import torch
@@ -98,6 +99,10 @@ def build_weights(ffns):
     from sgl_nvidia_mega.ergo.tpx import runtime
 
     group, t0 = _group(), time.perf_counter()
+    sparse = None
+    if os.environ.get("SGLANG_OPT_ERGO_SPARSE_W2", "0") not in ("", "0"):
+        from sgl_nvidia_mega.ergo.tpx.sparse import chain as sparse
+    built, refused = [], []
     for ff in ffns:
         ex = ff.experts
         _check_routing(ff)
@@ -113,6 +118,16 @@ def build_weights(ffns):
             ex.w13_weight.data, ex.w13_weight_scale.data, ex.w2_weight.data, ex.w2_weight_scale.data,
             group.all_to_all_single,
         )  # fmt: skip
+        if sparse is not None and sparse.wanted(ex.layer_id):
+            ff.tpx_sparse = sparse.build(
+                ex.w2_weight.data, ex.w2_weight_scale.data,
+                lambda t, d: runtime._exchange(t, d, group.all_to_all_single), group.cpu_group,
+            )  # fmt: skip
+            (refused if ff.tpx_sparse is None else built).append(ex.layer_id)
+    if sparse is not None:
+        torch.cuda.synchronize()
+        logger.info("Ergo sparse W2: packed %d layers (%.1f GiB); not exactly encodable, kept dense: %s",
+                    len(built), sum(t.nbytes for ff in ffns for t in (getattr(ff, "tpx_sparse", None) or ())) / 2**30, refused)
     torch.cuda.synchronize()
     gib = sum(t.nbytes for ff in ffns for t in ff.tpx_weights) / 2**30
     logger.info("Ergo TP experts: resharded %d layers (%.1f GiB) in %.1f s", len(ffns), gib, time.perf_counter() - t0)
@@ -134,6 +149,8 @@ def init(layers, final_norm, shared_fn):
     if FRONT not in ("auto", "base", "fast", "fused", "fusedlate"):
         raise ValueError(f"SGLANG_OPT_ERGO_TP_EXPERTS_FRONT: unknown front {FRONT}")
     rt.enable_fast_front(FRONT)
+    if any(getattr(layer.feed_forward, "tpx_sparse", None) is not None for layer in layers):
+        rt.enable_sparse()
     bound = []
     nexts = [layer.attention_norm for layer in layers[1:]] + [final_norm]
     for layer, nxt in zip(layers, nexts):
@@ -145,6 +162,8 @@ def init(layers, final_norm, shared_fn):
             layer.post_ffn_residual.branch_coefficient, layer.post_ffn_residual.residual_coefficient,
             nxt.weight, ff.shared_expert_output_norm.scale, ff.rms_norm_eps, ff.routed_scaling_factor,
         )  # fmt: skip
+        if getattr(ff, "tpx_sparse", None) is not None:
+            rt.sparse.bind(ff.tpx, ff.tpx_sparse, ff.experts.layer_id, ff.rms_norm_eps)
         ff.tpx_shared = lambda x, ff=ff: shared_fn(ff, x)
         ff.tpx_router = lambda x, ff=ff: _router(x, ff.gate_kernel.data)
         gate = ff.gate_kernel.data
@@ -154,6 +173,8 @@ def init(layers, final_norm, shared_fn):
     for layer, _ in bound:
         _check_routing(layer.feed_forward)
     _self_check(bound, shared_fn, dev)
+    if rt.sparse is not None:
+        _sparse_check([l for l, _ in bound if l.feed_forward.tpx.sp is not None], rt, shared_fn, dev)
     _runtime = rt
     logger.info(
         "Ergo TP experts enabled: rows %d..%d, mode %s, active %s, FC2 partial bytes %d/%d, MegaMoE scales %s, front %s",
@@ -234,6 +255,59 @@ def _self_check(bound, shared_fn, dev):
             )  # fmt: skip
     if not (worst_routed < 1e-3 and worst < 0.1):
         raise RuntimeError(f"Ergo TP experts disagree with MegaMoE (rel L2 routed {worst_routed}, branch {worst})")
+
+
+def _sparse_check(layers, rt, shared_fn, dev):
+    """Sparse W2 against the dense TP-expert kernel on identical routes, then the fallback path."""
+    from sgl_nvidia_mega.ergo.tpx.sparse import chain
+
+    g = torch.Generator(device=dev).manual_seed(4321)
+    ch = rt.sparse
+    worst = worst_b = 0.0
+    saved = chain.ACTIVE, chain.PLAN, chain.V2, chain.FRAG
+    chain.ACTIVE, chain.PLAN = True, "0-999:1"
+    # With FRAG_LOAD set for A/B runs, check every kernel combination.
+    combos = [(v, f) for v in (0, 1) for f in (0, 1)] if os.environ.get("SGLANG_OPT_ERGO_SPARSE_W2_FRAG_LOAD") == "1" else [saved[2:]]
+    for chain.V2, chain.FRAG in combos:
+        for i in sorted({0, len(layers) // 2, len(layers) - 1}):
+            layer = layers[i]
+            ff = layer.feed_forward
+            for m in sorted({min(n, ch.rows) for n in (13, 32, 48, ch.rows)}):
+                x = (torch.randn(m, 8192, device=dev, generator=g) * ff_scale(layer)).bfloat16()
+                _, ids, wts = _reference(ff, x)
+                ref = ff.tpx.routed(x, ids, wts).clone()
+                n0 = ch.fallbacks()
+                err = _rel(ff.tpx.routed_sparse(x, ids, wts)[1], ref)
+                nfb = ch.fallbacks() - n0
+                live = m - 5
+                padded = ids.clone()
+                padded[live:] = -1
+                got = ff.tpx.routed_sparse(x, padded, wts)[1]
+                err = max(err, _rel(got[:live], ref[:live]))
+                if got[live:].any():
+                    err = float("inf")
+                ch.sc.ov[2] = 1
+                err_f = _rel(ff.tpx.routed_sparse(x, ids, wts)[1], ref)
+                ch.sc.ov[2] = 0
+                res = torch.randn(m, 8192, device=dev, generator=g)
+                args = (x, res, ff.tpx_router, ff.router_bias.data, ff.tpx_shared)
+                chain.ACTIVE = False
+                want, _ = ff.tpx.forward(*args, inplace=False)
+                chain.ACTIVE = True
+                have, _ = ff.tpx.forward(*args, inplace=False)
+                rc = layer.post_ffn_residual.residual_coefficient
+                err_b = _rel(have - rc * res, want - rc * res)
+                logger.info("Ergo sparse W2 check v2=%d frag=%d layer %d rows=%d rel L2 vs dense: routed %.2e, fallback %.2e, branch %.2e, fallback tiles %d",
+                            chain.V2, chain.FRAG, ff.experts.layer_id, m, err, err_f, err_b, nfb)
+                worst = max(worst, err if err == err else 1.0, err_f if err_f == err_f else 1.0)
+                worst_b = max(worst_b, err_b if err_b == err_b else 1.0)
+    chain.ACTIVE, chain.PLAN, chain.V2, chain.FRAG = saved
+    ch.sc.ov[1] = 0
+    if getattr(ch, "mon", None) is not None:
+        ch.mon[0] = 0
+    if not (worst < 1e-3 and worst_b < 1e-2):
+        raise RuntimeError(f"Ergo sparse W2 disagrees with the dense kernel (rel L2 routed {worst}, branch {worst_b})")
+    logger.info("Ergo sparse W2 enabled: %d layers, plan %s, max rows %d, active %s", len(layers), chain.PLAN, ch.rows, chain.ACTIVE)
 
 
 def ff_scale(layer):
