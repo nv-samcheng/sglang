@@ -36,6 +36,9 @@ struct MegaMoEPreDispatchParams {
   int32_t* __restrict__ shared_x_sf;     // column-major, BLOCK_M-paged scales
 
   const int32_t* __restrict__ num_token_non_padded;  // optional device scalar, refreshed on replay
+#ifdef SGLANG_ERGO_EP8_OWNER_SLOTS
+  const int32_t* __restrict__ phys_ids;  // optional [num_experts] table written in place of each route id
+#endif
 
   uint64_t buf_x_sf_stride_bytes;
   uint64_t shared_x_sf_col_stride;
@@ -170,7 +173,13 @@ __global__ __launch_bounds__(kMaxBlockThreads, 2) void  //
     // Copy this token's topk row (no alignment assumptions; top_k is small).
     if (kCopyTopk && tid < params.top_k) {
       const uint32_t off = token_id * params.top_k + tid;
+#ifdef SGLANG_ERGO_EP8_OWNER_SLOTS
+      int32_t expert = valid ? params.topk_idx[off] : -1;
+      if (params.phys_ids != nullptr && expert >= 0) expert = params.phys_ids[expert];
+      params.buf_topk_idx[off] = expert;
+#else
       params.buf_topk_idx[off] = valid ? params.topk_idx[off] : -1;
+#endif
       params.buf_topk_weights[off] = valid ? __fmul_rn(params.topk_weights[off], params.topk_weight_scale) : 0.0f;
     }
   } else {
@@ -248,7 +257,12 @@ struct MegaMoEPreDispatchKernel {
       const tvm::ffi::Optional<tvm::ffi::TensorView> shared_x_sf,
       const int64_t shared_block_m,
       const double topk_weight_scale,
-      const tvm::ffi::Optional<tvm::ffi::TensorView> num_token_non_padded) {
+      const tvm::ffi::Optional<tvm::ffi::TensorView> num_token_non_padded
+#ifdef SGLANG_ERGO_EP8_OWNER_SLOTS
+      ,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> phys_ids
+#endif
+  ) {
     using namespace host;
 
     auto device = SymbolicDevice{};
@@ -366,6 +380,16 @@ struct MegaMoEPreDispatchKernel {
       live_count = static_cast<const int32_t*>(count.data_ptr());
     }
 
+#ifdef SGLANG_ERGO_EP8_OWNER_SLOTS
+    const int32_t* phys_table = nullptr;
+    if (phys_ids.has_value()) {
+      RuntimeCheck(kCopyTopk, "a physical expert table requires route writes");
+      auto E = SymbolicSize{"num_experts"};
+      TensorMatcher({E}).with_dtype<int32_t>().with_device(device).verify(phys_ids.value());
+      phys_table = static_cast<const int32_t*>(phys_ids.value().data_ptr());
+    }
+
+#endif
     const auto params = MegaMoEPreDispatchParams{
         .x = static_cast<const bf16_t*>(x.data_ptr()),
         .topk_idx = static_cast<const int32_t*>(topk_idx.data_ptr()),
@@ -376,6 +400,9 @@ struct MegaMoEPreDispatchKernel {
         .buf_topk_weights = static_cast<float*>(buf_topk_weights.data_ptr()),
         .shared_x_sf = shared_sf_ptr,
         .num_token_non_padded = live_count,
+#ifdef SGLANG_ERGO_EP8_OWNER_SLOTS
+        .phys_ids = phys_table,
+#endif
         .buf_x_sf_stride_bytes = buf_x_sf_stride_bytes,
         .shared_x_sf_col_stride = shared_sf_stride,
         .shared_block_m = static_cast<uint32_t>(shared_block_m),

@@ -309,6 +309,37 @@ class ErgoPersistentExpertsRuntime:
             logger.info(
                 "Persistent experts raw tail: the weighted sum runs in the push MoE boundary"
             )
+        self.workspace16 = None
+        if envs.SGLANG_OPT_ERGO_PE_T16.get():
+            if not (
+                self.raw_tail
+                and self.pdl == 1
+                and _row_major_units()
+                and envs.SGLANG_OPT_ERGO_PE8_MEGA.get()
+                and envs.SGLANG_OPT_ERGO_PE_PRUNE_FC2.get()
+                and envs.SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_WINDOWS.get() == 2
+            ):
+                raise ValueError(
+                    "PE16 needs SM103 W2 with Mega scaling, raw PDL push and FC2 pruning"
+                )
+            # Independent epochs let the same runtime interleave 8-row and
+            # 16-row graphs without touching the other layout's ready flags.
+            # The scale staging uses full 32-row matrices. Keep padding zero.
+            self.workspace16 = {
+                "part": torch.empty(
+                    2 * 128 * 4 * 128 * 16, dtype=torch.float32, device=dev
+                ),
+                "part_flag": torch.zeros(2 * 128 * 4, **i32),
+                "h": torch.empty(64 * 32 * 2048, dtype=torch.uint8, device=dev),
+                "hsf": torch.zeros(64 * 8192, dtype=torch.uint8, device=dev),
+                "h_flag": torch.zeros(64 * 32, **i32),
+                "y": torch.empty(64 * 16 * _HIDDEN, dtype=torch.bfloat16, device=dev),
+                "ssq": torch.empty(64 * 16 * 64, dtype=torch.float32, device=dev),
+                "y_flag": torch.zeros(64 * 64, **i32),
+                "epoch": torch.zeros(4, **i32),
+                "meta": torch.zeros(16 * 8 * 4, **i32),
+            }
+            logger.info("Persistent experts enabled 16-row raw workspace for TP8 Mega")
         # Lamport receive area: [3 copies][2 planes][8 sources][8 rows][4096 words], every word empty (all ones).
         num_words = 3 * 2 * _RANKS * _MAX_ROWS * (_HIDDEN // 2)
         self._ar = symm_mem.empty((num_words,), dtype=torch.int32, device=dev)
@@ -469,6 +500,9 @@ def forward_ergo_persistent_experts_raw(
 
     rt = _RUNTIME
     x = hidden_states.contiguous()
+    w = rt.workspace if x.shape[0] <= 8 else rt.workspace16
+    if w is None or not 1 <= x.shape[0] <= 16:
+        raise ValueError("Unsupported persistent expert row count")
     ergo_persistent_experts_local_raw(
         wimg_ptrs=weights.wimg_ptrs,
         sm_dom=rt.sm_dom,
@@ -477,16 +511,17 @@ def forward_ergo_persistent_experts_raw(
         bias=router_bias,
         x=x,
         gain=weights.gain,
-        workspace=rt.workspace,
+        workspace=w,
         ar_peers=rt.ar_peers,
         rank=rt.rank,
         windows=weights.windows,
         routed_scaling_factor=routed_scaling_factor,
         eps=eps,
-        l2_ahead=rt.fast_flags,
+        # T16 has two stages. Issue one MMA unit at a time so the producer can
+        # refill the other stage. Preserve the configured T8 group and lookahead.
+        l2_ahead=rt.fast_flags & ~(3 << 20) if x.shape[0] > 8 else rt.fast_flags,
         pdl=rt.pdl,
     )
-    w = rt.workspace
     return {
         "y": w["y"],
         "ssq": w["ssq"],

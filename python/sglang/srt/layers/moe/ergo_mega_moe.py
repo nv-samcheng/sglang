@@ -58,6 +58,19 @@ _small_m_configured = False
 # sequence-parallel rows path the same padded count.
 _MAILBOX_DISPATCH_BIT = 16
 _MAILBOX_MAX_ROWS = 16
+# SGLANG_OPT_ERGO_EP_REPLICAS: the balanced gate covers launches of at most this many
+# rows per rank (at most 64, and 256 rows over all ranks).
+_REPLICA_MAX_ROWS = envs.SGLANG_OPT_ERGO_EP_REPLICAS_MAX_ROWS.get()
+_REPLICA_MIN_ROWS = envs.SGLANG_OPT_ERGO_EP_REPLICAS_MIN_ROWS.get()
+_BALANCED_LOGGED: set = set()
+# Per device: the stream of the all-row GEMM that chooses the replicas.
+_REPLICA_CHOICE_STREAMS: dict = {}
+# Stands in for [rows, 256] fp32 logits where only dtype and width are read.
+_LOGITS_PROBE = (
+    torch.empty((1, 256), dtype=torch.float32, device="meta")
+    if envs.SGLANG_OPT_ERGO_EP8_REPLICAS.get()
+    else None
+)
 
 
 def _configure_small_m(deep_gemm) -> bool:
@@ -197,7 +210,6 @@ def _launch(
     import deep_gemm
 
     experts = module.experts
-    lo, hi = module.first_local_expert_id, module.end_local_expert_id
     with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
         deep_gemm.fp8_fp4_mega_moe(
             y,
@@ -208,7 +220,7 @@ def _launch(
             activation="relu2",
             fast_math=True,
             post_expert_norm=True,
-            post_expert_norm_weight=module.expert_output_norm.scale[lo:hi],
+            post_expert_norm_weight=module.mega_moe_norm_weight(),
             post_expert_norm_eps=module.rms_norm_eps,
             broadcast_y=broadcast_y,
         )
@@ -299,7 +311,14 @@ def forward_ergo_mega_moe(
         chunk = min(capacity, rows_per_rank - chunk_start)
         first = rank * rows_per_rank + chunk_start
         _route_into_buffer(
-            module, buf, hidden_states[first : min(first + chunk, num_tokens)]
+            module,
+            buf,
+            hidden_states[first : min(first + chunk, num_tokens)],
+            global_view=(
+                (hidden_states[:num_tokens], first, rows_per_rank)
+                if rows_per_rank <= capacity
+                else None
+            ),
         )
         y = buf.gathered_y[: num_ranks * chunk]
         _launch(module, buf, y)
@@ -421,7 +440,13 @@ class ErgoMegaMoeSideRoute:
         side.wait_stream(main)
         with torch.cuda.stream(side):
             rows = hidden_states[first : min(first + rows_per_rank, num_tokens)]
-            _route_into_buffer(module, buf, rows, launch_rows=rows_per_rank)
+            _route_into_buffer(
+                module,
+                buf,
+                rows,
+                launch_rows=rows_per_rank,
+                global_view=(hidden_states[:num_tokens], first, rows_per_rank),
+            )
         # Only the side stream reads the rows: keep their memory until it has.
         hidden_states.record_stream(side)
         return cls(main, side, buf, num_tokens, num_ranks, rows_per_rank)
@@ -439,8 +464,11 @@ class ErgoMegaMoeSideRoute:
         return y[: self._num_tokens]
 
 
-def _try_fused_gate_dispatch(module, buf, rows, logits, launch_rows: int) -> bool:
-    """Fuse only the unmodified Ergo side-route gate on GB300."""
+def _try_fused_gate_dispatch(
+    module, buf, rows, logits, launch_rows: int, *, phys_ids=None
+) -> bool:
+    """Fuse only the unmodified Ergo side-route gate on GB300. ``phys_ids``: the
+    [256] owner-slot table of an EP replica layout, written instead of logical ids."""
     from sglang.kernels.arch import current_arch
     from sglang.srt.layers.moe.topk import (
         _sigmoid_gate_masks_padded_rows,
@@ -501,7 +529,175 @@ def _try_fused_gate_dispatch(module, buf, rows, logits, launch_rows: int) -> boo
         buf.topk_weights,
         launch_rows,
         num_token_non_padded=count,
+        phys_ids=phys_ids,
     )
+    return True
+
+
+def _balanced_gate_eligible(module, buf, rows) -> bool:
+    """The router configuration and shapes the balanced gate reproduces bit for bit."""
+    from sglang.kernels.arch import current_arch
+    from sglang.srt.layers.moe.topk import can_postprocess_precomputed_topk
+    from sglang.srt.runtime_context import get_exec
+    from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+
+    router = module.topk_router
+    cfg = router.topk_config
+    return (
+        rows.is_cuda
+        and current_arch().is_sm(10, 3)
+        and buf.mma_type == "fp8xfp4"
+        and buf.num_topk == 8
+        and buf.hidden == 8192
+        and buf.group.size() in (4, 8)
+        and rows.dtype == torch.bfloat16
+        and rows.is_contiguous()
+        and module.gate_kernel.shape == (256, 8192)
+        and cfg.top_k == 8
+        and cfg.scoring_func == "sigmoid"
+        and cfg.renormalize
+        and cfg.apply_routed_scaling_factor_on_output
+        and cfg.routed_scaling_factor == 2.8284271247461903
+        and cfg.correction_bias is not None
+        and cfg.correction_bias.dtype == torch.float32
+        and cfg.correction_bias.shape == (256,)
+        and cfg.correction_bias.is_contiguous()
+        and cfg.custom_routing_function is None
+        and not cfg.use_grouped_topk
+        and not router.enable_waterfill
+        and can_postprocess_precomputed_topk(cfg)
+        and get_exec().moe.expert_distribution_recorder_mode is None
+        and get_global_experts_capturer() is None
+    )
+
+
+def _replica_choice_logits(module, all_rows, rows):
+    """(fp32 logits of every row from one bf16 GEMM, this rank's stock router logits).
+    The GEMM, whose bits are the same on every rank, only chooses the replicas; it
+    runs on a forked stream beside this rank's router call."""
+    from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
+
+    device = all_rows.device
+    cur = torch.cuda.current_stream(device)
+    fork = _REPLICA_CHOICE_STREAMS.get(device)
+    if fork is None:
+        fork = torch.cuda.Stream(device=device)
+        _REPLICA_CHOICE_STREAMS[device] = fork
+    fork.wait_stream(cur)
+    with torch.cuda.stream(fork):
+        logits = linear_bf16_fp32(all_rows, module.gate_kernel)
+    own_logits = module.compute_router_logits(rows)
+    cur.wait_stream(fork)
+    all_rows.record_stream(fork)
+    logits.record_stream(cur)
+    return logits, own_logits
+
+
+def _ep8_xor_schedule(module, buf, num_tokens, rows_per_rank, token_major):
+    # Dynamic EP8 owns 32 experts per rank and sends slots to cyclic peers.
+    # Eight slots allow at most two experts in each ordered pair.
+    if (
+        not envs.SGLANG_OPT_ERGO_EP8_REPLICAS_XOR.get()
+        or not token_major
+        or not module.replica_dynamic
+        or buf.group.size() != 8
+        or not 1 <= num_tokens <= 64
+        or not 1 <= rows_per_rank <= 8
+        or num_tokens > rows_per_rank * 8
+    ):
+        return 0
+    plan = module.replica_plan
+    if plan.num_replicas != 8 or plan.num_local != 32 + plan.num_replicas:
+        return 0
+    return 1 if num_tokens <= 8 else 2 if num_tokens <= 16 else 3
+
+
+def _try_balanced_gate_dispatch(module, buf, rows, global_view) -> bool:
+    """SGLANG_OPT_ERGO_EP_REPLICAS: route every rank's rows with the stock gate
+    arithmetic, choose one replica per active expert for this step, and write
+    this rank's rows with physical ids (gate_dispatch_balanced.cuh)."""
+    from sglang.srt.layers.moe.topk import _sigmoid_gate_masks_padded_rows
+
+    if global_view is None:
+        return False
+    all_rows, first, rows_per_rank = global_view
+    num_tokens = all_rows.shape[0]
+    if not (
+        max(1, _REPLICA_MIN_ROWS) <= rows_per_rank <= _REPLICA_MAX_ROWS
+        and rows.shape[0] <= rows_per_rank
+        and num_tokens <= buf.group.size() * rows_per_rank
+        and all_rows.is_contiguous()
+    ):
+        return False
+    count, placement = module.topk_router.routing_inputs()
+    if placement is not None or not _balanced_gate_eligible(module, buf, all_rows):
+        return False
+    if count is not None and not _sigmoid_gate_masks_padded_rows(
+        "sigmoid", _LOGITS_PROBE, 8, 0, count
+    ):
+        return False
+    token_major = module.router_token_major_covers(num_tokens)
+    if token_major:
+        # This rank's rows of the all-row logits have the bits of a rows-only call.
+        logits = module.compute_router_logits(all_rows)
+        own_logits = None
+        front = "token-major router"
+    else:
+        logits, own_logits = _replica_choice_logits(module, all_rows, rows)
+        front = "router + forked choice GEMM"
+    from sgl_nvidia_mega.ergo.gate_dispatch_balanced import (
+        WORKSPACE_WORDS,
+        gate_dispatch_balanced,
+    )
+
+    if module.replica_gate_ws.numel() != WORKSPACE_WORDS:
+        raise RuntimeError("Ergo balanced gate workspace size mismatch")
+    schedule = _ep8_xor_schedule(module, buf, num_tokens, rows_per_rank, token_major)
+    if schedule:
+        front += f", XOR schedule {schedule}"
+    if (rows_per_rank, front) not in _BALANCED_LOGGED:
+        _BALANCED_LOGGED.add((rows_per_rank, front))
+        logger.info(
+            "Ergo MegaMoE balanced replica gate: %d rows/rank, %d local experts, %s",
+            rows_per_rank,
+            module.replica_plan.num_local,
+            front,
+        )
+
+    args = (
+        rows,
+        logits,
+        module.topk_router.topk_config.correction_bias,
+        module.replica_prim_phys,
+        module.replica_alt_phys,
+        module.replica_pairs,
+        module.replica_gate_ws,
+        buf.x,
+        buf.x_sf,
+        buf.topk_idx,
+        buf.topk_weights,
+        rows_per_rank,
+        first,
+        module.replica_plan.num_local,
+    )
+    if schedule:
+        from sgl_nvidia_mega.ergo.gate_dispatch_ep8 import (
+            gate_dispatch_balanced as xor_gate,
+        )
+
+        xor_gate(
+            *args,
+            schedule=schedule,
+            num_token_non_padded=count,
+            votes=getattr(module, "replica_step_votes", None),
+        )
+    else:
+        gate_dispatch_balanced(
+            *args,
+            num_token_non_padded=count,
+            own_scores=own_logits,
+            num_ranks=buf.group.size(),
+        )
     return True
 
 
@@ -511,16 +707,22 @@ def _route_into_buffer(
     rows: torch.Tensor,
     *,
     launch_rows: int | None = None,
+    global_view: tuple[torch.Tensor, int, int] | None = None,
     num_token_non_padded: torch.Tensor | None = None,
 ) -> None:
     """Route local rows, masking padding up to the launch row count.
 
     With no explicit launch size the stock path clears through capacity.
+    ``global_view``: (every rank's rows, this rank's first row, rows per rank) of a
+    single launch, for the per-step replica choice.
     ``num_token_non_padded``: a device bound on the routed ``rows``, overriding
     the forward context's (the pass's global count).
     """
     from sglang.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
 
+    replicas = module.replica_plan is not None
+    if replicas and _try_balanced_gate_dispatch(module, buf, rows, global_view):
+        return
     # The router of ErgoMoEFeedForward._run_routed_experts (bf16 x bf16 -> fp32
     # GEMM, or the JIT GEMV at decode sizes with SGLANG_OPT_ERGO_ROUTER_GEMV).
     logits = module.compute_router_logits(rows)
@@ -528,19 +730,33 @@ def _route_into_buffer(
         launch_rows is not None
         and 1 <= launch_rows <= 8
         and envs.SGLANG_OPT_ERGO_MEGA_MOE_FUSED_GATE.get()
-        and _try_fused_gate_dispatch(module, buf, rows, logits, launch_rows)
+        and _try_fused_gate_dispatch(
+            module,
+            buf,
+            rows,
+            logits,
+            launch_rows,
+            phys_ids=module.replica_prim_phys if replicas else None,
+        )
     ):
         return
     topk_output = module.topk_router(
         rows, logits, num_token_non_padded=num_token_non_padded
     )
+    topk_ids = topk_output.topk_ids.to(torch.int32)
+    if module.replica_votes is not None:
+        from sglang.srt.layers.moe.ergo_ep8 import record_votes
+
+        record_votes(module.replica_votes, topk_ids)
     mega_moe_pre_dispatch(
         rows,
-        topk_output.topk_ids.to(torch.int32),
+        topk_ids,
         topk_output.topk_weights.to(torch.float32),
         buf.x,
         buf.x_sf,
         buf.topk_idx,
         buf.topk_weights,
         quant_group_size=32,
+        # Launches without the per-step choice send every route to its owner's slot.
+        phys_ids=module.replica_prim_phys if replicas else None,
     )

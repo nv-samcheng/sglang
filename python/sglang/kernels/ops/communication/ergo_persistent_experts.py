@@ -60,15 +60,17 @@ def _jit_module_fast(pdl: int = 0) -> Module:
 
 
 @cache_once
-def _jit_module_local(pdl: int = 0, raw: bool = False) -> Module:
+def _jit_module_local(pdl: int = 0, raw: bool = False, t16: bool = False) -> Module:
     # SGLANG_OPT_ERGO_PE_PUSH_BOUNDARY: the build without the exchange (ERGO_PE_LOCAL, own names); pdl as in
     # _jit_module_fast; raw (SGLANG_OPT_ERGO_PE_RAW_TAIL): its ERGO_PE_RAW_TAIL build (own names, run_local_raw only)
+    from sglang.srt.environ import envs
+
     kind, fn = ("raw", "run_local_raw") if raw else ("local", "run_local")
     arch, arch_flags = _arch_build()
     mega = False
-    if raw and pdl == 1 and arch == "_sm103":
-        from sglang.srt.environ import envs
-
+    coalesced = raw and not t16 and envs.SGLANG_OPT_ERGO_PE8_COALESCED.get()
+    sm103_raw_pdl = raw and pdl == 1 and arch == "_sm103"
+    if sm103_raw_pdl:
         mega = envs.SGLANG_OPT_ERGO_PE8_MEGA.get()
         if mega:
             arch += "_mega_scale"
@@ -76,14 +78,36 @@ def _jit_module_local(pdl: int = 0, raw: bool = False) -> Module:
         if envs.SGLANG_OPT_ERGO_PE_PRUNE_FC2.get():
             arch += "_prune_fc2"
             arch_flags.append("-DERGO_PE_PRUNE_FC2=1")
+    if t16:
+        if not mega or "-DERGO_PE_PRUNE_FC2=1" not in arch_flags:
+            raise ValueError(
+                "PE16 requires SM103 raw PDL with Mega scaling and FC2 pruning"
+            )
+        arch += "_t16"
+        arch_flags.append("-DERGO_PE_T16=1")
+    if coalesced:
+        if not (
+            sm103_raw_pdl
+            and envs.SGLANG_OPT_ERGO_PE_PRUNE_FC2.get()
+            and envs.SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_FAST_GROUP.get() == 2
+            and envs.SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_L2_AHEAD.get() == 2
+            and envs.SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_WINDOWS.get() == 2
+        ):
+            raise ValueError(
+                "Coalesced PE8 requires SM103 raw PDL, FC2 pruning, group 2, lookahead 2 and W2"
+            )
+        arch += "_coalesced"
+        arch_flags.append("-DERGO_PE_COALESCED=1")
+    suffix = "PdlMega16" if t16 else "PdlMega" if mega else "Pdl" if pdl else ""
+    if coalesced:
+        suffix += "Coalesced"
     return load_jit(
         "ergo_persistent_experts_fast_" + kind + ("_pdl" if pdl else "") + arch,
         cuda_files=["moe/ergo_persistent_experts.cuh"],
         cuda_wrappers=[
             (
                 fn,
-                "ErgoPersistentExpertsFast%s%s::%s"
-                % (kind.title(), "PdlMega" if mega else "Pdl" if pdl else "", fn),
+                "ErgoPersistentExpertsFast%s%s::%s" % (kind.title(), suffix, fn),
             )
         ],
         extra_cuda_cflags=["-DERGO_PE_LOCAL=1", "-DERGO_PE_PDL=%d" % (1 if pdl else 0)]
@@ -228,10 +252,13 @@ def ergo_persistent_experts_local_raw(
     pdl: int = 0,
 ) -> None:
     """`ergo_persistent_experts_local` without its weighted sum (SGLANG_OPT_ERGO_PE_RAW_TAIL): the experts' outputs
-    stay in ``workspace["y"]`` / ``["ssq"]`` and the tokens' picks go to ``workspace["meta"]`` (int32 [256]), for the
+    stay in ``workspace["y"]`` / ``["ssq"]`` and the tokens' picks go to ``workspace["meta"]`` (int32, four words per pick), for the
     push MoE boundary's `ErgoPeRawPackLoad` prologue, which forms the same routed partial."""
     w = workspace
-    _jit_module_local(pdl, raw=True).run_local_raw(
+    t16 = x.shape[0] > 8
+    if w["meta"].numel() != (16 if t16 else 8) * 8 * 4:
+        raise ValueError("Persistent expert row count does not match its raw workspace")
+    _jit_module_local(pdl, raw=True, t16=t16).run_local_raw(
         wimg_ptrs,
         sm_dom,
         num_sms_per_domain[0],
