@@ -46,6 +46,7 @@ from sglang.srt.managers.overlap_utils import (
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.runner_utils import fused_verify as _fused_verify
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -644,6 +645,13 @@ class TargetVerifyExecutor:
 
         if not _is_npu:
             verify_forward_batch.mark_forward_metadata_ready()
+        if _fused_verify.current is not None:
+            return TargetVerifyResult(
+                logits_output=_fused_verify.run_verify(
+                    _fused_verify.current, self.target_worker, verify_forward_batch
+                ),
+                can_run_cuda_graph=False,
+            )
         target_out = self.target_worker.forward_batch_generation(
             batch=None,
             forward_batch=verify_forward_batch,

@@ -85,6 +85,7 @@ from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.model_executor.runner_utils import fused_verify as _fused_verify
 from sglang.srt.runtime_context import get_exec, get_parallel
 
 logger = logging.getLogger(__name__)
@@ -663,6 +664,19 @@ class ErgoForCausalLM(nn.Module):
         if refresh is not None:
             x = input_ids if input_embeds is None else input_embeds
             voting = refresh.begin(forward_batch, x.shape[0], x.device)
+        fused = _fused_verify.active
+        if fused is not None:
+            body_ids, body_pos = input_ids, positions
+            if not fused.graph:
+                body_ids, body_pos = _fused_verify.eager_inputs(
+                    fused, input_ids, positions, forward_batch
+                )
+            h, aux = self.model(body_ids, body_pos, forward_batch, input_embeds)
+            if voting:
+                refresh.finish(get_parallel().moe_ep_group.device_group)
+            h, aux = _fused_verify.split_outputs(fused, h, aux)
+            lp = self.logits_processor
+            return lp(input_ids, h, self.output, forward_batch, aux_hidden_states=aux)
         h, aux = self.model(input_ids, positions, forward_batch, input_embeds)
         if voting:
             refresh.finish(get_parallel().moe_ep_group.device_group)
@@ -1186,6 +1200,10 @@ class ErgoAttention(nn.Module):
         (SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV): bf16 Q with K/V already in the cache,
         or None when the backend would not take its fused store path."""
         target = self._fused_kv_write_target(forward_batch, extend=True)
+        if _fused_verify.active is not None:
+            target = _fused_verify.kv_target(
+                _fused_verify.active, self.attn, forward_batch, target
+            )
         qs, kvs = self.wqkv.q_proj_shard_size, self.wqkv.kv_proj_shard_size
         if (
             target is None

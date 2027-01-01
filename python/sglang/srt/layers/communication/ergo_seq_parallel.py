@@ -168,6 +168,11 @@ def _max_pass_rows(world_size: int) -> int:
     schedule = get_schedule()
     chunked = schedule.chunked_prefill_size or 0
     rows = max(chunked, schedule.max_prefill_tokens or 0)
+    if rows > 0:
+        from sglang.srt.model_executor.runner_utils.fused_verify import HEADROOM_ROWS
+
+        # Verify rows a fused pass appends (SGLANG_OPT_ERGO_FUSED_VERIFY).
+        rows += HEADROOM_ROWS
     return -(-rows // world_size) * world_size
 
 

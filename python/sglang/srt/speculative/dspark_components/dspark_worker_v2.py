@@ -21,6 +21,7 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.runner_utils import fused_verify as _fused_verify
 from sglang.srt.model_loader.weight_utils import get_pp_stage_load_group
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -997,7 +998,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                         batch, plan, on_publish, pp_proxy_tensors
                     )
             self._verify_planner.note_non_decode_step()
-            self._observers.note_prefill_step()
+            if _fused_verify.current is None:
+                # A fused pass runs inside the decode step being observed.
+                self._observers.note_prefill_step()
             return self._forward_prefill(batch, on_publish, pp_proxy_tensors)
 
         if self._runtime is not None:

@@ -161,6 +161,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     TCPCG_FAILURE_HINT,
     set_tc_piecewise_forward_context,
 )
+from sglang.srt.model_executor.runner_utils import fused_verify as _fused_verify
 from sglang.srt.model_executor.runner_utils.buffers import (
     PrefillInputBuffers,
 )
@@ -1703,7 +1704,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         )
         if not self.can_replay_locally(
             batch_size=forward_batch.batch_size,
-            num_tokens=len(forward_batch.input_ids),
+            num_tokens=len(forward_batch.input_ids) + _fused_verify.extra_rows(),
             input_embeds=forward_batch.input_embeds,
             replace_embeds=forward_batch.replace_embeds,
             prefix_lens=forward_batch.extend_prefix_lens_cpu,
@@ -2208,7 +2209,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     ) -> tuple[ForwardBatch, SharedReadEnds]:
         """Pad, fill static buffers, and prepare replay metadata and its read end."""
         num_tokens = len(forward_batch.input_ids)
-        static_num_tokens = self._pad_to_bucket(num_tokens, self.capture_num_tokens)
+        static_num_tokens = self._pad_to_bucket(
+            num_tokens + _fused_verify.extra_rows(), self.capture_num_tokens
+        )
         if getattr(self, "enable_cp_bcg_capture", False) and is_cp_active(
             forward_batch
         ):
@@ -2249,6 +2252,13 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             padded_num_tokens=static_num_tokens,
             pp_proxy_tensors=kwargs.get("pp_proxy_tensors"),
         )
+        if _fused_verify.active is not None:
+            _fused_verify.load_graph_inputs(
+                _fused_verify.active,
+                self.buffer_registry,
+                num_tokens,
+                static_num_tokens,
+            )
 
         if self._use_draft_input_embeds:
             # Keep one address-stable embedding input for the captured draft

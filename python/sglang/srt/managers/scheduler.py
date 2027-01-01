@@ -2519,11 +2519,22 @@ class Scheduler(
     def event_loop_overlap(self):
         """A scheduler loop that overlaps the CPU processing and GPU computation."""
         self.enable_skip_finishing_decode = True
+        fused_verify = None
+        if envs.SGLANG_OPT_ERGO_FUSED_VERIFY.get():
+            from sglang.srt.managers.scheduler_components.fused_verify import (
+                FusedVerifyScheduler,
+            )
+
+            fused_verify = FusedVerifyScheduler.maybe_create(self)
+        # Steps launched by the last iteration: two for a fused prefill + verify.
+        launched = [1]
 
         def pop_and_process():
             # Process the results of the last batch
-            step = self.inflight_steps.popleft()
-            self.process_batch_result(step.batch, step.result)
+            for _ in range(launched[0]):
+                step = self.inflight_steps.popleft()
+                self.process_batch_result(step.batch, step.result)
+            launched[0] = 1
 
         while True:
             if self.gracefully_exit:
@@ -2560,7 +2571,16 @@ class Scheduler(
             self.cur_batch_for_debug = batch
 
             # Launch the current batch
-            if batch:
+            now_launched = 1
+            if batch and fused_verify is not None:
+                steps = fused_verify.launch(batch, self.running_batch)
+                self._apply_war_barrier()
+                for step_batch, step_result in steps:
+                    self.inflight_steps.push(
+                        InflightStep(step_batch.copy(), step_result)
+                    )
+                now_launched = len(steps)
+            elif batch:
                 batch_result = self.run_batch(batch)
                 # Fence result processing behind this forward's shared reads.
                 self._apply_war_barrier()
@@ -2574,7 +2594,10 @@ class Scheduler(
                     pop_and_process()
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
+                if fused_verify is not None:
+                    fused_verify.idle()
                 self.on_idle()
+            launched[0] = now_launched
 
             # Update last_batch
             self.last_batch = batch
@@ -6122,7 +6145,7 @@ class Scheduler(
         #       we shall keep its reference not being release during all the forwarding pass
         # Snapshot all fields: spec V2 rebinds seq_lens / spec_info mid-forward.
         attr_snapshot = schedule_batch_field_values(batch)
-        self.batch_record_ct = (self.batch_record_ct + 1) % 2
+        self.batch_record_ct = (self.batch_record_ct + 1) % len(self.batch_record_buf)
         retired = self.batch_record_buf[self.batch_record_ct]
         # List (not tuple) so that workers can register additional refs via
         # GenerationBatchResult.extra_keep_alive_refs after forward returns.
@@ -7563,6 +7586,10 @@ class Scheduler(
                 req.end_send_idx = min(req.extend_end, len(req.origin_input_ids))
             step = self.inflight_steps.popleft()
             self.process_batch_result(step.batch, step.result)
+            if envs.SGLANG_OPT_ERGO_FUSED_VERIFY.get():
+                while self.inflight_steps:
+                    step = self.inflight_steps.popleft()
+                    self.process_batch_result(step.batch, step.result)
         elif self.enable_overlap_mlx:
             self._drain_mlx_pending_jobs()
         # The pause starts once the in-flight result has drained.

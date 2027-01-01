@@ -3576,6 +3576,24 @@ class Envs:
     # padding rows to no expert), so --cuda-graph-max-bs-prefill can cover large
     # extends. Off: graph passes keep the replicated path.
     SGLANG_OPT_ERGO_SP_PREFILL_GRAPH = EnvBool(False)
+    # Fused prefill + DSpark verify (model_executor/runner_utils/fused_verify.py):
+    # an EXTEND pass also carries the verify rows of the running decode batch, so
+    # one verify step shares the pass's weight reads. Both batches keep their own
+    # attention kernels, sampling and accounting. Needs static DSpark verify,
+    # trtllm_mha, overlap scheduling and no DP attention.
+    SGLANG_OPT_ERGO_FUSED_VERIFY = EnvBool(False)
+    # Fuse only passes of at least this many prefill tokens and decode batches of
+    # at least this many requests.
+    SGLANG_ERGO_FUSED_VERIFY_MIN_TOKENS = EnvInt(128)
+    SGLANG_ERGO_FUSED_VERIFY_MIN_BS = EnvInt(2)
+    # Fuse passes that run eagerly (above the largest prefill graph bucket).
+    SGLANG_ERGO_FUSED_VERIFY_EAGER = EnvBool(True)
+    # Pre-bound verify attention kernels and one K/V store for both segments.
+    SGLANG_ERGO_FUSED_VERIFY_LEAN = EnvBool(False)
+    # Diagnostics: per-step timings on rank 0 (JSON lines), and let a prefill
+    # request id "fv-<on|off|check|lean|checklean>-..." pick the mode of its pass.
+    SGLANG_ERGO_FUSED_VERIFY_TRACE = EnvStr("")
+    SGLANG_ERGO_FUSED_VERIFY_RID_MODE = EnvBool(False)
 
     # ===================================================================
     # Symmetric memory

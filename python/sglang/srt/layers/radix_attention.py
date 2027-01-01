@@ -37,11 +37,13 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
     eager_on_graph,
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.model_executor.runner_utils import fused_verify as _fused_verify
 from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     get_prefill_raw_num_tokens,
     is_in_full_prefill_graph,
     is_in_prefill_graph_scope,
+    should_zero_prefill_padding,
 )
 
 if TYPE_CHECKING:
@@ -240,6 +242,9 @@ class RadixAttention(nn.Module):
             if return_lse:
                 return output.view(-1, self.tp_q_head_num, self.v_head_dim), lse
             return output
+        fused = _fused_verify.active
+        if fused is not None:
+            return _fused_verify.eager_attention(fused, self, q, k, v, forward_batch)
         real_num_tokens = padded_extend_real_tokens(q.shape[0], forward_batch)
         if real_num_tokens is not None:
             return _attention_on_real_rows(
@@ -273,6 +278,12 @@ class RadixAttention(nn.Module):
         """Run real tokens, retaining padded outputs for the next graph segment."""
         forward_batch = get_forward_batch()
         n = forward_batch.global_num_token_non_padded_cpu
+        fused = _fused_verify.active
+        if fused is not None and fused.lean is not None:
+            fused.lean.run(
+                self, q, k, v, output, forward_batch, should_zero_prefill_padding()
+            )
+            return
         kv_n = n if key_value_num_tokens is None else key_value_num_tokens
         cache_n = n
         n = attention_query_tokens(forward_batch, n)
@@ -309,6 +320,10 @@ class RadixAttention(nn.Module):
                 output[:n].view(result.shape).copy_(result)
             raw = get_prefill_raw_num_tokens()
             raw = attention_output_tokens(forward_batch, raw)
+            fused = _fused_verify.active
+            if fused is not None:
+                _fused_verify.verify_attention(fused, self, q, k, v, output)
+                raw = n + fused.rows
             _zero_padded_tokens(output, raw)
             if idx_output is not None:
                 _zero_padded_tokens(idx_output, raw)
