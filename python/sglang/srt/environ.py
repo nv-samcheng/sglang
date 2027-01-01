@@ -1834,6 +1834,9 @@ class Envs:
     # ruling of 12-11) or "separate_kv" (FlashInfer's own default: K and V converted to
     # BF16 in SMEM, BF16 P).
     SGLANG_ATTN_BF16Q_FP8KV_TRANSFORM = EnvStr("k_only")
+    # SM103 BF16 causal prefill over E4M3 KV, 8 query and 1 KV head per rank.
+    # 4 and 8 bound the number of K splits. Zero retains FlashInfer.
+    SGLANG_OPT_ERGO_CTX_FA4 = EnvInt(0)
     # bqv: trtllm_mha target verify of the global (FP8 K/V) layers with BF16 Q on the
     # CuTe DSL kernel in layers/attention/bf16q_fp8kv_verify (vLLM-derived; SM100/103/107,
     # 64-token pages, 128-dim heads, 8 q heads per KV head, 1-2 KV heads per rank, verify
