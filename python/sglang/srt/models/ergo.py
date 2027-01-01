@@ -126,6 +126,22 @@ _FUSED_MOE_FINALIZE_COL_SPLITS = (
     if _FUSED_MOE_FINALIZE
     else 0
 )
+_VECTOR_NORMS = envs.SGLANG_OPT_ERGO_VERIFY_VECTOR_NORMS.get()
+if _VECTOR_NORMS not in (0, 1, 2, 3):
+    raise ValueError("Invalid SGLANG_OPT_ERGO_VERIFY_VECTOR_NORMS mask")
+
+
+def _vector_norms(fb, sp):
+    if (
+        _VECTOR_NORMS
+        and sp is None
+        and fb.forward_mode.is_target_verify()
+        and get_parallel().tp_size == 8
+    ):
+        return _VECTOR_NORMS
+    return 0
+
+
 # The MoE output norm and the post-FFN norm-blend-norm in one launch on each
 # rank's rows of a sequence-parallel extend (bit-identical).
 _PREFILL_FUSE_FFN_OUT_NORMS = envs.SGLANG_OPT_ERGO_PREFILL_FUSE_FFN_OUT_NORMS.get()
@@ -657,6 +673,7 @@ class ErgoBlock(nn.Module):
         an, ar = self.post_attention_norm, self.post_attention_residual
         fn, fr = self.post_ffn_norm, self.post_ffn_residual
         moe = isinstance(self.feed_forward, ErgoMoEFeedForward)
+        vector = _vector_norms(fb, sp)
         if ar_comm is not None:
             partial = self.attention(x, pos, fb, skip_all_reduce=True)
             bd = (an, ar, self.ffn_norm)
@@ -666,7 +683,9 @@ class ErgoBlock(nn.Module):
                 return self._ar_norm_moe_boundary(ar_comm, *parts, res, next_norm)
         else:
             attn = self.attention(x, pos, fb, sp)
-            res, ffn_in = _blend(attn, res, an, ar, self.ffn_norm)
+            res, ffn_in = _blend(
+                attn, res, an, ar, self.ffn_norm, vector=bool(vector & 1)
+            )
         if ar_split is not None and moe:
             routed = self.feed_forward.forward_mega_moe_split(ffn_in, fb, ar_split)
             if routed is not None:
@@ -676,7 +695,9 @@ class ErgoBlock(nn.Module):
             return self._seq_parallel_moe_blend(ffn_in, res, next_norm, sp)
         if sp is None and moe and _FUSE_FFN_OUT_NORMS and ffn_in.shape[0]:
             sh, routed = self.feed_forward.forward_parts(ffn_in, fb)
-            return self._moe_blend(sh, routed, ffn_in.dtype, res, next_norm)
+            return self._moe_blend(
+                sh, routed, ffn_in.dtype, res, next_norm, vector=bool(vector & 2)
+            )
         return _blend(self.feed_forward(ffn_in, fb, sp), res, fn, fr, next_norm)
 
     def _seq_parallel_moe_blend(self, ffn_in, res, next_norm, sp):
@@ -686,7 +707,7 @@ class ErgoBlock(nn.Module):
         sh, routed = self.feed_forward.seq_parallel_parts(ffn_in, sp)
         return self._moe_blend(sh, routed, ffn_in.dtype, res, next_norm)
 
-    def _moe_blend(self, sh, routed, dtype, res, next_norm):
+    def _moe_blend(self, sh, routed, dtype, res, next_norm, *, vector=False):
         """The MoE output from its parts (the shared expert's output before its
         norm and the routed sum) blended into `res`, as one launch where the
         parts allow (SGLANG_OPT_ERGO_[PREFILL_]FUSE_FFN_OUT_NORMS)."""
@@ -702,6 +723,7 @@ class ErgoBlock(nn.Module):
                 residual_coefficient=fr.residual_coefficient,
                 next_norm_weight=next_norm.weight,
                 eps=fn.eps,
+                vector=vector,
             )
         out = ff.moe_output(sh, routed, dtype)
         return _blend(out, res, fn, fr, next_norm)
@@ -1789,12 +1811,16 @@ class ErgoResidual(nn.Module):
 _SHARED_EXPERT_WEIGHT_SUFFIXES = (".shared_up_proj.weight", ".shared_down_proj.weight")
 
 
-def _blend(br, res, bn: ErgoRMSNorm, blend: ErgoResidual, nn_: ErgoRMSNorm):
+def _blend(
+    br, res, bn: ErgoRMSNorm, blend: ErgoResidual, nn_: ErgoRMSNorm, *, vector=False
+):
     if br.shape[0] == 0:
         res = blend(bn(br), res)
         return res, nn_(res).to(br.dtype)
     bc, rc = blend.branch_coefficient, blend.residual_coefficient
-    return ergo_norm_residual_norm(br, res, bn.weight, bc, rc, nn_.weight, eps=bn.eps)
+    return ergo_norm_residual_norm(
+        br, res, bn.weight, bc, rc, nn_.weight, eps=bn.eps, vector=vector
+    )
 
 
 def _ar_norm_boundary(comm, partial, res, bn, blend, nn_, two_shot: bool):

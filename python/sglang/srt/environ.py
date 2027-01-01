@@ -3517,6 +3517,9 @@ class Envs:
     # wait (griddepcontrol.wait) before their first read and release their
     # dependent right after the wait (early trigger). Same results; 0 = off.
     SGLANG_OPT_ERGO_TRITON_PDL = EnvInt(0)
+    # Opt in to SM103 TP8 standalone vector norms for target verification.
+    # Bit 0 selects post-attention, bit 1 selects post-MoE.
+    SGLANG_OPT_ERGO_VERIFY_VECTOR_NORMS = EnvInt(0)
     # Ergo-1 TP8 on VR (sm_107): FlashInfer cluster / warp split-K for the dense BF16
     # GEMMs of <= 32 decode rows (shared-expert up, wqkv, the dense block's up/down;
     # the DSpark draft's qkv shares wqkv's shape), tactics measured there instead of

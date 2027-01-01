@@ -48,7 +48,9 @@ def _ergo_norm_residual_norm_kernel(
     tl.store(no + row + o, nxt, mask=m)
 
 
-def ergo_norm_residual_norm(branch, residual, bw, bc, rc, nw, *, eps: float):
+def ergo_norm_residual_norm(
+    branch, residual, bw, bc, rc, nw, *, eps: float, vector: bool = False
+):
     if branch.shape != residual.shape or branch.dim() != 2:
         raise ValueError(f"2D shape mismatch: {branch.shape}/{residual.shape}")
     w = (bw, bc, rc, nw)
@@ -62,9 +64,13 @@ def ergo_norm_residual_norm(branch, residual, bw, bc, rc, nw, *, eps: float):
     bh = triton.next_power_of_2(h)
     nw_ = max(min(triton.next_power_of_2(triton.cdiv(h, 256)), 32), 4)
     args = (r_out, n_in, branch.contiguous(), residual.contiguous(), *w)
-    _ergo_norm_residual_norm_kernel[(nr,)](
-        *args, eps, h, bh, num_warps=nw_, **_pdl_kwargs()
-    )
+    pdl = _pdl_kwargs()
+    if vector and _vector_ready(branch, (residual, r_out, *w), pdl):
+        _ergo_norm_residual_norm_early_kernel[(nr,)](
+            *args, eps, h, bh, num_warps=32, maxnreg=32, **pdl
+        )
+    else:
+        _ergo_norm_residual_norm_kernel[(nr,)](*args, eps, h, bh, num_warps=nw_, **pdl)
     return r_out, n_in
 
 
@@ -127,6 +133,7 @@ def ergo_moe_out_norm_residual_norm(
     residual_coefficient: torch.Tensor,
     next_norm_weight: torch.Tensor,
     eps: float,
+    vector: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """`ergo_norm_residual_norm(moe_out, residual, ...)` with moe_out the bf16 round
     of `routed + fused_rmsnorm(shared, shared_norm_weight, eps)`, in one launch,
@@ -150,7 +157,187 @@ def ergo_moe_out_norm_residual_norm(
     )
     args = (r_out, n_in, shared.contiguous(), routed.contiguous())
     args += (residual.contiguous(), *w)
-    _ergo_moe_out_norm_residual_norm_kernel[(nr,)](
-        *args, eps, h, bh, num_warps=nw_, **_pdl_kwargs()
-    )
+    pdl = _pdl_kwargs()
+    if (
+        vector
+        and _vector_ready(shared, (residual, r_out, *w), pdl)
+        and routed.is_contiguous()
+        and routed.dtype == shared.dtype
+        and (
+            routed.device == shared.device
+            and routed.data_ptr() % 16 == 0
+            and all(t.shape == (h,) for t in w)
+        )
+    ):
+        _ergo_moe_out_norm_residual_norm_pre_kernel[(nr,)](
+            *args, eps, h, bh, num_warps=32, maxnreg=32, **pdl
+        )
+    else:
+        _ergo_moe_out_norm_residual_norm_kernel[(nr,)](
+            *args, eps, h, bh, num_warps=nw_, **pdl
+        )
     return r_out, n_in
+
+
+# SM103 only. All reads before the PDL wait are immutable model weights.
+
+
+def _vector_ready(x, fp32, pdl):
+    # One aligned vector per group of eight FP32 elements. Never touch
+    # unaligned views, arbitrary strides or a different hidden dimension.
+    return (
+        x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and x.shape[1] == 8192
+        and 128 < x.shape[0] <= 512
+        and x.data_ptr() % 16 == 0
+        and pdl.get("USE_PDL", False)
+        and pdl.get("launch_pdl", False)
+        and pdl.get("PDL_EARLY_TRIGGER", False)
+        and torch.cuda.get_device_capability(x.device) == (10, 3)
+        and all(
+            t.device == x.device
+            and t.dtype == torch.float32
+            and t.is_contiguous()
+            and t.data_ptr() % 32 == 0
+            for t in fp32
+        )
+    )
+
+
+@triton.jit
+def _vec8(base):
+    # One transaction per aligned group, one scalar address per asm invocation.
+    addr = (base + tl.arange(0, 1024) * 8).to(tl.int64)
+    a, b, c, d, e, f, g, h = tl.inline_asm_elementwise(
+        "ld.global.v8.f32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
+        constraints="=f,=f,=f,=f,=f,=f,=f,=f,l",
+        dtype=(
+            tl.float32,
+            tl.float32,
+            tl.float32,
+            tl.float32,
+            tl.float32,
+            tl.float32,
+            tl.float32,
+            tl.float32,
+        ),
+        is_pure=False,
+        pack=1,
+        args=[addr],
+    )
+    ae, bf, cg, dh = tl.join(a, e), tl.join(b, f), tl.join(c, g), tl.join(d, h)
+    aceg, bdfh = tl.join(ae, cg), tl.join(bf, dh)
+    return tl.reshape(tl.join(aceg, bdfh), (8192,))
+
+
+@triton.jit
+def _store8(base, v):
+    addr = (base + tl.arange(0, 1024) * 8).to(tl.int64)
+    ac, bd = tl.split(tl.reshape(v, (1024, 2, 2, 2)))
+    ae, cg = tl.split(ac)
+    bf, dh = tl.split(bd)
+    a, e = tl.split(ae)
+    b, f = tl.split(bf)
+    c, g = tl.split(cg)
+    d, h = tl.split(dh)
+    tl.inline_asm_elementwise(
+        "st.global.v8.f32 [$1], {$2, $3, $4, $5, $6, $7, $8, $9}; mov.b32 $0, 0;",
+        constraints="=r,l,f,f,f,f,f,f,f,f",
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+        args=[addr, a, b, c, d, e, f, g, h],
+    )
+
+
+# Match the original SM103 FP32 square-sum tree. Each thread owns eight
+# columns. Pair 0 with 2, 1 with 3, 4 with 6 and 5 with 7. Round the second
+# square before the fused multiply-add. A plain sum(y*y) can compile to
+# different contractions after vectorized loads and change the BF16 result.
+@triton.jit
+def _norm_sumsq2(y):
+    x, z = tl.split(tl.permute(tl.reshape(y, (2048, 2, 2)), (0, 2, 1)))
+    pair = tl.fma(x, x, z * z)
+    return tl.sum(tl.reshape(pair, (4096,)), axis=0)
+
+
+@triton.jit
+def _ergo_norm_residual_norm_early_kernel(
+    ro,
+    no,
+    bp,
+    rp,
+    bw,
+    bc,
+    rc,
+    nw,
+    eps: tl.constexpr,
+    H: tl.constexpr,
+    B: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
+    PDL_EARLY_TRIGGER: tl.constexpr = False,
+):
+    o = tl.arange(0, B)
+    m = o < H
+    bwv = _vec8(bw)
+    if USE_PDL:
+        # launch_pdl (SGLANG_OPT_ERGO_TRITON_PDL): all activation reads after the wait
+        tl.extra.cuda.gdc_wait()
+        if PDL_EARLY_TRIGGER:
+            tl.extra.cuda.gdc_launch_dependents()
+    row = tl.program_id(0).to(tl.int64) * H
+    br = tl.load(bp + row + o, mask=m, other=0.0).to(tl.float32)
+    bn = br * tl.rsqrt(_norm_sumsq2(br) / H + eps) * bwv
+    bcv = _vec8(bc)
+    rcv = _vec8(rc)
+    res = bcv * bn + rcv * _vec8(rp + row)
+    _store8(ro + row, res)
+    nwv = _vec8(nw)
+    nxt = res * tl.rsqrt(_norm_sumsq2(res) / H + eps) * nwv
+    tl.store(no + row + o, nxt, mask=m)
+
+
+@triton.jit
+def _ergo_moe_out_norm_residual_norm_pre_kernel(
+    ro,
+    no,
+    shp,
+    rtp,
+    rp,
+    sw,
+    bw,
+    bc,
+    rc,
+    nw,
+    eps: tl.constexpr,
+    H: tl.constexpr,
+    B: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
+    PDL_EARLY_TRIGGER: tl.constexpr = False,
+):
+    o = tl.arange(0, B)
+    m = o < H
+    swv = _vec8(sw).to(tl.float32)
+    if USE_PDL:
+        # launch_pdl (SGLANG_OPT_ERGO_TRITON_PDL): all activation reads after the wait
+        tl.extra.cuda.gdc_wait()
+        if PDL_EARLY_TRIGGER:
+            tl.extra.cuda.gdc_launch_dependents()
+    row = tl.program_id(0).to(tl.int64) * H
+    sh_ = tl.load(shp + row + o, mask=m, other=0.0)
+    sh = sh_.to(tl.float32)
+    rms = tl.sqrt(tl.sum(sh * sh, axis=0) / H + eps)
+    sh = (sh / rms * swv).to(sh_.dtype).to(tl.float32)
+    rt = tl.load(rtp + row + o, mask=m, other=0.0).to(tl.float32)
+    br = (rt + sh).to(sh_.dtype).to(tl.float32)
+    bwv = _vec8(bw)
+    bn = br * tl.rsqrt(_norm_sumsq2(br) / H + eps) * bwv
+    bcv = _vec8(bc)
+    rcv = _vec8(rc)
+    res = bcv * bn + rcv * _vec8(rp + row)
+    _store8(ro + row, res)
+    nwv = _vec8(nw)
+    nxt = res * tl.rsqrt(_norm_sumsq2(res) / H + eps) * nwv
+    tl.store(no + row + o, nxt, mask=m)
