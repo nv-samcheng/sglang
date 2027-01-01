@@ -405,6 +405,9 @@ def prefill_graph_tolerates_sum_len() -> bool:
 
     if not get_moe_a2a_backend().is_megamoe():
         return False
+    if envs.SGLANG_OPT_ERGO_MEGA_MOE_DP.get():
+        # Ergo MegaMoE bakes one launch row count into every rank's graph.
+        return False
     if get_flags().dp.prefill_graph_has_dp_gather:
         return False
     return not (is_dsa_enable_prefill_cp() or is_mla_cp_enabled())

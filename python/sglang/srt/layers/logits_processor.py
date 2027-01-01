@@ -786,10 +786,17 @@ class LogitsProcessor(nn.Module):
         TP group; call on every rank before the symmetric workspaces are finalized
         (before graph capture). ``dtype`` is the lm_head output dtype. True when the
         NVLink gather is in place."""
+        # SGLANG_OPT_ERGO_DP_FAST_PATHS: a DP lm_head gathers inside its
+        # attention-TP group, where every shard is vocab_size / attn_tp_size wide.
+        in_attn_tp = (
+            self.use_attn_tp_group
+            and envs.SGLANG_OPT_ERGO_DP_FAST_PATHS.get()
+            and self.vocab_size == local_width * self.attn_tp_size
+        )
         if not (
             envs.SGLANG_OPT_LOGITS_NVLINK_GATHER.get()
             and self.do_tensor_parallel_all_gather
-            and not self.use_attn_tp_group
+            and (in_attn_tp or not self.use_attn_tp_group)
             and not self.do_tensor_parallel_all_gather_dp_attn
             and not self.use_tp_lm_head_all_to_all
             and not self.final_logit_softcapping
@@ -802,8 +809,9 @@ class LogitsProcessor(nn.Module):
         )
 
         dtype = self._logits_dtype(dtype)
+        parallel = get_parallel()
         gather = make_vocab_gather(
-            get_parallel().tp_group,
+            parallel.attn_tp_group if in_attn_tp else parallel.tp_group,
             local_width=local_width,
             dtype=dtype,
             prefer_nvlink=True,
@@ -1957,6 +1965,9 @@ class LogitsProcessor(nn.Module):
         return hidden_states, hidden_states
 
     def _gather_attn_tp_logits(self, logits: torch.Tensor) -> torch.Tensor:
+        # Set only with SGLANG_OPT_ERGO_DP_FAST_PATHS, over the attention-TP group.
+        if self._nvlink_gather_fits(logits):
+            return self._nvlink_logits_gather(logits)
         if self.vocab_size % self.attn_tp_size == 0:
             global_logits = torch.empty(
                 (

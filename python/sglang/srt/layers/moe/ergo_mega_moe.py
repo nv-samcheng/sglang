@@ -20,6 +20,11 @@ its launches return only the rank's own rows (``forward_ergo_mega_moe_rows``).
 The shared expert stays outside. A slice larger than the buffer's per-rank
 capacity runs as several launches, so the capacity only sizes the symmetric
 buffer: there is no non-mega fallback.
+
+With attention DP (SGLANG_OPT_ERGO_MEGA_MOE_DP) each attention-TP rank routes a
+slice of its own DP group's rows. All EP ranks still launch the same row count,
+taken from the widest DP group, so they select the same kernel and make the same
+number of launches.
 """
 
 from __future__ import annotations
@@ -27,7 +32,7 @@ from __future__ import annotations
 import logging
 import os
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
@@ -71,6 +76,11 @@ _LOGITS_PROBE = (
     if envs.SGLANG_OPT_ERGO_EP8_REPLICAS.get()
     else None
 )
+_DP_MODES = ("broadcast", "gather")
+# Set by check_ergo_mega_moe_parallelism when attention DP splits the EP group.
+_DP = None
+# int32 [capacity + 1] = arange: entry n bounds a host-trimmed slice of n rows.
+_ROW_BOUNDS = None
 
 
 def _configure_small_m(deep_gemm) -> bool:
@@ -121,13 +131,52 @@ def check_ergo_megamoe_impl() -> None:
 
 
 def check_ergo_mega_moe_parallelism() -> None:
-    """Every EP rank must hold all tokens, and attention TP rank r owns slice r."""
+    """Every EP rank must hold all tokens, and attention TP rank r owns slice r.
+    Under attention DP (SGLANG_OPT_ERGO_MEGA_MOE_DP) that holds per DP group."""
+    global _DP
     from sglang.srt.runtime_context import get_parallel
 
     check_ergo_megamoe_impl()
     parallel = get_parallel()
     if not is_sm100_supported():
         raise ValueError("Ergo --moe-a2a-backend megamoe needs an SM100-class GPU.")
+    mode = envs.SGLANG_OPT_ERGO_MEGA_MOE_DP.get()
+    if mode and parallel.attn_dp_size > 1:
+        if mode not in _DP_MODES:
+            raise ValueError(
+                f"SGLANG_OPT_ERGO_MEGA_MOE_DP must be one of {_DP_MODES}; got {mode!r}."
+            )
+        base = parallel.attn_dp_rank * parallel.attn_tp_size
+        if (
+            parallel.attn_cp_size != 1
+            or parallel.moe_ep_size != parallel.attn_dp_size * parallel.attn_tp_size
+            or parallel.moe_ep_rank != base + parallel.attn_tp_rank
+        ):
+            raise ValueError(
+                "SGLANG_OPT_ERGO_MEGA_MOE_DP needs EP over contiguous attention-TP "
+                f"groups: DP {parallel.attn_dp_rank}/{parallel.attn_dp_size}, attn TP "
+                f"{parallel.attn_tp_rank}/{parallel.attn_tp_size}, EP "
+                f"{parallel.moe_ep_rank}/{parallel.moe_ep_size}."
+            )
+        if parallel.moe_ep_size > 32:
+            raise ValueError("Ergo MegaMoE supports at most 32 EP ranks.")
+        if _DP is None:
+            logger.info(
+                "Ergo MegaMoE with attention DP (%s): %d groups x attn TP %d, EP %d",
+                mode,
+                parallel.attn_dp_size,
+                parallel.attn_tp_size,
+                parallel.moe_ep_size,
+            )
+        _DP = _DpTopology(
+            parallel.moe_ep_size,
+            parallel.attn_tp_size,
+            parallel.attn_tp_rank,
+            base,
+            mode == "gather",
+            parallel.attn_tp_group,
+        )
+        return
     if (
         parallel.attn_tp_size != parallel.moe_ep_size
         or parallel.attn_tp_rank != parallel.moe_ep_rank
@@ -186,6 +235,13 @@ def get_ergo_mega_moe_buffer(module: ErgoMoEFeedForward) -> SymmBuffer:
                 gather_output=True,
             )
             _SYMM_BUFFERS[key] = buf
+            if _DP is not None:
+                global _ROW_BOUNDS
+                _ROW_BOUNDS = torch.arange(
+                    buf.num_max_tokens_per_rank + 1,
+                    dtype=torch.int32,
+                    device=buf.gathered_y.device,
+                )
             logger.info(
                 f"Ergo MegaMoE {mma_type} buffer: {buf.num_max_tokens_per_rank} "
                 f"tokens/rank, {buf.buffer.nbytes / (1 << 30):.2f} GiB"
@@ -284,6 +340,7 @@ def _warm_up_kernels(module: ErgoMoEFeedForward, buf: SymmBuffer) -> None:
     local_y = (
         buf.gathered_y.new_empty((buf.num_max_tokens_per_rank, buf.hidden))
         if seq_parallel_requested()
+        or (_DP is not None and (_DP.gather or _DP.attn_tp == 1))
         else None
     )
     for num_tokens in num_tokens_by_key.values():
@@ -300,7 +357,7 @@ def _warm_up_kernels(module: ErgoMoEFeedForward, buf: SymmBuffer) -> None:
 
 @torch.no_grad()
 def forward_ergo_mega_moe(
-    module: ErgoMoEFeedForward, hidden_states: torch.Tensor
+    module: ErgoMoEFeedForward, hidden_states: torch.Tensor, forward_batch=None
 ) -> torch.Tensor:
     """Routed experts' output for all `hidden_states` rows, [num_tokens, hidden] BF16.
 
@@ -309,6 +366,9 @@ def forward_ergo_mega_moe(
     """
     if not getattr(module.experts, "_mega_moe_weights_built", False):
         raise RuntimeError("Ergo MegaMoE weights are not built.")
+    if _DP is not None:
+        # An idle DP group still joins its peers' launches.
+        return _forward_dp(module, hidden_states, forward_batch)
     num_tokens, hidden = hidden_states.shape
     if num_tokens == 0:
         return hidden_states.new_empty((0, hidden))
@@ -384,6 +444,157 @@ def forward_ergo_mega_moe_rows(
     return out
 
 
+class _DpTopology(NamedTuple):
+    """This rank's place when attention DP splits the EP group."""
+
+    num_ranks: int  # EP group size
+    attn_tp: int  # ranks sharing one DP group's rows
+    attn_rank: int
+    base: int  # EP rank of this DP group's first rank
+    gather: bool  # rank-local output + attention-TP all-gather
+    group: object  # attention-TP GroupCoordinator
+
+
+class _DpPlan(NamedTuple):
+    """Row layout of one forward under attention DP."""
+
+    num_tokens: int  # this DP group's rows
+    launch_rows: int  # rows per rank of the launches, equal on every EP rank
+    slice_rows: int  # ceil(num_tokens / attn_tp): this group's per-rank stride
+    first: int  # this rank's first row in the group's rows
+    live: int  # rows of this rank's slice that hold tokens (host bound)
+    bound: torch.Tensor | None  # device bound on `live`, or None
+
+
+def _dp_plan(num_tokens: int, forward_batch) -> _DpPlan:
+    """Layout for a forward whose DP group holds ``num_tokens`` rows. Every EP rank
+    derives the same ``launch_rows`` from the all-gathered per-group counts."""
+    cached = getattr(forward_batch, "_ergo_mega_moe_dp_plan", None)
+    if cached is not None and cached.num_tokens == num_tokens:
+        return cached
+    topo = _DP
+    counts = getattr(forward_batch, "global_num_tokens_cpu", None)
+    if counts is not None and len(counts) == topo.num_ranks // topo.attn_tp:
+        widest = max(int(c) for c in counts)
+        if num_tokens > widest:
+            raise RuntimeError(
+                f"Ergo MegaMoE DP: {num_tokens} local rows exceed the widest "
+                f"announced DP group ({list(counts)})."
+            )
+    elif _capturing():
+        # Every rank captures the same shapes.
+        widest = num_tokens
+    else:
+        widest = _all_reduce_max_rows(num_tokens)
+    launch_rows = -(-widest // topo.attn_tp)
+    slice_rows = -(-num_tokens // topo.attn_tp)
+    first = min(topo.attn_rank * slice_rows, num_tokens)
+    live = max(0, min(slice_rows, num_tokens - first))
+    bound = None
+    device = getattr(forward_batch, "num_token_non_padded", None)
+    host = getattr(forward_batch, "global_num_token_non_padded_cpu", None)
+    # The runtime localizes the device count over floor(T / attn_tp) slices,
+    # which are these slices when T divides evenly (always, after MLP sync).
+    # Graphs need the device count: replay refreshes it.
+    if (
+        device is not None
+        and getattr(forward_batch, "attn_tp_sequence_sharded", False)
+        and num_tokens % topo.attn_tp == 0
+    ):
+        bound = device
+    elif isinstance(host, int) and not _capturing():
+        live = max(0, min(live, host - first))
+    plan = _DpPlan(num_tokens, launch_rows, slice_rows, first, live, bound)
+    if forward_batch is not None:
+        forward_batch._ergo_mega_moe_dp_plan = plan
+    return plan
+
+
+def _capturing() -> bool:
+    from sglang.srt.model_executor.runner_utils.capture_mode import (
+        get_is_capture_mode,
+    )
+
+    return bool(get_is_capture_mode()) or (
+        torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+    )
+
+
+def _all_reduce_max_rows(num_tokens: int) -> int:
+    from sglang.srt.runtime_context import get_parallel
+
+    t = torch.tensor([num_tokens], dtype=torch.int64)
+    torch.distributed.all_reduce(
+        t, op=torch.distributed.ReduceOp.MAX, group=get_parallel().tp_group.cpu_group
+    )
+    return int(t.item())
+
+
+def _dp_route(module, buf, hidden_states, plan: _DpPlan, start: int, chunk: int):
+    lo = min(start, plan.live)
+    hi = min(start + chunk, plan.live)
+    rows = hidden_states[plan.first + lo : plan.first + hi]
+    bound = plan.bound
+    if bound is None:
+        # `rows` is already trimmed; keep the router off the forward's own bound.
+        bound = _ROW_BOUNDS[hi - lo : hi - lo + 1]
+    elif plan.launch_rows > chunk:
+        bound = (bound - start).clamp(min=0, max=hi - lo)
+    _route_into_buffer(module, buf, rows, launch_rows=chunk, num_token_non_padded=bound)
+
+
+def _dp_launch(module, buf, hidden_states, plan: _DpPlan, chunk: int, out, start):
+    """Launch one chunk and place this DP group's rows of it."""
+    topo = _DP
+    hidden = hidden_states.shape[1]
+    whole = out is None
+    if topo.gather or topo.attn_tp == 1:
+        y = hidden_states.new_empty((chunk, hidden))
+        _launch(module, buf, y, broadcast_y=False)
+        if plan.num_tokens == 0:
+            return y[:0] if whole else out
+        if topo.attn_tp == 1:
+            if whole:
+                return y[: plan.num_tokens]
+            out[0, start : start + chunk].copy_(y)
+            return out
+        if whole and plan.slice_rows == chunk:
+            return topo.group.all_gather(y, dim=0)[: plan.num_tokens]
+        if whole:
+            g = topo.group.all_gather(y[: plan.slice_rows].contiguous(), dim=0)
+            return g[: plan.num_tokens]
+        g = topo.group.all_gather(y, dim=0)
+    else:
+        y = buf.gathered_y[: topo.num_ranks * chunk]
+        _launch(module, buf, y)
+        g = y[topo.base * chunk : (topo.base + topo.attn_tp) * chunk]
+        if whole:
+            if plan.slice_rows == chunk:
+                return g[: plan.num_tokens]
+            g = g.view(topo.attn_tp, chunk, hidden)[:, : plan.slice_rows]
+            return g.reshape(-1, hidden)[: plan.num_tokens]
+    out[:, start : start + chunk].copy_(g.view(topo.attn_tp, chunk, hidden))
+    return out
+
+
+def _forward_dp(module, hidden_states, forward_batch) -> torch.Tensor:
+    num_tokens, hidden = hidden_states.shape
+    plan = _dp_plan(num_tokens, forward_batch)
+    if plan.launch_rows == 0:
+        return hidden_states.new_empty((num_tokens, hidden))
+    buf = get_ergo_mega_moe_buffer(module)
+    capacity = buf.num_max_tokens_per_rank
+    if plan.launch_rows <= capacity:
+        _dp_route(module, buf, hidden_states, plan, 0, plan.launch_rows)
+        return _dp_launch(module, buf, hidden_states, plan, plan.launch_rows, None, 0)
+    out = hidden_states.new_empty((_DP.attn_tp, plan.launch_rows, hidden))
+    for start in range(0, plan.launch_rows, capacity):
+        chunk = min(capacity, plan.launch_rows - start)
+        _dp_route(module, buf, hidden_states, plan, start, chunk)
+        _dp_launch(module, buf, hidden_states, plan, chunk, out, start)
+    return out[:, : plan.slice_rows].reshape(-1, hidden)[:num_tokens]
+
+
 _ROUTE_SIDE_STREAMS: dict = {}
 
 
@@ -412,11 +623,15 @@ class ErgoMegaMoeSideRoute:
         self._num_tokens, self._num_ranks = num_tokens, num_ranks
         self._rows_per_rank = rows_per_rank
         self._launched = False
+        self._dp = None
 
     @classmethod
     @torch.no_grad()
     def start(
-        cls, module: ErgoMoEFeedForward, hidden_states: torch.Tensor
+        cls,
+        module: ErgoMoEFeedForward,
+        hidden_states: torch.Tensor,
+        forward_batch=None,
     ) -> ErgoMegaMoeSideRoute | None:
         """Fork and run the routing front on the side stream; None (nothing run)
         where ``forward_ergo_mega_moe`` would not make exactly one launch, or off
@@ -439,7 +654,8 @@ class ErgoMegaMoeSideRoute:
         group = _ep_group()
         num_ranks, rank = group.size(), group.rank()
         buf = get_ergo_mega_moe_buffer(module)
-        rows_per_rank = -(-num_tokens // num_ranks)
+        plan = _dp_plan(num_tokens, forward_batch) if _DP is not None else None
+        rows_per_rank = plan.launch_rows if plan else -(-num_tokens // num_ranks)
         if rows_per_rank > buf.num_max_tokens_per_rank:
             # Several launches: the chunked path stays on the current stream.
             return None
@@ -452,17 +668,23 @@ class ErgoMegaMoeSideRoute:
         first = rank * rows_per_rank
         side.wait_stream(main)
         with torch.cuda.stream(side):
-            rows = hidden_states[first : min(first + rows_per_rank, num_tokens)]
-            _route_into_buffer(
-                module,
-                buf,
-                rows,
-                launch_rows=rows_per_rank,
-                global_view=(hidden_states[:num_tokens], first, rows_per_rank),
-            )
+            if plan is not None:
+                _dp_route(module, buf, hidden_states, plan, 0, rows_per_rank)
+            else:
+                rows = hidden_states[first : min(first + rows_per_rank, num_tokens)]
+                _route_into_buffer(
+                    module,
+                    buf,
+                    rows,
+                    launch_rows=rows_per_rank,
+                    global_view=(hidden_states[:num_tokens], first, rows_per_rank),
+                )
         # Only the side stream reads the rows: keep their memory until it has.
         hidden_states.record_stream(side)
-        return cls(main, side, buf, num_tokens, num_ranks, rows_per_rank)
+        route = cls(main, side, buf, num_tokens, num_ranks, rows_per_rank)
+        if plan is not None:
+            route._dp = (hidden_states, plan)
+        return route
 
     @torch.no_grad()
     def launch(self, module: ErgoMoEFeedForward) -> torch.Tensor:
@@ -472,6 +694,12 @@ class ErgoMegaMoeSideRoute:
         assert not self._launched, "ErgoMegaMoeSideRoute.launch called twice"
         self._launched = True
         self._main.wait_stream(self._side)
+        if self._dp is not None:
+            hidden_states, plan = self._dp
+            self._dp = None
+            return _dp_launch(
+                module, self._buf, hidden_states, plan, plan.launch_rows, None, 0
+            )
         y = self._buf.gathered_y[: self._num_ranks * self._rows_per_rank]
         _launch(module, self._buf, y)
         return y[: self._num_tokens]
@@ -747,6 +975,7 @@ def _route_into_buffer(
     logits = module.compute_router_logits(rows)
     if (
         launch_rows is not None
+        and num_token_non_padded is None
         and 1 <= launch_rows <= 8
         and envs.SGLANG_OPT_ERGO_MEGA_MOE_FUSED_GATE.get()
         and _try_fused_gate_dispatch(

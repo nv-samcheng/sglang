@@ -2227,6 +2227,13 @@ class Envs:
     # Supplement eager prefill votes with presence (1) or occurrence (2)
     # counts from the small token-major XOR gate. Zero leaves voting unchanged.
     SGLANG_OPT_ERGO_EP8_REPLICAS_STEP_VOTES = EnvInt(0)
+    # Ergo under --moe-a2a-backend megamoe with attention DP (--attn-dp-size > 1):
+    # each attention-TP rank routes its slice of its DP group's rows and the
+    # experts span the whole EP group. Every EP rank launches the same row count,
+    # sized by the largest DP group. "broadcast": MegaMoE returns every rank's
+    # rows and each group reads its own; "gather": rank-local rows, then an
+    # all-gather inside the attention-TP group. Empty keeps DP unsupported.
+    SGLANG_OPT_ERGO_MEGA_MOE_DP = EnvStr("")
 
     # ===================================================================
     # Top-k kernels
@@ -2389,6 +2396,12 @@ class Envs:
     # TP all-reduce and the residual add + RMSNorm after it as one push kernel
     # (decode-sized blocks, plain pre-norm layers, TP 2/4/8 on CUDA).
     SGLANG_OPT_DFLASH_AR_NORM_FUSION = EnvBool(False)
+    # Under attention DP, run the TP fast paths inside each attention-TP group, on
+    # that group's symmetric workspace: SGLANG_OPT_ERGO_AR_NORM_FUSION,
+    # SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE, SGLANG_OPT_LOGITS_NVLINK_GATHER and
+    # SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT (the last two with --enable-dp-lm-head).
+    # Same kernels as plain TP of that width. Off, or without attention DP: no change.
+    SGLANG_OPT_ERGO_DP_FAST_PATHS = EnvBool(False)
     # ROCm CustomAllReduceV2 workspace sharing: auto, fabric or posix_fd
     SGLANG_HIP_VMM_HANDLE_TYPE = EnvStr("auto")
     # Default per-direction workspace cap for CustomAllReduceV2; explicit

@@ -187,6 +187,9 @@ _SHARED_AR_SPLIT_PUSH_CTAS = 2
 _SHARED_AR_SPLIT_PUSH_THREADS = 1024
 _SHARED_AR_SPLIT_PUSH_DELAY_US = 20
 _SHARED_AR_SPLIT_STREAMS: dict = {}
+# SGLANG_OPT_ERGO_DP_FAST_PATHS: under attention DP the fused boundaries run inside
+# each attention-TP group.
+_DP_FAST_PATHS = envs.SGLANG_OPT_ERGO_DP_FAST_PATHS.get()
 
 
 def _ar_norm_cluster(hidden_size: int) -> int:
@@ -221,19 +224,28 @@ def _validate_tp8_ar(m, hidden: int) -> None:
         raise ValueError("Unexpected configuration for SGLANG_OPT_ERGO_TP8_ATTN_AR_ROWS")
 
 
+def _ar_norm_group():
+    """``(size, group)`` the fused boundaries reduce over: the TP group, or under
+    attention DP with SGLANG_OPT_ERGO_DP_FAST_PATHS the attention-TP group, over
+    which wo and the shared expert reduce. ``(0, None)`` where they cannot run."""
+    p = get_parallel()
+    if is_dp_attention_enabled():
+        if not _DP_FAST_PATHS or p.attn_cp_size != 1:
+            return 0, None
+        return p.attn_tp_size, p.attn_tp_group
+    if p.attn_tp_size != p.tp_size:
+        return 0, None
+    return p.tp_size, p.tp_group
+
+
 def _request_ar_norm_workspace(hidden_size: int):
     """The fused TP boundaries' lease on the TP group's symmetric workspace (the
     custom all-reduce's push slot), or None when they cannot run. Also the
     split-phase shared all-reduce's (SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE)."""
     if not (_AR_NORM_FUSION or _SHARED_AR_SPLIT) or not torch.cuda.is_available():
         return None
-    p = get_parallel()
-    if (
-        p.tp_size not in (2, 4, 8)
-        or is_dp_attention_enabled()
-        or p.attn_tp_size != p.tp_size
-        or not current_arch().is_sm_at_least(9)
-    ):
+    size, group = _ar_norm_group()
+    if size not in (2, 4, 8) or not current_arch().is_sm_at_least(9):
         return None
     try:
         cluster = _ar_norm_cluster(hidden_size)
@@ -247,7 +259,7 @@ def _request_ar_norm_workspace(hidden_size: int):
         owner="ergo_all_reduce_norm",
         push_slot_bytes=_TP8_AR_SLOT if _TP8_AR_ROWS else sw.V2_PUSH_SLOT,
     )
-    lease = sw.request_group_workspace(p.tp_group, req)
+    lease = sw.request_group_workspace(group, req)
     if lease is None:
         logger.warning(
             "SGLANG_OPT_ERGO_AR_NORM_FUSION: the TP group cannot host a symmetric "
@@ -370,7 +382,7 @@ def _ar_norm_row_bytes(layers, hidden_size: int) -> int:
         _AR_NORM_FUSION
         and envs.SGLANG_OPT_ERGO_AR_NORM_MEGA_ROWS.get()
         and hidden_size == 8192
-        and get_parallel().tp_size in (6, 8)
+        and _ar_norm_group()[0] in (6, 8)
         and get_moe_a2a_backend().is_megamoe()
     ):
         return packed
@@ -1686,7 +1698,7 @@ class ErgoMoEFeedForward(nn.Module):
         if envs.SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM.get():
             # The routing front runs beside the shared expert (None: it stays in
             # forward_ergo_mega_moe).
-            side_route = ErgoMegaMoeSideRoute.start(self, x)
+            side_route = ErgoMegaMoeSideRoute.start(self, x, fb)
         sh = _up_relu2(self.shared_up_proj, x, _UP_RELU2_EARLY_TRIGGER)
         sh, _ = self.shared_down_proj(sh, skip_all_reduce=True)
         if sh.dtype != torch.bfloat16 or sh.shape != x.shape:
@@ -1711,7 +1723,7 @@ class ErgoMoEFeedForward(nn.Module):
         if side_route is not None:
             routed = side_route.launch(self)
         else:
-            routed = forward_ergo_mega_moe(self, x)
+            routed = forward_ergo_mega_moe(self, x, fb)
         main.wait_stream(side)
         return routed
 
@@ -1781,11 +1793,14 @@ class ErgoMoEFeedForward(nn.Module):
             mode.is_decode_or_idle() or mode.is_target_verify()
         ):
             # The routing front runs beside the shared expert.
-            side = ErgoMegaMoeSideRoute.start(self, x)
+            side = ErgoMegaMoeSideRoute.start(self, x, fb)
         sh, _ = self.shared_down_proj(
             _up_relu2(self.shared_up_proj, x, _UP_RELU2_EARLY_TRIGGER)
         )
-        routed = forward_ergo_mega_moe(self, x) if side is None else side.launch(self)
+        if side is None:
+            routed = forward_ergo_mega_moe(self, x, fb)
+        else:
+            routed = side.launch(self)
         return sh, routed
 
     def compute_router_logits(self, x: torch.Tensor) -> torch.Tensor:

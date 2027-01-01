@@ -765,7 +765,12 @@ class DSparkDraftMixin:
                 envs.SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT.get()
                 and type(self.markov_head) is VanillaMarkov
                 and envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.get()
-                and not getattr(lm_head, "use_attn_tp_group", False)
+                # SGLANG_OPT_ERGO_DP_FAST_PATHS: configure_tp_shard follows a DP
+                # lm_head's attention-TP group.
+                and (
+                    not getattr(lm_head, "use_attn_tp_group", False)
+                    or envs.SGLANG_OPT_ERGO_DP_FAST_PATHS.get()
+                )
                 and int(lm_head.num_embeddings_per_partition)
                 == int(lm_head.shard_indices.org_vocab_end_index)
                 - int(lm_head.shard_indices.org_vocab_start_index)
