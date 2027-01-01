@@ -856,6 +856,11 @@ class Envs:
     # Direct external cache linker: merge queued offloads into shared writes and
     # commit them with one exchange per step (unified_cache/linker_offload.py).
     SGLANG_OPT_LINKER_OFFLOAD = EnvBool(False)
+    # Rank and admit a request by the whole prefix its load-back will expose,
+    # including device-resident FULL rows behind a host-only window.
+    SGLANG_OPT_EXACT_LOAD_BACK_SPAN = EnvBool(False)
+    # Only count such requests and log their queue wait; scheduling is unchanged.
+    SGLANG_LOG_HIDDEN_LOAD_BACK_SPAN = EnvBool(False)
     SGLANG_INIT_NEW_TOKEN_RATIO = EnvFloat(0.7)
     SGLANG_MIN_NEW_TOKEN_RATIO_FACTOR = EnvFloat(0.14)
     SGLANG_NEW_TOKEN_RATIO_DECAY_STEPS = EnvInt(600)

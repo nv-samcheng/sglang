@@ -392,7 +392,11 @@ class SchedulePlanner:
         for r in waiting_queue:
             prefix_ids = r.origin_input_ids + r.output_ids
             self._match_for_ranking(r, prefix_ids)
-            if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
+            if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD and not (
+                envs.SGLANG_OPT_EXACT_LOAD_BACK_SPAN.get()
+                and r.prefix_len + r.hidden_load_back_span
+                > IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD
+            ):
                 threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
                 if is_mm_page_proof_namespace(r.cache_salt):
                     # the temporary tree compares single tokens, so require an

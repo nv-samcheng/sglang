@@ -63,7 +63,7 @@ from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
     StorageExistenceCache,
     default_belief_policy,
 )
-from sglang.srt.mem_cache.capacity import owner_rows_ready
+from sglang.srt.mem_cache.capacity import owner_rows_ready, shares_memory
 from sglang.srt.mem_cache.common import RetractionBackup
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
@@ -5832,6 +5832,37 @@ class UnifiedRadixCache(BasePrefixCache):
         for i, path in zip(shown, infos):
             paths[i] = tuple((info.node_id, info.full_value_len or 0) for info in path)
         return paths
+
+    def hidden_load_back_span(self, req: Req, result: MatchResult) -> int:
+        # host_hit_length sums only host-backed FULL nodes, so under write_back
+        # it leaves out device-resident FULL rows in front of a host-only window.
+        best, anchor = result.best_match_node, result.last_device_node
+        if (
+            best == anchor
+            or not any(result.window_host_hit_lengths.values())
+            or type(self) is not UnifiedRadixCache
+            or self.cache_controller is None
+            or self.buffer_pipeline is not None
+            or self.supports_mamba()
+            or self.tree_core.is_eagle
+            or self.probes_external_store()
+            or (self.linker is not None and self.linker.has_hit(req.rid))
+            or is_virtual_node(best)
+            or is_virtual_node(anchor)
+            or shares_memory(self.token_to_kv_pool_allocator)
+        ):
+            return 0
+        depths = self.__dict__.get("_path_depths")
+        if depths is None or len(depths) > 65536:
+            depths = self._path_depths = {}
+        end = depths.get(best)
+        if end is None:
+            # A node's end offset never changes; splits keep the deeper half's id.
+            path = self.tree_core.collect_path_info([best])[0]
+            for info in path:
+                depths[info.node_id] = info.path_end
+            end = path[-1].path_end if path else 0
+        return max(0, end - result.device_prefix_len - result.host_hit_length)
 
     def root_node_handle(self, extra_key: Optional[str] = None) -> NodeId:
         """The root's NodeId -- URC match results carry NodeIds."""

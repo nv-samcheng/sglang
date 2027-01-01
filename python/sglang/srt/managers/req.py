@@ -318,6 +318,9 @@ class Req(ReqDllmMixin):
     # The scheduler list holding the request; `ReqList` keeps it.
     owner_list: Optional[ReqList] = None
     dllm_config: Optional[DllmConfig] = None
+    # Prefix tokens a load-back exposes beyond host_hit_length
+    # (SGLANG_OPT_EXACT_LOAD_BACK_SPAN); 0 when off.
+    hidden_load_back_span: int = 0
 
     def __init__(
         self,
@@ -1536,6 +1539,7 @@ class Req(ReqDllmMixin):
         self.last_node = None
         self.kv_rotation_base = None
         self.num_matched_prefix_tokens = 0
+        self.hidden_load_back_span = 0
         self.external_hit_end = None
         self.lock = None
         self.swa_branching_seqlen = None
