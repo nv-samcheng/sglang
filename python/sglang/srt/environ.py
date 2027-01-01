@@ -3603,6 +3603,10 @@ class Envs:
     SGLANG_OPT_ERGO_VERIFY_QK_ROPE_KV_MIN_ROWS = EnvInt(0)
     # Tokens per program of that launch (1 best on VR up to ~900 rows, 2 above).
     SGLANG_OPT_ERGO_VERIFY_QK_ROPE_KV_ROWS = EnvInt(1)
+    # TP8 target verification with BF16 sliding-window KV and Triton PDL.
+    SGLANG_OPT_ERGO_SWA_VERIFY_PRELOAD = EnvBool(False)
+    # Group four BF16 cache writes for selected wide SM103 verify graphs.
+    SGLANG_OPT_ERGO_SWA_VERIFY_KV4 = EnvBool(False)
     SGLANG_OPT_ERGO_VR_GEMM_TABLE = EnvBool(False)
     # Ergo-1 TP8 on VR (sm_107), wqkv (and the DSpark draft's qkv, same shape) at 33
     # to SGLANG_OPT_ERGO_VR_QKV_WIDE_SPLITK_MAX_M decode / verify rows: the cluster
@@ -3653,6 +3657,10 @@ class Envs:
     # accumulation, other summation order (BF16-class). See models/ergo.py
     # _GB_WIDE_SPLITK_RANGES. Default off.
     SGLANG_OPT_ERGO_GB_WIDE_ROWS = EnvBool(False)
+    # GB300 TP8 target verify Wqkv, Q8 at 24..64 rows. Group the FP32
+    # split-K mailbox by vector and deepen the 24- and 32-row pipeline.
+    # Requires SGLANG_OPT_ERGO_GB_WIDE_ROWS.
+    SGLANG_OPT_ERGO_GB_QKV_VECTOR_MAILBOX = EnvBool(False)
     SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE = EnvBool(False)
     # With SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE, the QKV GEMM triggers its PDL dependents
     # (the attention) when its main loop ends instead of at its exit. Every such
