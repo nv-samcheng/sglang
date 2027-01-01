@@ -84,6 +84,17 @@ class TestErgoSpVerifyDp(CustomTestCase):
         with patch.object(mm, "_capturing", lambda: False):
             self.assertFalse(self._votes([256, 256]))
 
+    def test_unaligned_buckets(self):
+        # 20 requests x 9 verify rows: 23 rows per rank, 19 on the last.
+        with patch.object(mm, "dp_any_bucket", lambda: True):
+            self.assertTrue(self._votes([180, 180]))
+            self.assertFalse(self._votes([180, 171]))
+            fb = _fb([180, 180], bound=19)
+            with patch.object(mm, "_DP", _topo(rank=15)):
+                plan = mm._dp_plan(180, fb)
+                self.assertEqual((plan.launch_rows, plan.first, plan.live), (23, 161, 19))
+                self.assertIs(dp.live_rows(fb, 180), fb.num_token_non_padded)
+
     def test_without_dp(self):
         fb = _fb(None, attn_tp_sequence_sharded=False)
         with (

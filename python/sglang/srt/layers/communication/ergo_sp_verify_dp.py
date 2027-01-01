@@ -55,7 +55,7 @@ def agrees(fb, n: int) -> bool:
     counts = getattr(fb, "global_num_tokens_cpu", None)
     ok = (
         n > 0
-        and n % topo.attn_tp == 0
+        and (n % topo.attn_tp == 0 or mm.dp_any_bucket())
         and counts is not None
         and len(counts) == topo.num_ranks // topo.attn_tp
         and all(int(c) == n for c in counts)

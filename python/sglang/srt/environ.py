@@ -2402,6 +2402,10 @@ class Envs:
     # SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT (the last two with --enable-dp-lm-head).
     # Same kernels as plain TP of that width. Off, or without attention DP: no change.
     SGLANG_OPT_ERGO_DP_FAST_PATHS = EnvBool(False)
+    # With SGLANG_OPT_ERGO_MEGA_MOE_DP: keep decode graph buckets whose rows do not
+    # divide over attention TP (any verify width but 8, e.g. DSpark depth 8). Each
+    # rank then owns ceil(rows / attn TP) rows. Off: such buckets are dropped.
+    SGLANG_OPT_ERGO_DP_ANY_BUCKET = EnvBool(False)
     # ROCm CustomAllReduceV2 workspace sharing: auto, fabric or posix_fd
     SGLANG_HIP_VMM_HANDLE_TYPE = EnvStr("auto")
     # Default per-direction workspace cap for CustomAllReduceV2; explicit

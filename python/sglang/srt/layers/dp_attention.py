@@ -1706,6 +1706,23 @@ def get_cuda_graph_batch_size_alignment(
     return alignment
 
 
+def ergo_dp_any_bucket() -> bool:
+    """SGLANG_OPT_ERGO_DP_ANY_BUCKET: Ergo MegaMoE under attention DP gathers no
+    rows across groups, so decode buckets need not divide over attention TP."""
+    if not (
+        envs.SGLANG_OPT_ERGO_DP_ANY_BUCKET.get()
+        and envs.SGLANG_OPT_ERGO_MEGA_MOE_DP.get()
+    ):
+        return False
+    from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+
+    return (
+        get_parallel().attn_dp_enabled
+        and get_moe_a2a_backend().is_megamoe()
+        and not require_attn_tp_gather()
+    )
+
+
 def get_cuda_graph_max_batch_size(max_batch_size: int) -> int:
     return ceil_align(max_batch_size, get_cuda_graph_batch_size_alignment())
 

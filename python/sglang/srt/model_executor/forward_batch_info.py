@@ -348,7 +348,20 @@ def _attn_tp_local_shard_bounds(
         return num_tokens_per_dp, 0
     parallel = get_parallel()
     tokens_per_rank = num_tokens_per_dp // parallel.attn_tp_size
+    if num_tokens_per_dp % parallel.attn_tp_size and _ergo_dp_any_bucket():
+        # The slices Ergo MegaMoE routes: ceil(rows / attn TP) each.
+        tokens_per_rank += 1
+        offset = tokens_per_rank * parallel.attn_tp_rank
+        return max(0, min(tokens_per_rank, num_tokens_per_dp - offset)), offset
     return tokens_per_rank, tokens_per_rank * parallel.attn_tp_rank
+
+
+def _ergo_dp_any_bucket() -> bool:
+    if not envs.SGLANG_OPT_ERGO_DP_ANY_BUCKET.get():
+        return False
+    from sglang.srt.layers.dp_attention import ergo_dp_any_bucket
+
+    return ergo_dp_any_bucket()
 
 
 def compute_local_num_token_non_padded(

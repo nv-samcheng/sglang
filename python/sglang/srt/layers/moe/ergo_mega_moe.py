@@ -499,7 +499,7 @@ def _dp_plan(num_tokens: int, forward_batch) -> _DpPlan:
     if (
         device is not None
         and getattr(forward_batch, "attn_tp_sequence_sharded", False)
-        and num_tokens % topo.attn_tp == 0
+        and (num_tokens % topo.attn_tp == 0 or dp_any_bucket())
     ):
         bound = device
     elif isinstance(host, int) and not _capturing():
@@ -508,6 +508,16 @@ def _dp_plan(num_tokens: int, forward_batch) -> _DpPlan:
     if forward_batch is not None:
         forward_batch._ergo_mega_moe_dp_plan = plan
     return plan
+
+
+def dp_any_bucket() -> bool:
+    """Whether the runtime localizes the row bound over ceil slices when the
+    rows do not divide over attention TP (SGLANG_OPT_ERGO_DP_ANY_BUCKET)."""
+    if not envs.SGLANG_OPT_ERGO_DP_ANY_BUCKET.get():
+        return False
+    from sglang.srt.layers.dp_attention import ergo_dp_any_bucket
+
+    return ergo_dp_any_bucket()
 
 
 def _capturing() -> bool:
@@ -977,7 +987,7 @@ def _route_into_buffer(
     logits = module.compute_router_logits(rows)
     if (
         launch_rows is not None
-        and (num_token_non_padded is None or _DP is not None)
+        and (num_token_non_padded is None or (_DP is not None and rows.shape[0] > 0))
         and 1 <= launch_rows <= 8
         and envs.SGLANG_OPT_ERGO_MEGA_MOE_FUSED_GATE.get()
         and _try_fused_gate_dispatch(
