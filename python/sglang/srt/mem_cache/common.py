@@ -304,6 +304,8 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
         # retracted or rebootstrapped request resumes with its decode-computed
         # output KV committed; inserting it would protect slots the finish frees.
         up_to = min(up_to, len(req.origin_input_ids))
+    elif getattr(tree_cache, "kv_retention", None) is not None:
+        up_to = tree_cache.kv_retention.cache_limit(req, up_to)
     if not req.skip_radix_cache_insert:
         tree_cache.checkpoint(req, up_to=up_to)
     # The next extend resumes after this one, published or not.
@@ -481,6 +483,8 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         return
 
     owned_kv_len = req.owned_kv_len()
+    if getattr(tree_cache, "kv_retention", None) is not None:
+        owned_kv_len = tree_cache.kv_retention.cache_limit(req, owned_kv_len)
     checkpoint = checkpoint and not req.skip_radix_cache_insert
     if checkpoint:
         # A tree that takes over component state (mamba) must see the request
@@ -532,6 +536,7 @@ def _release_overallocated_kv_indices(
         spec_algo is None
         and not get_serving().strip_thinking_cache
         and not get_disagg().disaggregation_decode_radix_cache_prompt_only
+        and not getattr(getattr(tree_cache, "kv_retention", None), "prompt_only", False)
     ):
         # A stop landing before the last committed token does the same, via
         # effective_kv_committed_len().
