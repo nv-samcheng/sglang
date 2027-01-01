@@ -58,6 +58,7 @@ from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResu
 from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
     TargetHiddenKvInjector,
 )
+from sglang.srt.speculative.dspark_components import ergo_owner_tail as _tail
 from sglang.srt.speculative.dspark_components.dspark_planner import VerifyWindow
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
@@ -139,6 +140,7 @@ def candidate_request_length_bound(
 
 class TargetVerifyExecutor:
     _rejection_noise = None
+    _owner_tail = None
 
     def __init__(
         self,
@@ -335,6 +337,8 @@ class TargetVerifyExecutor:
         # The verify's rows are TP-replicated; decided (and its gather buffer built) on
         # the main stream, identically on every rank.
         tp_columns = model.commit_proj_tp_columns_ready(hidden)
+        if tp_columns and _tail.ENABLED:
+            tp_columns = bool(_tail.CFG.cols)
         # Only the column split leaves slack beside the accept. Built on the main
         # stream, like the other lazily cached weights.
         kv_project = (
@@ -423,6 +427,7 @@ class TargetVerifyExecutor:
         prefix_lens: torch.Tensor,
         draft_tokens: torch.Tensor,
         simulate_bonus_sampling_info=None,
+        owned_rows: bool = False,
     ) -> BlockAccept:
         """Produce the per-request accept outcome after target verify.
 
@@ -445,19 +450,27 @@ class TargetVerifyExecutor:
             and not sampling_info.facts.any_greedy
             else None
         )
-        correct_len, bonus, cap_trim_lens = accept_draft_tokens(
-            candidates=verify_ids_2d,
-            target_logits=target_logits,
-            draft_block=draft_block,
-            sampling_info=sampling_info,
-            draft_input=draft_input,
-            gamma=self.gamma,
-            verify_num_draft_tokens=self.verify_num_draft_tokens,
-            cutoff_layout=layout,
-            block_verification=self._block_verification,
-            rejection_noise=self._rejection_noise,
-            target_probs_out=accept_target_probs,
-        )
+        simulated_len = self._simulated_num_correct_drafts
+        if owned_rows:
+            # SGLANG_OPT_ERGO_OWNER_TAIL: the owners already applied the simulated length.
+            correct_len, bonus, cap_trim_lens = self._owner_tail.accept(
+                verify_ids_2d, target_logits, draft_block, sampling_info
+            )
+            simulated_len = None
+        else:
+            correct_len, bonus, cap_trim_lens = accept_draft_tokens(
+                candidates=verify_ids_2d,
+                target_logits=target_logits,
+                draft_block=draft_block,
+                sampling_info=sampling_info,
+                draft_input=draft_input,
+                gamma=self.gamma,
+                verify_num_draft_tokens=self.verify_num_draft_tokens,
+                cutoff_layout=layout,
+                block_verification=self._block_verification,
+                rejection_noise=self._rejection_noise,
+                target_probs_out=accept_target_probs,
+            )
         greedy_bonus = (
             simulate_bonus_sampling_info is None and sampling_info.facts.all_greedy
         )
@@ -476,7 +489,7 @@ class TargetVerifyExecutor:
             verify_num_draft_tokens=self.verify_num_draft_tokens,
             tp_sync=self._tp_sync,
             sync_site=sync_site,
-            simulated_num_correct_drafts=self._simulated_num_correct_drafts,
+            simulated_num_correct_drafts=simulated_len,
             target_logits=target_logits,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             simulated_bonus_seed=self._simulated_bonus_seed,

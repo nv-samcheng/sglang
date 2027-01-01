@@ -48,6 +48,7 @@ class DsparkDraftSampler:
     """The eager path's markov block, run as the draft cuda graph's tail."""
 
     verify_ids = None
+    publisher = None  # ergo_owner_tail.DraftRows
     # SGLANG_OPT_ERGO_SIDE_GLUE: side stream of the parameter reads, and whether a
     # fork on it is still open.
     _params_stream = None
@@ -182,6 +183,16 @@ class DsparkDraftSampler:
             )
             assert not capturing
             width = _step_logits_width(self.model, self.sharded_accept)
+            if self.publisher is not None:
+                buf = self.publisher.gather.draft_logits_buffer(
+                    self.max_bs * self.gamma,
+                    width,
+                    self.markov_head.step_logits_dtype(base_logits.dtype),
+                )
+                if buf is None:
+                    raise RuntimeError("Ergo draft exchange buffer unavailable")
+                self.step_logits = buf.view(self.max_bs, self.gamma, width)
+                return self.step_logits
             self.step_logits = torch.empty(
                 (self.max_bs, self.gamma, width),
                 dtype=self.markov_head.step_logits_dtype(base_logits.dtype),
@@ -299,6 +310,11 @@ class DsparkDraftSampler:
             else self._step_logits(base_logits)[:bs],
             greedy_draft=self.greedy_draft,
             sharded_accept=self.sharded_accept,
+            publish_source=(
+                self.publisher.source(base_logits, self.step_logits)
+                if self.publisher is not None
+                else None
+            ),
         )
         self.out[: draft_tokens.numel()].copy_(draft_tokens.reshape(-1))
         return draft_tokens, confidence_features

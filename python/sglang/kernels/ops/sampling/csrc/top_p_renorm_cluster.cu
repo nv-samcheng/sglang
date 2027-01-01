@@ -70,9 +70,11 @@ inline int plan_launch_sm103(int B, int V) {
 
 // probs: [B, V] float32, top_p: [B] float32, renorm_probs: [B, V] float32
 // (uninitialised is fine: every element is written). Launches on the caller's
-// current stream; no host sync.
-void top_p_renorm_cluster(TensorView probs, TensorView top_p,
-                          TensorView renorm_probs) {
+// current stream; no host sync. A distributed caller may process only a
+// contiguous subset of the rows. Choose the same launch configuration (and FP32
+// summation order) as the full batch.
+void top_p_renorm_cluster_planned(TensorView probs, TensorView top_p,
+                                  TensorView renorm_probs, int64_t plan_rows) {
   CHECK_INPUT_AND_TYPE(probs, dl_float32);
   CHECK_INPUT_AND_TYPE(top_p, dl_float32);
   CHECK_INPUT_AND_TYPE(renorm_probs, dl_float32);
@@ -104,14 +106,17 @@ void top_p_renorm_cluster(TensorView probs, TensorView top_p,
   cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor,
                          probs.device().device_id);
   const int B = static_cast<int>(batch_size);
+  TVM_FFI_ICHECK_GE(plan_rows, batch_size);
+  TVM_FFI_ICHECK_LE(plan_rows, INT_MAX / 16);
+  const int plan = static_cast<int>(plan_rows);
   const int V = static_cast<int>(vocab_size);
 #ifdef SGLANG_ERGO_TOP_P_SM103_PLAN
-  const int config = (major == 10 && minor == 7)   ? plan_launch_sm107(B, V)
-                     : (major == 10 && minor == 3) ? plan_launch_sm103(B, V)
-                                                   : topp::plan_launch(B, V);
+  const int config = (major == 10 && minor == 7)   ? plan_launch_sm107(plan, V)
+                     : (major == 10 && minor == 3) ? plan_launch_sm103(plan, V)
+                                                   : topp::plan_launch(plan, V);
 #else
-  const int config = (major == 10 && minor == 7) ? plan_launch_sm107(B, V)
-                                                 : topp::plan_launch(B, V);
+  const int config = (major == 10 && minor == 7) ? plan_launch_sm107(plan, V)
+                                                 : topp::plan_launch(plan, V);
 #endif
   const float *in = static_cast<const float *>(probs.data_ptr());
   const float *p = static_cast<const float *>(top_p.data_ptr());
@@ -123,9 +128,9 @@ void top_p_renorm_cluster(TensorView probs, TensorView top_p,
        uintptr_t(15)) == 0;
   cudaError_t status;
 #ifdef SGLANG_ERGO_TOP_P_SM103_RADIX
-  if (major == 10 && minor == 3 && B >= 1 && B <= 320 && V == 262144 &&
+  if (major == 10 && minor == 3 && B >= 1 && plan <= 320 && V == 262144 &&
       aligned) {
-    status = sglang::sampling::sm103_radix::launch(in, p, out, B, stream);
+    status = sglang::sampling::sm103_radix::launch(in, p, out, B, plan, stream);
   } else
 #endif
   {
@@ -143,4 +148,11 @@ void top_p_renorm_cluster(TensorView probs, TensorView top_p,
       << cudaGetErrorString(status);
 }
 
+void top_p_renorm_cluster(TensorView probs, TensorView top_p,
+                          TensorView renorm_probs) {
+  top_p_renorm_cluster_planned(probs, top_p, renorm_probs, probs.size(0));
+}
+
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(top_p_renorm_cluster, top_p_renorm_cluster);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(top_p_renorm_cluster_planned,
+                              top_p_renorm_cluster_planned);

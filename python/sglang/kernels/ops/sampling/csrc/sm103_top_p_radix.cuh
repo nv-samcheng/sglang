@@ -655,13 +655,15 @@ inline cudaError_t launch_rows(const float *probs, const float *top_p,
 
 // For this fixed vocabulary FlashInfer 0.7.7 chooses configs 1/3/7/8.
 // Match its cluster size, unroll and logical thread assignment in each case.
+// B is local. The unsplit row count selects the summation order, even if
+// this rank owns a single request. Launch only B clusters.
 inline cudaError_t launch(const float *probs, const float *top_p, float *out,
-                          int B, cudaStream_t stream) {
-  if (B <= 9)
+                          int B, int plan_rows, cudaStream_t stream) {
+  if (plan_rows <= 9)
     return launch_rows<16, 4, 2>(probs, top_p, out, B, stream);
-  if (B <= 20)
+  if (plan_rows <= 20)
     return launch_rows<16, 8, 1>(probs, top_p, out, B, stream);
-  if (B <= 40)
+  if (plan_rows <= 40)
     return launch_rows<8, 16, 1>(probs, top_p, out, B, stream);
   return launch_rows<8, 8, 1>(probs, top_p, out, B, stream);
 }
