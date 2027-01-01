@@ -81,6 +81,30 @@ def _jit_module_wide() -> Module:
 
 
 @cache_once
+def _jit_module_wide_stream() -> Module:
+    if torch.cuda.get_device_capability() != (10, 3):
+        raise ValueError("Ergo PE wide requires SM103")
+    return load_jit(
+        "ergo_persistent_experts_fast_raw_pdl_sm103_mega_scale_prune_fc2_wide_stream",
+        cuda_files=["moe/ergo_persistent_experts_wide_stream.cuh"],
+        cuda_wrappers=[
+            (
+                "run_local_raw",
+                "ErgoPersistentExpertsFastRawPdlWideStream::run_local_raw",
+            )
+        ],
+        extra_cuda_cflags=[
+            "-DERGO_PE_LOCAL=1",
+            "-DERGO_PE_PDL=1",
+            "-DERGO_PE_RAW_TAIL=1",
+            "-DERGO_PE_SM103=1",
+            "-DERGO_PE_PRUNE_FC2=1",
+        ],
+        cuda_arch_policy="specific",
+    )
+
+
+@cache_once
 def _jit_module_local(pdl: int = 0, raw: bool = False, t16: bool = False) -> Module:
     # SGLANG_OPT_ERGO_PE_PUSH_BOUNDARY: the build without the exchange (ERGO_PE_LOCAL, own names); pdl as in
     # _jit_module_fast; raw (SGLANG_OPT_ERGO_PE_RAW_TAIL): its ERGO_PE_RAW_TAIL build (own names, run_local_raw only)
@@ -293,9 +317,11 @@ def ergo_persistent_experts_local_raw(
     ):
         raise ValueError("Persistent expert row count does not match its raw workspace")
     if width == 32:
-        if pdl != 1 or windows != 2 or l2_ahead != 2:
+        # The streamed build's workspace carries the X tails: h + [64][64][1 KiB], hsf + [64][4 KiB], h_flag + [64][64].
+        stream = w["h_flag"].numel() == 64 * 32 + 64 * 64
+        if pdl != 1 or windows != 2 or (l2_ahead & ~(3 << 20) if stream else l2_ahead) != 2:
             raise ValueError("Ergo PE wide requires raw PDL, W2 and L2 lookahead 2")
-        mod = _jit_module_wide()
+        mod = _jit_module_wide_stream() if stream else _jit_module_wide()
     else:
         mod = _jit_module_local(pdl, raw=True, t16=width == 16)
     mod.run_local_raw(

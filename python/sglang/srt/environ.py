@@ -3287,6 +3287,9 @@ class Envs:
     # claude-13: every 9..32-row target verification takes the wide (T32) kernel and its push boundary,
     # including 9..16 rows (faster than the T16 build at equal slots). Needs PE_T16 and PE_T32_DEPTH set.
     SGLANG_OPT_ERGO_PE_WIDE_ALL = EnvBool(False)
+    # The wide kernel streams each unit's X slice through a 5-stage ring instead of a resident
+    # 128 KiB X/h area (bit-exact with the stock wide kernel). Needs PE_T32_DEPTH.
+    SGLANG_OPT_ERGO_PE_WIDE_STREAM = EnvBool(False)
 
     # ===================================================================
     # MiniMax M3

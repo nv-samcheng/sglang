@@ -341,6 +341,9 @@ class ErgoPersistentExpertsRuntime:
             }
             logger.info("Persistent experts enabled 16-row raw workspace for TP8 Mega")
         self.workspace32 = None
+        self.wide_stream = envs.SGLANG_OPT_ERGO_PE_WIDE_STREAM.get()
+        if self.wide_stream and not envs.SGLANG_OPT_ERGO_PE_T32_DEPTH.get():
+            raise ValueError("Ergo PE wide streaming requires SGLANG_OPT_ERGO_PE_T32_DEPTH")
         if envs.SGLANG_OPT_ERGO_PE_T32_DEPTH.get():
             if self.workspace16 is None or self.fast_flags != ((1 << 20) | 2):
                 raise ValueError(
@@ -349,14 +352,16 @@ class ErgoPersistentExpertsRuntime:
             # Separate epoch and completion flags for this physical layout.
             # Every slot packs up to eight expert rows. Y, SSQ and metadata
             # retain the global 32-token stride, including when M=24.
+            # SGLANG_OPT_ERGO_PE_WIDE_STREAM: X images, scales and chunk epochs follow h, hsf, h_flag.
+            xh, xs, xf = (64 * 64 * 1024, 64 * 4096, 64 * 64) if self.wide_stream else (0, 0, 0)
             self.workspace32 = {
                 "part": torch.empty(
                     2 * 128 * 4 * 128 * 8, dtype=torch.float32, device=dev
                 ),
                 "part_flag": torch.zeros(2 * 128 * 4, **i32),
-                "h": torch.empty(64 * 32 * 1024, dtype=torch.uint8, device=dev),
-                "hsf": torch.zeros(64 * 2048, dtype=torch.uint8, device=dev),
-                "h_flag": torch.zeros(64 * 32, **i32),
+                "h": torch.zeros(64 * 32 * 1024 + xh, dtype=torch.uint8, device=dev),
+                "hsf": torch.zeros(64 * 2048 + xs, dtype=torch.uint8, device=dev),
+                "h_flag": torch.zeros(64 * 32 + xf, **i32),
                 "y": torch.empty(64 * 32 * _HIDDEN, dtype=torch.bfloat16, device=dev),
                 "ssq": torch.empty(64 * 32 * 64, dtype=torch.float32, device=dev),
                 "y_flag": torch.zeros(64 * 64, **i32),
@@ -508,6 +513,13 @@ def forward_ergo_persistent_experts_partial(
     return out
 
 
+def _raw_l2_flags(rt, w, rows: int) -> int:
+    if rows <= 8:
+        return rt.fast_flags
+    flags = rt.fast_flags & ~(3 << 20)
+    return flags | (1 << 20) if w is rt.workspace32 and rt.wide_stream else flags
+
+
 def forward_ergo_persistent_experts_raw(
     *,
     weights: ErgoPersistentExpertsWeights,
@@ -552,9 +564,9 @@ def forward_ergo_persistent_experts_raw(
         windows=weights.windows,
         routed_scaling_factor=routed_scaling_factor,
         eps=eps,
-        # Both larger layouts issue one MMA unit at a time so the producer can
-        # refill the other stage. Preserve the configured T8 group and lookahead.
-        l2_ahead=rt.fast_flags & ~(3 << 20) if x.shape[0] > 8 else rt.fast_flags,
+        # T16 and the resident wide kernel issue one MMA unit at a time so the producer can refill the other stage;
+        # the streamed wide kernel issues two (group 2, measured best). T8 keeps its configured group and lookahead.
+        l2_ahead=_raw_l2_flags(rt, w, x.shape[0]),
         pdl=rt.pdl,
     )
     return {
