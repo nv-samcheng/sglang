@@ -290,6 +290,7 @@ class DsparkDraftSampler:
             specialize=acceptance_estimator is None,
         )
         self.publisher = None
+        self.draft_rows = None
         self._draft_strategy = bound_strategy.strategy
         self.step_logits = bound_strategy.step_logits
         self._markov_walker = markov_walker
@@ -491,9 +492,13 @@ class DsparkDraftSampler:
             greedy_draft=self.greedy_draft,
             sharded_accept=self.sharded_accept,
             publish_source=(
-                self.publisher.source(base_logits, self.step_logits)
-                if self.publisher is not None
-                else None
+                self.draft_rows.capture(base_logits, self.step_logits)
+                if self.draft_rows is not None
+                else (
+                    self.publisher.source(base_logits, self.step_logits)
+                    if self.publisher is not None
+                    else None
+                )
             ),
         )
         self.out[: draft_tokens.numel()].copy_(draft_tokens.reshape(-1))

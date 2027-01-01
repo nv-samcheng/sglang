@@ -1453,6 +1453,58 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 create_chunked_prefix_cache_kv_indices,
             )
 
+    def _snapshot_ergo_bcg_writes(self, batch, static):
+        """Refresh both slot arrays before the shared read fence, once per pass."""
+        from sglang.srt.environ import envs
+
+        minimum = envs.SGLANG_OPT_ERGO_BCG_QK_MIN_TOKENS.get()
+        if minimum <= 0 or not self._is_breakable_backend:
+            return
+        width = static.out_cache_loc.shape[0]
+        if not minimum <= width <= 6144:
+            return
+        backend = self.model_runner.attn_backend
+        full = batch.out_cache_loc
+        swa = getattr(backend.forward_metadata, "swa_out_cache_loc", None)
+        live = batch.global_num_token_non_padded_cpu
+        if (
+            self.num_dp_ranks != 1
+            or self._is_full_backend
+            or self._dcp_extend_active
+            or self.enable_cp_bcg_capture
+            or self.use_captured_attn_metadata
+            or self.model_runner.attn_tp_sequence_sharded(width)
+            or type(live) is not int
+            or not 0 < live <= width
+            or swa is None
+        ):
+            raise RuntimeError(
+                "Expected one unsharded batch with SWA and live token count"
+            )
+        for ids in (full, swa):
+            if (
+                ids.dtype not in (torch.int64, torch.int32)
+                or ids.ndim != 1
+                or ids.shape[0] < live
+                or ids.device != full.device
+            ):
+                raise RuntimeError("Ergo cache slots absent or truncated")
+        # Keep one storage object across captures and replays. A valid write
+        # never targets the sink (slot zero in each allocator space).
+        slots = getattr(self, "_ergo_bcg_slots", None)
+        if slots is None:
+            slots = self._ergo_bcg_slots = full.new_zeros((2, 6145), dtype=torch.int64)
+        # Both maps must be snapshotted while the metadata still owns them.
+        # Do not use slot zero as a token bound: an active SWA token can
+        # have no KV destination and must still produce its query.
+        slots[0, :live].copy_(full[:live])
+        slots[1, :live].copy_(swa[:live])
+        if live < width:
+            slots[:, live:width].zero_()
+        # The final cell carries the replay-time bound for padded RoPE reads.
+        slots[0, 6144:].fill_(live)
+        static.ergo_bcg_slots = slots
+
     def _init_forward_metadata_for_capture(
         self, forward_batch: ForwardBatch, shape_key: ShapeKey
     ) -> None:
@@ -1468,6 +1520,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         ):
             if not self.use_captured_attn_metadata:
                 attn_backend.init_forward_metadata(forward_batch)
+                self._snapshot_ergo_bcg_writes(forward_batch, forward_batch)
                 return
             metadata = (
                 attn_backend.init_forward_metadata_for_breakable_cuda_graph_capture(
@@ -1545,6 +1598,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             if body is not None and metadata is not None:
                 body.refill_prefill_graph(metadata, forward_batch)
 
+        self._snapshot_ergo_bcg_writes(forward_batch, static_forward_batch)
         return attn_backend.resolve_prefill_shared_read_ends(
             forward_batch, build_snapshot=build_snapshot
         )

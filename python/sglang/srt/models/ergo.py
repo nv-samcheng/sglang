@@ -5,6 +5,8 @@ import copy
 import functools
 import logging
 import re
+from contextlib import nullcontext
+from dataclasses import replace
 from typing import Iterable
 
 import torch
@@ -76,7 +78,11 @@ from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.model_executor.cuda_graph_config import Backend
-from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.forward_context import (
+    forward_context,
+    get_attn_backend,
+    get_forward_context,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
@@ -346,6 +352,51 @@ def _ar_norm_row_bytes(layers, hidden_size: int) -> int:
     return 2 * hidden_size
 
 
+_LIVE_ROWS = envs.SGLANG_OPT_ERGO_MEGA_MOE_LIVE_ROWS.get()
+
+
+def _replicated_mega_moe_context(fb, n, sp):
+    """Bind TopK to this rank's live prefix once per captured Ergo forward.
+
+    With attention TP gather disabled, the graph slot counts *global* rows.
+    Both regular and side-stream MegaMoE route contiguous ceil(n/TP) slices.
+    Preserve every launch width and leave other consumers of the slot alone.
+    Sequence-parallel extends handle their own bound in SeqShard.
+    """
+    if not _LIVE_ROWS or sp is not None:
+        return nullcontext()
+    verify = fb.forward_mode == ForwardMode.TARGET_VERIFY
+    if verify:
+        # All TP8 DS7 buckets through B8 are exact in the standard grid.
+        if not (_LIVE_ROWS & 1) or n <= 64 or not get_is_capture_mode():
+            return nullcontext()
+    elif not (
+        _LIVE_ROWS & 2
+        and fb.forward_mode == ForwardMode.EXTEND
+        and is_in_breakable_cuda_graph()
+    ):
+        return nullcontext()
+    parallel = get_parallel()
+    if not (
+        get_moe_a2a_backend().is_megamoe()
+        and parallel.disable_attn_tp_gather
+        and parallel.attn_dp_size == parallel.attn_cp_size == 1
+        and parallel.attn_tp_size == parallel.moe_ep_size == 8
+        and parallel.attn_tp_rank == parallel.moe_ep_rank
+        and not fb.attn_tp_sequence_sharded
+        and fb.num_token_non_padded is not None
+    ):
+        return nullcontext()
+    rows = -(-n // parallel.moe_ep_size)
+    # Chunked routing would need to subtract a different offset per launch.
+    if rows > envs.SGLANG_OPT_ERGO_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get():
+        return nullcontext()
+    first = rows * parallel.moe_ep_rank
+    local = (fb.num_token_non_padded - first).clamp_(min=0, max=rows)
+    ctx = replace(get_forward_context(), moe_num_token_non_padded=lambda: local)
+    return forward_context(ctx)
+
+
 class ErgoModel(nn.Module):
     def __init__(self, c: ErgoConfig, qcfg=None, prefix: str = "") -> None:
         super().__init__()
@@ -431,12 +482,13 @@ class ErgoModel(nn.Module):
             self._shared_split_comm(forward_batch, n) if sp is None else None
         )
         aux = []
-        for lid, layer in enumerate(self.layers):
-            res, hidden = layer(
-                res, hidden, next_norms[lid], positions, forward_batch, sp, **ar
-            )
-            if lid in self.aux_capture_layer_ids:
-                aux.append(res.to(self.compute_dtype))
+        with _replicated_mega_moe_context(forward_batch, n, sp):
+            for lid, layer in enumerate(self.layers):
+                res, hidden = layer(
+                    res, hidden, next_norms[lid], positions, forward_batch, sp, **ar
+                )
+                if lid in self.aux_capture_layer_ids:
+                    aux.append(res.to(self.compute_dtype))
         if sp is not None:
             # Every token's outputs: the LM head and the draft read all of them.
             hidden, packed = sp.gather_outputs(hidden, aux)
@@ -770,6 +822,7 @@ _FUSE_QK_NORM_ROPE_KV = envs.SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV.get()
 # SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV=5: EXTEND passes on trtllm_mha, the same norm +
 # RoPE + K/V store as one token-major launch (fused_qk_rope_kv_rows, ROWS tokens a
 # program); FP8 or BF16 K/V per the layer's pool. Bit-identical.
+_BCG_QK_MIN_TOKENS = envs.SGLANG_OPT_ERGO_BCG_QK_MIN_TOKENS.get()
 _PREFILL_QK_ROPE_KV = envs.SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV.get()
 if _PREFILL_QK_ROPE_KV not in (0, 5):
     raise ValueError(
@@ -869,6 +922,29 @@ class ErgoAttention(nn.Module):
                 return self.wo(out, skip_all_reduce=skip_all_reduce)[0]
         qkv = self._project_qkv(hidden_states, sp)
         qs, kvs = self.wqkv.q_proj_shard_size, self.wqkv.kv_proj_shard_size
+        if (
+            _BCG_QK_MIN_TOKENS > 0
+            and is_in_breakable_cuda_graph()
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and _BCG_QK_MIN_TOKENS <= qkv.shape[0] <= 6144
+        ):
+            slots = getattr(forward_batch, "ergo_bcg_slots", None)
+            # Below the SP threshold the ordinary local projection has
+            # the same full-bucket TP8 output as the gathered projection.
+            if slots is None or qs != 1024 or kvs != 128:
+                raise RuntimeError("Expected TP8 Ergo graph and stable write slots")
+            slot_row = int(get_attn_backend()._is_window_layer(self.attn))
+            q = self._prefill_norm_rope_store_kv(
+                qkv,
+                positions,
+                forward_batch,
+                graph_slots=slots[slot_row, : qkv.shape[0]],
+                live_tokens=slots[0, 6144:],
+            )
+            if q is None:
+                raise RuntimeError("Unsupported Ergo BCG fused QK store target")
+            out = self.attn(q, None, None, forward_batch, save_kv_cache=False)
+            return self._project_out(out, sp, skip_all_reduce)
         if (
             _PREFILL_QK_ROPE_KV
             and forward_batch.forward_mode == ForwardMode.EXTEND
@@ -1033,7 +1109,9 @@ class ErgoAttention(nn.Module):
             cos_sin_cache=rope.cos_sin_cache if rope is not None else None,
         )
 
-    def _prefill_norm_rope_store_kv(self, qkv, positions, forward_batch):
+    def _prefill_norm_rope_store_kv(
+        self, qkv, positions, forward_batch, *, graph_slots=None, live_tokens=None
+    ):
         """`_norm_rope_store_kv` for an EXTEND pass, as one token-major launch
         (SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV): bf16 Q with K/V already in the cache,
         or None when the backend would not take its fused store path."""
@@ -1068,12 +1146,15 @@ class ErgoAttention(nn.Module):
             head_dim=self.head_dim,
             k_cache=target.k_cache,
             v_cache=target.v_cache,
-            cache_loc=target.cache_loc.contiguous(),
+            cache_loc=(
+                target.cache_loc.contiguous() if graph_slots is None else graph_slots
+            ),
             k_scale=target.k_scale,
             v_scale=target.v_scale,
             positions=positions if rope is not None else None,
             cos_sin_cache=rope.cos_sin_cache if rope is not None else None,
             rows=_PREFILL_QK_ROPE_KV_ROWS,
+            live_tokens=live_tokens,
         )
 
     def _qkv_norm_rope_store_kv(self, hidden_states, positions, forward_batch):

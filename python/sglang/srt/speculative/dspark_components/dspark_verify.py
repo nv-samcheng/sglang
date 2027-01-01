@@ -478,7 +478,9 @@ class TargetVerifyExecutor:
                 self.verify_num_draft_tokens * self._tp_top_p_min
             )
 
-    def resolve_verify_rows(self, verify, output, bs, info, sim_info):
+    def resolve_verify_rows(
+        self, verify, output, bs, info, sim_info, draft_rows=None
+    ):
         """Materialize deferred columns on all ranks or on request owners.
 
         The graph may have padded the batch past the threshold. Select by real
@@ -549,6 +551,8 @@ class TargetVerifyExecutor:
             dst_stride_bytes=logits.shape[1] * 4,
             dst_col_bytes=group.rank_in_group * x.shape[1] * 4,
         )
+        if draft_rows is not None:
+            draft_rows.push(bs)
         table.handle.barrier(channel=0)
         output.next_token_logits = logits
         return True

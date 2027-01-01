@@ -195,6 +195,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     """Non-last PP stages run only the target; draft state belongs to the last stage."""
 
     _draft_publisher = None
+    _draft_rows = None
     _sampling_accept_graph = None
     _rejection_noise = None
     _sim_draw_ahead = False
@@ -935,6 +936,16 @@ class DSparkWorkerV2(BaseSpecWorker):
                         )
                         if owner:
                             self._draft_publisher.bind_owners(minimum, blocks)
+                if (
+                    envs.SGLANG_OPT_DSPARK_TP_TOP_P.get()
+                    and get_parallel().tp_size == 8
+                    and not get_parallel().attn_dp_enabled
+                    and get_parallel().pp_size == 1
+                    and target_model_type(self.target_worker) == "ergo"
+                ):
+                    from .dspark_draft_rows import bind_draft_rows
+
+                    self._draft_rows = bind_draft_rows(self)
                 self._proposer.attach_draft_sampler(self._draft_sampler)
             deferred_draft_kv = self._deferred_draft_kv
             if deferred_draft_kv is not None:
@@ -1481,10 +1492,22 @@ class DSparkWorkerV2(BaseSpecWorker):
         # run_compact scatters its rows back to (bs * chain_len), so the rows
         # line up with the verify ids on both verify paths.
         distributed_rows = False
+        draft_rows = None
+        if self._draft_rows is not None and proposal.folded:
+            draft_rows = self._draft_rows.for_replay(
+                bs, self.draft_model_runner.decode_cuda_graph_runner
+            )
         if envs.SGLANG_OPT_DSPARK_TP_TOP_P.get():
             distributed_rows = self._verify_executor.resolve_verify_rows(
-                verify, logits_output, bs, sampling_info, simulate_bonus_sampling_info
+                verify,
+                logits_output,
+                bs,
+                sampling_info,
+                simulate_bonus_sampling_info,
+                draft_rows=draft_rows,
             )
+        if draft_rows is not None:
+            draft_block = draft_rows.result(bs, draft_block, distributed_rows)
         if draft_owner is not None:
             draft_owner.resolve(distributed_rows)
         target_logits, info = verify.adjust(

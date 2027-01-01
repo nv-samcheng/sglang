@@ -63,12 +63,14 @@ def _norm_rope_tile(a, w, cos, sin, rms, LEAD: tl.constexpr, APPLY_ROPE: tl.cons
 
 
 @triton.jit(
+    debug=True,
     do_not_specialize=[
         "qkv_row_stride",
         "num_tokens",
         "k_cache_row_stride",
         "v_cache_row_stride",
-    ]
+        "cache_rows",
+    ],
 )
 def _qk_rope_kv_tok_kernel(
     q_out_ptr,
@@ -80,12 +82,14 @@ def _qk_rope_kv_tok_kernel(
     cos_sin_ptr,
     positions_ptr,
     cache_loc_ptr,
+    live_tokens_ptr,
     k_scale_ptr,
     v_scale_ptr,
     qkv_row_stride,
     num_tokens,
     k_cache_row_stride,
     v_cache_row_stride,
+    cache_rows,
     eps: tl.constexpr,
     QH: tl.constexpr,
     TOK: tl.constexpr,
@@ -93,6 +97,7 @@ def _qk_rope_kv_tok_kernel(
     USE_PDL: tl.constexpr = False,
     PDL_EARLY_TRIGGER: tl.constexpr = False,
     STORE_FP8_KV: tl.constexpr = True,
+    MASK_SINK: tl.constexpr = False,
 ):
     """TOK tokens per program, token-major (q [TOK*QH, 128], k / v [TOK, 128]);
     contiguous loads, no per-element index division; the per-row kernel's sum tree
@@ -104,6 +109,10 @@ def _qk_rope_kv_tok_kernel(
     D: tl.constexpr = 128
     t = tl.program_id(axis=0).to(tl.int64) * TOK + tl.arange(0, TOK).to(tl.int64)
     tm = t < num_tokens
+    if MASK_SINK:
+        end = tl.load(live_tokens_ptr)
+        tl.device_assert((end > 0) & (end <= num_tokens), "invalid Ergo BCG length")
+        tm = tm & (t < end)
     d = tl.arange(0, D)
     hq = tl.arange(0, QH)
     row = qkv_ptr + t * qkv_row_stride
@@ -143,6 +152,11 @@ def _qk_rope_kv_tok_kernel(
     q_st = tl.reshape(q.to(tl.bfloat16), [TOK, QH, D])
     tl.store(q_out_ptr + (t * (QH * D))[:, None, None] + q_off, q_st, mask=qm)
     km = tm[:, None]
+    if MASK_SINK:
+        valid = (loc >= 0) & (loc < cache_rows)
+        tl.device_assert(valid, "invalid Ergo BCG write slot")
+        km = (tm & valid & (loc != 0))[:, None]
+        loc = tl.where(valid, loc, 0)
     k_dst = k_cache_ptr + (loc * k_cache_row_stride)[:, None] + d[None, :]
     v_dst = v_cache_ptr + (loc * v_cache_row_stride)[:, None] + d[None, :]
     if STORE_FP8_KV:
@@ -173,6 +187,7 @@ def fused_qk_rope_kv_rows(
     positions=None,
     cos_sin_cache=None,
     rows: int = 2,
+    live_tokens: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """`fused_qk_rmsnorm_rope_kv_from_qkv` (same arguments and outputs: bf16 Q; K/V in
     the cache's dtype, FP8 E4M3 scaled or BF16 unscaled) with `rows` tokens per program.
@@ -207,6 +222,10 @@ def fused_qk_rope_kv_rows(
         assert positions.dtype in (torch.int32, torch.int64)
         assert positions.stride(0) == 1
     num_tokens = qkv.shape[0]
+    if live_tokens is not None:
+        assert live_tokens.dtype == torch.int64 and live_tokens.shape == (1,)
+        assert live_tokens.device == cache_loc.device == qkv.device
+        assert cache_loc.dtype == torch.int64 and k_cache.shape == v_cache.shape
     assert cache_loc.shape == (num_tokens,) and cache_loc.stride(0) == 1
     q_out = torch.empty((num_tokens, q_size), dtype=torch.bfloat16, device=qkv.device)
     if num_tokens == 0:
@@ -221,17 +240,20 @@ def fused_qk_rope_kv_rows(
         cos_sin_cache,
         positions,
         cache_loc,
+        live_tokens,
         k_scale,
         v_scale,
         qkv.stride(0),
         num_tokens,
         k_cache.stride(0),
         v_cache.stride(0),
+        min(k_cache.shape[0], v_cache.shape[0]),
         eps=eps,
         QH=num_q_heads,
         TOK=rows,
         APPLY_ROPE=apply_rope,
         STORE_FP8_KV=store_fp8_kv,
+        MASK_SINK=live_tokens is not None,
         num_warps=4,
         **_pdl_kwargs(),
     )

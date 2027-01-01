@@ -747,6 +747,8 @@ class Envs:
     SGLANG_DSPARK_TP_TOP_P_MIN_BS = EnvInt(12)
     SGLANG_OPT_DSPARK_TP_TOP_P_GRAPH = EnvBool(False)
     SGLANG_OPT_DSPARK_TP_TOP_P_LOCAL = EnvBool(False)
+    # Deliver BF16 draft rows with the target only on eligible TP8 DS7 calls.
+    SGLANG_OPT_ERGO_DRAFT_OWNER_ROWS = EnvBool(False)
     SGLANG_OPT_DSPARK_TP_TOP_P_REUSE = EnvBool(False)
     SGLANG_DSPARK_ENABLE_MULTI_STREAM = EnvBool(True)
     SGLANG_DSPARK_CONFIDENCE_RELAY_LAG_STEPS = EnvInt(2)
@@ -2118,6 +2120,9 @@ class Envs:
     SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM = EnvBool(False)
     # Fuse the Ergo top-8 gate with MegaMoE input quantization on GB300.
     SGLANG_OPT_ERGO_MEGA_MOE_FUSED_GATE = EnvBool(False)
+    # Suppress routes for graph padding in replicated Ergo MegaMoE. Bit 1
+    # enables target verify, bit 2 breakable prefill. SP already has a bound.
+    SGLANG_OPT_ERGO_MEGA_MOE_LIVE_ROWS = EnvInt(0)
 
     # ===================================================================
     # Top-k kernels
@@ -3506,6 +3511,9 @@ class Envs:
     # only build ported): tiles of tokens with the replaced kernels' sum tree written
     # out, bit-identical on VR and ~3x the three-launch chain at 16K tokens; 0 off.
     SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV = EnvInt(0)
+    # TP8 Ergo breakable prefill graphs: lowest captured token count for
+    # replay-masked global and sliding-window stores. Zero disables fusion.
+    SGLANG_OPT_ERGO_BCG_QK_MIN_TOKENS = EnvInt(0)
     # Tokens per program of that launch (2 is best on VR).
     SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV_ROWS = EnvInt(2)
     # Decode / target verify (Ergo, SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV): the q/k norm +
