@@ -254,7 +254,7 @@ class ErgoGlobalAttnKernel:
         kv_heads: int = 1,
         multi: bool = True,
         merge_rows: bool = False,
-        fast_schedule: bool = False,
+        fast_schedule: int = 0,
     ):
         self.max_qt = MAX_QT
         assert num_ctas >= 1 and 1 <= q_tokens <= self.max_qt and kv_heads in (1, 2)
@@ -274,8 +274,19 @@ class ErgoGlobalAttnKernel:
         self.qzero = self.softmax_warps < SOFTMAX_WARPS
         # V5: merge with one warp per (row, item) when there are many items (few partials each).
         self.merge_rows = merge_rows
-        self.small_verify = fast_schedule and not merge_rows
-        self.large_verify = fast_schedule and merge_rows
+        # Schedule IDs are compile cache keys, independent of environment bits.
+        # 0 is stock. ID 1 runs bounded scans or the full-grid single merge.
+        # ID 2 specializes B1/B2, ID 3 uses at most four lanes for Q7 B3/B4.
+        self.single_verify = fast_schedule != 0 and not multi
+        self.small_verify = fast_schedule != 0 and multi and not merge_rows
+        self.large_verify = fast_schedule != 0 and merge_rows
+        self.pair_verify = fast_schedule == 2 and multi
+        self.four_verify = fast_schedule == 3
+        self.scan_steps = 2 if self.four_verify else 5
+        self.scan_last = (1 << self.scan_steps) - 1
+        self.reuse_pages = self.pair_verify or self.four_verify or self.large_verify
+        self.evict_first = fast_schedule in (2, 3) or self.large_verify
+        self.columns = 4 if fast_schedule == 4 else 2
         self.fp8_stages = FP8_STAGES
 
     @cute.jit
@@ -371,101 +382,150 @@ class ErgoGlobalAttnKernel:
         warp = cute.arch.warp_idx()
         lane = cute.arch.lane_idx()
         alloc = cutlass.memory.SmemAllocator()
-        # bqv V2 schedule: per work item its first flat tile and tile count, then this CTA's
-        # segments (work items in order) and the warp totals of the scans.
-        # (None for a single work item: no schedule.)
-        sc_pre = sc_tiles = sc_seg = sc_warp = sc_g0 = None
-        if const_expr(self.multi):
-            # The two halves of the large fast path touch lanes 0..63 only.
-            # Keep all original scratch for other variants and for fallback.
-            sched_size = 64 if const_expr(self.large_verify) else MAX_ITEMS
-            sc_pre = alloc.allocate_tensor(
-                Int32, cute.make_layout(sched_size), byte_alignment=16
+        if const_expr(self.pair_verify):
+            # Only two weighted intervals. Keep the same tile assignment as the
+            # scan, storing each intersection in registers, including empty ones.
+            len0 = seq_lens[0]
+            len1 = seq_lens[1]
+            t0 = (len0 + TILE - 1) // TILE
+            t1 = (len1 + TILE - 1) // TILE
+            p0 = cutlass.select_(t0 > Int32(0), Int32(SEG_OVH), Int32(0))
+            p1 = p0 + t0 + cutlass.select_(t1 > Int32(0), Int32(SEG_OVH), Int32(0))
+            total = p1 + t1
+            base_t = total // Int32(self.num_ctas)
+            rem_t = total % Int32(self.num_ctas)
+            lo = cta_idx * base_t + cutlass.min(cta_idx, rem_t)
+            hi = lo + base_t + cutlass.select_(cta_idx < rem_t, Int32(1), Int32(0))
+            a0 = cutlass.max(lo, p0) - p0
+            a1 = cutlass.max(lo, p1) - p1
+            e0 = cutlass.min(hi, p0 + t0) - p0
+            e1 = cutlass.min(hi, total) - p1
+            h0 = cutlass.max(e0 - a0, Int32(0))
+            h1 = cutlass.max(e1 - a1, Int32(0))
+            ctiles = h0 + h1
+            if ctiles == Int32(0):
+                nvvm.exit()
+            nseg = cutlass.select_(
+                (h0 > Int32(0)) & (h1 > Int32(0)), Int32(2), Int32(1)
             )
-            sc_tiles = alloc.allocate_tensor(
-                Int32, cute.make_layout(sched_size), byte_alignment=16
-            )
-            sc_seg = alloc.allocate_tensor(
-                Int32, cute.make_layout(sched_size), byte_alignment=16
-            )
-            if const_expr(not self.large_verify):
-                sc_warp = alloc.allocate_tensor(
-                    Int32, cute.make_layout(WARPS), byte_alignment=16
+            sched = (a0, a1, e0, e1, len0, len1, h0, ctiles)
+        else:
+            # bqv V2 schedule: per work item its first flat tile and tile count, then this CTA's
+            # segments (work items in order) and the warp totals of the scans.
+            # (None for a single work item: no schedule.)
+            sc_pre = sc_tiles = sc_seg = sc_warp = sc_g0 = None
+            if const_expr(self.multi):
+                # Both bounded paths write entries only for their active lanes.
+                sched_size = (
+                    self.columns * 32 if const_expr(self.large_verify) else MAX_ITEMS
                 )
-            sc_g0 = alloc.allocate_tensor(
-                Int32, cute.make_layout(sched_size), byte_alignment=16
-            )
-        total = Int32(0)
-        nseg = Int32(1)
-        if const_expr(self.multi):
-            # Before the PDL wait: seq_lens is stable at launch (see vs_verify_attn).
-            items = seq_lens.shape[0] * self.kvh
-            if const_expr(self.large_verify):
-                t0, t1, p0, p1, total = self._prefix64(seq_lens, lane)
-            else:
-                sl = Int32(0)
-                item = lane if const_expr(self.small_verify) else thread_idx
-                if item < items:
-                    sl = seq_lens[item // self.kvh]
-                tiles = (sl + TILE - 1) // TILE
-                # bqv V5: each item also weighs SEG_OVH tiles ahead of its first one (a segment's
-                # fixed cost), so a CTA holding many short items gets fewer tiles.
-                vt = tiles + cutlass.select_(tiles > Int32(0), Int32(SEG_OVH), Int32(0))
-                inc, total = self._block_scan(vt, sc_warp, warp, lane)
-                if const_expr(self.small_verify):
-                    if thread_idx < items:
+                if const_expr(self.four_verify):
+                    sched_size = 4
+                sc_pre = alloc.allocate_tensor(
+                    Int32, cute.make_layout(sched_size), byte_alignment=16
+                )
+                sc_tiles = alloc.allocate_tensor(
+                    Int32, cute.make_layout(sched_size), byte_alignment=16
+                )
+                sc_seg = alloc.allocate_tensor(
+                    Int32, cute.make_layout(sched_size), byte_alignment=16
+                )
+                if const_expr(not self.large_verify):
+                    sc_warp = alloc.allocate_tensor(
+                        Int32, cute.make_layout(WARPS), byte_alignment=16
+                    )
+                sc_g0 = alloc.allocate_tensor(
+                    Int32, cute.make_layout(sched_size), byte_alignment=16
+                )
+            total = Int32(0)
+            nseg = Int32(1)
+            if const_expr(self.multi):
+                # Before the PDL wait: seq_lens is stable at launch (see vs_verify_attn).
+                items = seq_lens.shape[0] * self.kvh
+                if const_expr(self.large_verify):
+                    counts, ends, total = self._prefix(seq_lens, lane)
+                else:
+                    sl = Int32(0)
+                    item = lane if const_expr(self.small_verify) else thread_idx
+                    if item < items:
+                        sl = seq_lens[item // self.kvh]
+                    tiles = (sl + TILE - 1) // TILE
+                    # bqv V5: each item also weighs SEG_OVH tiles ahead of its first one (a segment's
+                    # fixed cost), so a CTA holding many short items gets fewer tiles.
+                    vt = tiles + cutlass.select_(
+                        tiles > Int32(0), Int32(SEG_OVH), Int32(0)
+                    )
+                    inc, total = self._block_scan(vt, sc_warp, warp, lane)
+                    if const_expr(self.small_verify):
+                        if thread_idx < items:
+                            sc_pre[thread_idx] = inc - tiles
+                            sc_tiles[thread_idx] = tiles
+                    else:
                         sc_pre[thread_idx] = inc - tiles
                         sc_tiles[thread_idx] = tiles
-                else:
-                    sc_pre[thread_idx] = inc - tiles
-                    sc_tiles[thread_idx] = tiles
-        else:
-            total = (seq_lens[0] + TILE - 1) // TILE
-        # CTA c takes flat tiles [lo, hi): the first rem CTAs one more than base.
-        base_t = total // Int32(self.num_ctas)
-        rem_t = total % Int32(self.num_ctas)
-        lo = cta_idx * base_t + cutlass.min(cta_idx, rem_t)
-        hi = lo + base_t + cutlass.select_(cta_idx < rem_t, Int32(1), Int32(0))
-        # A CTA without tiles exits (an exiting CTA counts as a PDL trigger); uniform per CTA.
-        if lo >= hi:
-            nvvm.exit()
-        ctiles = hi - lo
-        if const_expr(self.multi):
-            if const_expr(self.large_verify):
-                w0, h0 = self._segment64(t0, p0, lo, hi)
-                w1, h1 = self._segment64(t1, p1, lo, hi)
-                r0, r1, packed = self._scan64(w0, w1, lane)
-                nseg = packed & Int32(0xFFFF)
-                ctiles = packed >> Int32(16)
-                if warp == Int32(0):
-                    sc_pre[lane] = p0 - t0
-                    sc_tiles[lane] = t0
-                    sc_pre[lane + 32] = p1 - t1
-                    sc_tiles[lane + 32] = t1
-                    if w0 != Int32(0):
-                        sc_seg[(r0 & Int32(0xFFFF)) - 1] = lane
-                        sc_g0[(r0 & Int32(0xFFFF)) - 1] = (r0 >> Int32(16)) - h0
-                    if w1 != Int32(0):
-                        sc_seg[(r1 & Int32(0xFFFF)) - 1] = lane + Int32(32)
-                        sc_g0[(r1 & Int32(0xFFFF)) - 1] = (r1 >> Int32(16)) - h1
             else:
-                pre = inc - tiles
-                mine = (tiles > Int32(0)) & (pre < hi) & (pre + tiles > lo)
-                # Segment rank (low 16 bits) and the CTA's tiles before it (high bits) in one scan.
-                here = cutlass.min(hi, pre + tiles) - cutlass.max(lo, pre)
-                sel = cutlass.select_(mine, Int32(1) | (here << Int32(16)), Int32(0))
-                rank, packed = self._block_scan(sel, sc_warp, warp, lane)
-                nseg = packed & Int32(0xFFFF)
-                ctiles = packed >> Int32(16)
-                if const_expr(self.small_verify):
-                    mine = mine & (thread_idx < items)
-                if mine:
-                    sc_seg[(rank & Int32(0xFFFF)) - 1] = thread_idx
-                    sc_g0[(rank & Int32(0xFFFF)) - 1] = (rank >> Int32(16)) - here
-            # Only item overhead in range (uniform per CTA).
-            if nseg == Int32(0):
+                total = (seq_lens[0] + TILE - 1) // TILE
+            # CTA c takes flat tiles [lo, hi): the first rem CTAs one more than base.
+            base_t = total // Int32(self.num_ctas)
+            rem_t = total % Int32(self.num_ctas)
+            lo = cta_idx * base_t + cutlass.min(cta_idx, rem_t)
+            hi = lo + base_t + cutlass.select_(cta_idx < rem_t, Int32(1), Int32(0))
+            # A CTA without tiles exits (an exiting CTA counts as a PDL trigger); uniform per CTA.
+            if lo >= hi:
                 nvvm.exit()
-        sched = (sc_pre, sc_tiles, sc_seg, lo, hi, total, sc_g0, ctiles)
+            ctiles = hi - lo
+            if const_expr(self.multi):
+                if const_expr(self.large_verify):
+                    spans = []
+                    packed_sizes = []
+                    for j in cutlass.range_constexpr(self.columns):
+                        marker, span = self._segment_window(counts[j], ends[j], lo, hi)
+                        spans.append(span)
+                        packed_sizes.append(marker)
+                    ranks, packed = self._column_scan(packed_sizes, lane)
+                    nseg = packed & Int32(0xFFFF)
+                    ctiles = packed >> Int32(16)
+                    if warp == Int32(0):
+                        if const_expr(self.columns == 2):
+                            for j in cutlass.range_constexpr(self.columns):
+                                idx = lane + Int32(32 * j)
+                                sc_pre[idx] = ends[j] - counts[j]
+                                sc_tiles[idx] = counts[j]
+                        for j in cutlass.range_constexpr(self.columns):
+                            seg_item = lane + Int32(32 * j)
+                            if const_expr(self.columns == 4):
+                                sc_pre[seg_item] = ends[j] - counts[j]
+                                sc_tiles[seg_item] = counts[j]
+                            if packed_sizes[j] != Int32(0):
+                                slot = (ranks[j] & Int32(0xFFFF)) - 1
+                                # The two expression orders preserve the measured ptxas schedules.
+                                if const_expr(self.columns == 4):
+                                    offset = (ranks[j] >> Int32(16)) - spans[j]
+                                    sc_seg[slot] = seg_item
+                                    sc_g0[slot] = offset
+                                else:
+                                    sc_seg[slot] = seg_item
+                                    sc_g0[slot] = (ranks[j] >> Int32(16)) - spans[j]
+                else:
+                    pre = inc - tiles
+                    mine = (tiles > Int32(0)) & (pre < hi) & (pre + tiles > lo)
+                    # Segment rank (low 16 bits) and the CTA's tiles before it (high bits) in one scan.
+                    here = cutlass.min(hi, pre + tiles) - cutlass.max(lo, pre)
+                    sel = cutlass.select_(
+                        mine, Int32(1) | (here << Int32(16)), Int32(0)
+                    )
+                    rank, packed = self._block_scan(sel, sc_warp, warp, lane)
+                    nseg = packed & Int32(0xFFFF)
+                    ctiles = packed >> Int32(16)
+                    if const_expr(self.small_verify):
+                        mine = mine & (thread_idx < items)
+                    if mine:
+                        sc_seg[(rank & Int32(0xFFFF)) - 1] = thread_idx
+                        sc_g0[(rank & Int32(0xFFFF)) - 1] = (rank >> Int32(16)) - here
+                # Only item overhead in range (uniform per CTA).
+                if nseg == Int32(0):
+                    nvvm.exit()
+            sched = (sc_pre, sc_tiles, sc_seg, lo, hi, total, sc_g0, ctiles)
 
         # FP8 ring [tile, K | V, stage] and BF16 K [tile, stage], all SW128.
         tile_elems = TILE * HEAD_DIM
@@ -611,9 +671,9 @@ class ErgoGlobalAttnKernel:
         else:
             cute.arch.setmaxregister_increase(REG_SOFTMAX)
             cute.arch.griddepcontrol_wait()
-            # Large fast-path merges reconstruct their bounds from stable lengths.
-            # Other variants retain the original table writes after the PDL wait.
-            if const_expr(self.multi and not self.large_verify):  # noqa: SIM102
+            # All paths that reuse page IDs also reconstruct merge bounds
+            # from stable lengths. Keep the original table on other paths.
+            if const_expr(self.multi and not self.reuse_pages):  # noqa: SIM102
                 if thread_idx == Int32(0):
                     meta = self._meta(workspace)
                     for sg in range(nseg):
@@ -653,35 +713,69 @@ class ErgoGlobalAttnKernel:
         cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit
-    def _prefix64(self, seq_lens, lane):
-        """Compute the original weighted prefix for at most 64 items per warp."""
+    def _prefix(self, seq_lens, lane):
+        """Scan weighted lengths, one 32-request column per lane register."""
         items = seq_lens.shape[0] * self.kvh
-        low = Int32(0)
-        high = Int32(0)
-        if lane < items:
-            low = seq_lens[lane // self.kvh]
-        if lane + Int32(32) < items:
-            high = seq_lens[(lane + Int32(32)) // self.kvh]
-        # One warp computes both halves of the schedule independently.
-        t0 = (low + TILE - 1) // TILE
-        t1 = (high + TILE - 1) // TILE
-        v0 = t0 + cutlass.select_(t0 > Int32(0), Int32(SEG_OVH), Int32(0))
-        v1 = t1 + cutlass.select_(t1 > Int32(0), Int32(SEG_OVH), Int32(0))
-        p0, p1, total = self._scan64(v0, v1, lane)
-        return t0, t1, p0, p1, total
+        lengths = []
+        counts = []
+        weights = []
+        for j in cutlass.range_constexpr(self.columns):
+            item = lane + Int32(32 * j)
+            n = Int32(0)
+            if item < items:
+                n = seq_lens[item // self.kvh]
+            lengths.append(n)
+            if const_expr(self.columns == 4):
+                tiles = (n + TILE - 1) // TILE
+                counts.append(tiles)
+                weights.append(
+                    tiles + cutlass.select_(tiles > Int32(0), Int32(SEG_OVH), Int32(0))
+                )
+        if const_expr(self.columns == 2):
+            for j in cutlass.range_constexpr(self.columns):
+                counts.append((lengths[j] + TILE - 1) // TILE)
+            for j in cutlass.range_constexpr(self.columns):
+                tiles = counts[j]
+                weights.append(
+                    tiles + cutlass.select_(tiles > Int32(0), Int32(SEG_OVH), Int32(0))
+                )
+        ends, total = self._column_scan(weights, lane)
+        return counts, ends, total
 
     @cute.jit
-    def _scan64(self, l, h, lane):
+    def _column_scan(self, inputs, lane):
+        values = list(inputs)
         for k in cutlass.range_constexpr(5):
-            vl = cute.arch.shuffle_sync_up(l, 1 << k)
-            vh = cute.arch.shuffle_sync_up(h, 1 << k)
-            l += cutlass.select_(lane >= Int32(1 << k), vl, Int32(0))
-            h += cutlass.select_(lane >= Int32(1 << k), vh, Int32(0))
-        h += cute.arch.shuffle_sync(l, 31)
-        return l, h, cute.arch.shuffle_sync(h, 31)
+            shifted = []
+            for j in cutlass.range_constexpr(self.columns):
+                shifted.append(cute.arch.shuffle_sync_up(values[j], 1 << k))
+            for j in cutlass.range_constexpr(self.columns):
+                values[j] += cutlass.select_(
+                    lane >= Int32(1 << k), shifted[j], Int32(0)
+                )
+        if const_expr(self.columns == 2):
+            values[1] += cute.arch.shuffle_sync(values[0], 31)
+            total = cute.arch.shuffle_sync(values[1], 31)
+        else:
+            totals = []
+            for j in cutlass.range_constexpr(self.columns):
+                totals.append(cute.arch.shuffle_sync(values[j], 31))
+            total = totals[0]
+            for j in cutlass.range_constexpr(1, self.columns):
+                values[j] += total
+                total += totals[j]
+        return values, total
 
     @cute.jit
-    def _segment64(self, tiles, inc, lo, hi):
+    def _column_value(self, values, req):
+        v = values[self.columns - 1]
+        for i in cutlass.range_constexpr(self.columns - 1):
+            j = self.columns - 2 - i
+            v = cutlass.select_(req < Int32(32 * (j + 1)), values[j], v)
+        return cute.arch.shuffle_sync(v, req & 31)
+
+    @cute.jit
+    def _segment_window(self, tiles, inc, lo, hi):
         pre = inc - tiles
         mine = (tiles > Int32(0)) & (pre < hi) & (inc > lo)
         here = cutlass.min(hi, inc) - cutlass.max(lo, pre)
@@ -691,11 +785,11 @@ class ErgoGlobalAttnKernel:
     def _block_scan(self, x, warp_tot, warp, lane):
         """Inclusive prefix and total over a warp or the full CTA."""
         inc = x
-        for k in cutlass.range_constexpr(5):
+        for k in cutlass.range_constexpr(self.scan_steps):
             v = cute.arch.shuffle_sync_up(inc, 1 << k)
             inc += cutlass.select_(lane >= Int32(1 << k), v, Int32(0))
         if const_expr(self.small_verify):
-            return inc, cute.arch.shuffle_sync(inc, 31)
+            return inc, cute.arch.shuffle_sync(inc, self.scan_last)
         if lane == Int32(31):
             warp_tot[warp] = inc
         cute.arch.barrier()
@@ -723,6 +817,16 @@ class ErgoGlobalAttnKernel:
     def _seg(self, sched, sg, seq_lens):
         """Segment sg of this CTA: (work item, its first and end tile here, seq_len, CTA-local index of
         its first tile)."""
+        if const_expr(self.pair_verify):
+            a0, a1, e0, e1, len0, len1, h0, _ = sched
+            left = (sg == Int32(0)) & (h0 > Int32(0))
+            w = cutlass.select_(left, Int32(0), Int32(1))
+            a = cutlass.select_(left, a0, a1)
+            e = cutlass.select_(left, e0, e1)
+            sl = cutlass.select_(left, len0, len1)
+            g0 = cutlass.select_(left, Int32(0), h0)
+            return w, a, e, sl, g0
+
         sc_pre, sc_tiles, sc_seg, lo, hi, total, sc_g0, _ = sched
         w = Int32(0)
         p = Int32(0)
@@ -763,13 +867,9 @@ class ErgoGlobalAttnKernel:
         first_slot = Int32(0)
         n = Int32(0)
         if const_expr(self.large_verify):
-            t0, t1, p0, p1, total = self._prefix64(seq_lens, lane)
-            end = cute.arch.shuffle_sync(
-                cutlass.select_(req < Int32(32), p0, p1), req & 31
-            )
-            num = cute.arch.shuffle_sync(
-                cutlass.select_(req < Int32(32), t0, t1), req & 31
-            )
+            counts, ends, total = self._prefix(seq_lens, lane)
+            end = self._column_value(ends, req)
+            num = self._column_value(counts, req)
             base_t = total // Int32(self.num_ctas)
             rem_t = total % Int32(self.num_ctas)
             c0 = self._cta_of(end - num, base_t, rem_t)
@@ -862,27 +962,63 @@ class ErgoGlobalAttnKernel:
         # 0.4-0.9 us faster per layer than triggering after the wait or at the end.
         cute.arch.griddepcontrol_launch_dependents()
         if const_expr(self.small_verify):
-            # seq_lens is stable before launch even under PDL, as in main_kernel.
-            items = seq_lens.shape[0] * self.kvh
-            sl = Int32(0)
-            if lane < items:
-                sl = seq_lens[lane // self.kvh]
-            tile_l = (sl + TILE - 1) // TILE
-            vt = tile_l + cutlass.select_(tile_l > Int32(0), Int32(SEG_OVH), Int32(0))
-            inc = vt
-            for k in cutlass.range_constexpr(5):
-                v = cute.arch.shuffle_sync_up(inc, 1 << k)
-                inc += cutlass.select_(lane >= Int32(1 << k), v, Int32(0))
-            total = cute.arch.shuffle_sync(inc, 31)
-            pre = cute.arch.shuffle_sync(inc - tile_l, req)
-            tiles = cute.arch.shuffle_sync(tile_l, req)
+            # For Q7 the original lane scan has lower merge latency at B2.
+            if const_expr(self.pair_verify and self.q_tokens == 8):
+                len0 = seq_lens[0]
+                len1 = seq_lens[1]
+                t0 = (len0 + TILE - 1) // TILE
+                t1 = (len1 + TILE - 1) // TILE
+                p0 = cutlass.select_(t0 > Int32(0), Int32(SEG_OVH), Int32(0))
+                p1 = p0 + t0 + cutlass.select_(t1 > Int32(0), Int32(SEG_OVH), Int32(0))
+                total = p1 + t1
+                pre = cutlass.select_(req == Int32(0), p0, p1)
+                tiles = cutlass.select_(req == Int32(0), t0, t1)
+            else:
+                # seq_lens is stable before launch even under PDL, as in main_kernel.
+                items = seq_lens.shape[0] * self.kvh
+                sl = Int32(0)
+                if lane < items:
+                    sl = seq_lens[lane // self.kvh]
+                tile_l = (sl + TILE - 1) // TILE
+                vt = tile_l + cutlass.select_(
+                    tile_l > Int32(0), Int32(SEG_OVH), Int32(0)
+                )
+                inc = vt
+                for k in cutlass.range_constexpr(self.scan_steps):
+                    v = cute.arch.shuffle_sync_up(inc, 1 << k)
+                    inc += cutlass.select_(lane >= Int32(1 << k), v, Int32(0))
+                total = cute.arch.shuffle_sync(inc, self.scan_last)
+                pre = cute.arch.shuffle_sync(inc - tile_l, req)
+                tiles = cute.arch.shuffle_sync(tile_l, req)
             base_t = total // Int32(self.num_ctas)
             rem_t = total % Int32(self.num_ctas)
-            start = self._cta_of(pre, base_t, rem_t)
-            finish = self._cta_of(cutlass.max(pre + tiles - 1, Int32(0)), base_t, rem_t)
+            if const_expr(self.four_verify):
+                # The two endpoint divisions are independent. Each lane computes
+                # one endpoint and broadcasts the result for the full warp.
+                x = cutlass.select_(
+                    lane == Int32(0), pre, cutlass.max(pre + tiles - 1, Int32(0))
+                )
+                big = rem_t * (base_t + Int32(1))
+                delta = cutlass.select_(x < big, Int32(0), big)
+                width = cutlass.select_(
+                    x < big, base_t + Int32(1), cutlass.max(base_t, Int32(1))
+                )
+                offset = cutlass.select_(x < big, Int32(0), rem_t)
+                endpoint = (x - delta) // width + offset
+                start = cute.arch.shuffle_sync(endpoint, 0)
+                finish = cute.arch.shuffle_sync(endpoint, 1)
+            else:
+                start = self._cta_of(pre, base_t, rem_t)
+                finish = self._cta_of(
+                    cutlass.max(pre + tiles - 1, Int32(0)), base_t, rem_t
+                )
             n = cutlass.select_(tiles > Int32(0), finish - start + 1, Int32(0))
             first_slot = start + req
             cute.arch.griddepcontrol_wait()
+        elif const_expr(self.single_verify):
+            # seq_lens is stable at launch. The partials still require a PDL wait.
+            first_slot = Int32(0)
+            n = cutlass.min(Int32(self.num_ctas), (seq_lens[0] + TILE - 1) // TILE)
         else:
             cute.arch.griddepcontrol_wait()
             # bqv V2: item req's segments are CTAs first_cta .. first_cta + n - 1, in slots CTA + req.
@@ -910,7 +1046,29 @@ class ErgoGlobalAttnKernel:
         first_slot = cutlass.select_(n > Int32(0), first_slot, Int32(0))
         last = first_slot + cutlass.max(n - 1, Int32(0))
         args = (warp, lane, n, rows, first_slot, last, lses, vbuf)
-        if const_expr(self.small_verify):
+        if const_expr(self.single_verify):
+            # With one item, slot i is exactly CTA i. At least 152 tiles
+            # means all CTAs contributed. Specialize the bounds and keep
+            # the same last-slot replication for the eight masked positions.
+            if n == Int32(self.num_ctas):
+                cute.arch.griddepcontrol_wait()
+                for k in cutlass.range_constexpr(per_warp):
+                    self._load_partial(
+                        k,
+                        warp,
+                        lane,
+                        Int32(self.num_ctas),
+                        rows,
+                        Int32(0),
+                        Int32(self.num_ctas - 1),
+                        lses,
+                        vbuf,
+                    )
+            else:
+                cute.arch.griddepcontrol_wait()
+                for k in cutlass.range_constexpr(per_warp):
+                    self._load_partial(k, *args)
+        elif const_expr(self.small_verify):
             # All 16 warps clamp k >= 4 to the very same last slot if n <= 64.
             # Keep k=4 and copy its loaded bits, including signed zeros. The
             # unused LSEs retain NEG_BIG. No changes to the reduction tree.
@@ -1027,7 +1185,7 @@ class ErgoGlobalAttnKernel:
                 if waited == Int32(0) and (tile + 1) * TILE > new_from:
                     cute.arch.griddepcontrol_wait()
                     waited = Int32(1)
-                    if const_expr(not self.large_verify):
+                    if const_expr(not self.reuse_pages):
                         cur = self._pages(block_table, seq_lens, sched, sg, kc, lane)
                         nxt = self._pages(
                             block_table, seq_lens, sched, sg, kc + 1, lane
@@ -1054,7 +1212,7 @@ class ErgoGlobalAttnKernel:
                         head,
                         p0,
                         mbar.toint(),
-                        evict_first=self.large_verify,
+                        evict_first=self.evict_first,
                     )
                     tma_load_4d(
                         dst + PAGE * HEAD_DIM,
@@ -1064,7 +1222,7 @@ class ErgoGlobalAttnKernel:
                         head,
                         p1,
                         mbar.toint(),
-                        evict_first=self.large_verify,
+                        evict_first=self.evict_first,
                     )
 
     # --- K dequant warps: FP8 SW128 ring -> BF16 SW128 SMEM -------------------
@@ -1695,9 +1853,9 @@ def _compile(
     num_ctas: int,
     device: int,
     merge_rows: bool,
-    fast_schedule: bool = False,
+    fast_schedule: int = 0,
 ):
-    """One variant per (q_tokens, KV heads, more than one work item): the request count is a
+    """One variant per query width, KV heads, schedule and merge family. The request count is a
     runtime value (bqv V2 in-kernel schedule); one work item compiles without the schedule scan."""
     assert_not_capturing("bqv vs verify attention")
     width = HEADS * kv_heads * HEAD_DIM
@@ -1711,7 +1869,13 @@ def _compile(
     ld_red = torch.cuda.get_device_capability(device) >= (10, 3)
     return cute.compile(
         ErgoGlobalAttnKernel(
-            num_ctas, q_tokens, ld_red, kv_heads, multi, merge_rows, fast_schedule
+            num_ctas,
+            q_tokens,
+            ld_red,
+            kv_heads,
+            multi,
+            merge_rows,
+            fast_schedule,
         ),
         rows,
         cache_bytes,
@@ -1736,38 +1900,63 @@ def _merge_rows(items: int) -> bool:
     return items > 1 and items >= MERGE_ROWS_MIN_ITEMS
 
 
-def _fast_schedule(mode, cc, num_ctas, q_tokens, kv_heads, items):
-    """Bound the single- and two-warp-width scans at dispatch, including eager calls."""
+def _fast_schedule(mode, cc, num_ctas, q_tokens, kv_heads, items, wide=False):
+    """Bound each scan and register specialization before looking up a kernel."""
     if (
         cc != (10, 3)
         or num_ctas != 152
-        or q_tokens != 8
+        or q_tokens not in (7, 8)
         or kv_heads != 1
         or MERGE_ROWS_MIN_ITEMS != 16
         or MERGE_WARPS != 16
-        or not 2 <= items <= 64
+        or not 1 <= items <= (128 if wide else 64)
+        or mode not in range(32)
     ):
-        return False
-    return mode in (1, 3) if items < MERGE_ROWS_MIN_ITEMS else mode in (2, 3)
+        return 0
+    if q_tokens == 7:
+        if not (mode & 16) or items > 4:
+            return 0
+        return 2 if items <= 2 else 3
+    if items > 64:
+        return 4 if mode & 2 else 0
+    if items <= 2 and mode & 8:
+        return 2
+    if items == 1:
+        return int(bool(mode & 4))
+    return int(bool(mode & (1 if items < MERGE_ROWS_MIN_ITEMS else 2)))
 
 
 def _dispatch(q_tokens, kv_heads, items, num_ctas, device, *, warm=False):
     from sglang.srt.environ import envs
 
     mode = envs.SGLANG_OPT_BQV_SCHEDULE_V2.get()
-    fast = bool(mode) and _fast_schedule(
-        mode,
-        torch.cuda.get_device_capability(device),
-        num_ctas,
-        q_tokens,
-        kv_heads,
-        items,
-    )
+    fast = 0
+    wide = False
+    if mode:
+        wide = bool(mode & 2) and envs.SGLANG_OPT_BQV_SEGMENT.get() == 2
+        fast = _fast_schedule(
+            mode,
+            torch.cuda.get_device_capability(device),
+            num_ctas,
+            q_tokens,
+            kv_heads,
+            items,
+            wide,
+        )
     args = (q_tokens, kv_heads, items > 1, num_ctas, device, _merge_rows(items))
-    # B16 represents the entire large-batch family during precompile. Warm the
-    # fallback too so a later B65+ graph cannot miss its compilation cache.
-    if warm and _merge_rows(items) and fast:
-        _compile(*args, False)
+    # One local KV head precompiles B1, B2 and B16. Warm all graph
+    # signatures sharing those input shapes, including the stock fallback.
+    if warm and fast and _merge_rows(items):
+        _compile(*args, 0)
+        if wide:
+            _compile(*args, 1)
+            _compile(*args, 4)
+    if warm and items == 2 and fast == 2:
+        if q_tokens == 7:
+            _compile(*args, 3)
+            _compile(*args, 0)
+        else:
+            _compile(*args, int(bool(mode & 1)))
     return _compile(*args, fast)
 
 
