@@ -2472,6 +2472,15 @@ def _load_checkpoint_weight(mod: nn.Module, leaf: str, weight: torch.Tensor) -> 
         param.data.copy_(weight)
 
 
+if (
+    envs.SGLANG_OPT_ERGO_SP_OWNER_WO.get()
+    or envs.SGLANG_OPT_ERGO_SP_OWNER_DOWN.get()
+):
+    from sglang.srt.layers.communication import ergo_sp_owner as _spo
+
+    _spo.install(__import__("sys").modules[__name__])
+
+
 def _load_experts(mod, leaf_name: str, experts: torch.Tensor, first_id: int):
     ex = mod.experts
     qm, param = ex.quant_method, _expert_stack_params(mod)[leaf_name]

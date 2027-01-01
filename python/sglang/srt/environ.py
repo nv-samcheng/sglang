@@ -3641,6 +3641,11 @@ class Envs:
     # 18 GiB per rank on Ergo-64L. A full-K Wo changes rounding relative to
     # combining eight BF16 partials. Zero retains the original sharded path.
     SGLANG_ERGO_SP_ATTN_PEER_MIN_TOKENS = EnvInt(0)
+    # Bit-preserving owner-side row-parallel projections in TP8 MegaMoE
+    # sequence-parallel extends of 2048-16384 tokens on GB300
+    # (layers/communication/ergo_sp_owner.py). Each holds ~8 GiB per GPU.
+    SGLANG_OPT_ERGO_SP_OWNER_WO = EnvBool(False)
+    SGLANG_OPT_ERGO_SP_OWNER_DOWN = EnvBool(False)
     # Which MegaMoE implementation `--moe-a2a-backend megamoe` runs for Ergo: only
     # "deepgemm" (DeepGEMM's MegaMoE via layers/moe/ergo_mega_moe.py), the default;
     # any other value is a startup error.
