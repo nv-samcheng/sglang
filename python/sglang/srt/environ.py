@@ -3277,6 +3277,8 @@ class Envs:
     # Coalesce FC2 transfers and overlap X quantization with routing at M <= 8.
     # Requires the SM103 PE8 raw PDL producer with FC2 pruning, W2, G2 and L2 ahead 2.
     SGLANG_OPT_ERGO_PE8_COALESCED = EnvBool(False)
+    # Pipeline two-row quantization and use warp-local W2 placement in coalesced PE8.
+    SGLANG_OPT_ERGO_PE8_STABLE = EnvBool(False)
     # Additional 9..16-row specialization of the TP8 hybrid raw kernel.
     SGLANG_OPT_ERGO_PE_T16 = EnvBool(False)
     # Opt in to TP8/EP8 physical T32 on selected DSpark target verification

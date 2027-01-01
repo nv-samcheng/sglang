@@ -90,6 +90,7 @@ def _jit_module_local(pdl: int = 0, raw: bool = False, t16: bool = False) -> Mod
     arch, arch_flags = _arch_build()
     mega = False
     coalesced = raw and not t16 and envs.SGLANG_OPT_ERGO_PE8_COALESCED.get()
+    stable = coalesced and envs.SGLANG_OPT_ERGO_PE8_STABLE.get()
     sm103_raw_pdl = raw and pdl == 1 and arch == "_sm103"
     if sm103_raw_pdl:
         mega = envs.SGLANG_OPT_ERGO_PE8_MEGA.get()
@@ -119,12 +120,17 @@ def _jit_module_local(pdl: int = 0, raw: bool = False, t16: bool = False) -> Mod
             )
         arch += "_coalesced"
         arch_flags.append("-DERGO_PE_COALESCED=1")
+    header = "moe/ergo_persistent_experts.cuh"
+    if stable:
+        arch += "_stable"
+        arch_flags.append("-DERGO_PE8_STABLE=1")
+        header = "moe/ergo_persistent_experts_stable.cuh"
     suffix = "PdlMega16" if t16 else "PdlMega" if mega else "Pdl" if pdl else ""
     if coalesced:
-        suffix += "Coalesced"
+        suffix += "CoalescedStable" if stable else "Coalesced"
     return load_jit(
         "ergo_persistent_experts_fast_" + kind + ("_pdl" if pdl else "") + arch,
-        cuda_files=["moe/ergo_persistent_experts.cuh"],
+        cuda_files=[header],
         cuda_wrappers=[
             (
                 fn,
