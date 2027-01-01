@@ -63,7 +63,6 @@ def _norm_rope_tile(a, w, cos, sin, rms, LEAD: tl.constexpr, APPLY_ROPE: tl.cons
 
 
 @triton.jit(
-    debug=True,
     do_not_specialize=[
         "qkv_row_stride",
         "num_tokens",
