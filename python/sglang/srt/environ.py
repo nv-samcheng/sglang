@@ -1830,6 +1830,10 @@ class Envs:
     # BF16 Q x BF16-widened K, P E4M3 x V E4M3 (tcgen05 kind::f8f6f4), FP32 accumulation
     # and split partials, Q never converted. Any call it does not cover runs as before.
     SGLANG_OPT_BQV_VERIFY = EnvBool(False)
+    # Opt-in SM103 (152 SMs) global verification scheduling, Q8 and one local
+    # KV head. 1 enables B2-15, 2 enables B16-64, 3 enables both ranges.
+    # B16-64 includes page-index reuse and an evict-first L2 hint for streaming KV.
+    SGLANG_OPT_BQV_SCHEDULE_V2 = EnvInt(0)
     # SM120 FlashMLA decode backend: "flashinfer" (default), "triton", or "torch".
     SGLANG_SM120_FLASHMLA_BACKEND = EnvStr("flashinfer")
     # Store DeepSeek-V4 SWA KV directly in FlashInfer's 64-token SM120 page
