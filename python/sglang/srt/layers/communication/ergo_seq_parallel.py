@@ -370,11 +370,10 @@ class SeqShard:
         `out` is None and the result goes to `reduce_scatter`. The all-reduce-EP
         routed partial sums take this path, not an NCCL ring reduce-scatter
         (BF16 accumulation per hop)."""
-        if (
-            self.multimem is not None
-            and dtype == torch.bfloat16
-            and not is_in_breakable_cuda_graph()
-        ):
+        # A SeqShard exists inside a breakable graph only under
+        # SGLANG_OPT_ERGO_SP_PREFILL_GRAPH, where the captured pass keeps the
+        # eager pass's multimem reduction.
+        if self.multimem is not None and dtype == torch.bfloat16:
             partial = self.multimem.partial_rows(self.padded_tokens)
             result = compute(partial[: self.num_tokens])
             if result.data_ptr() != partial.data_ptr():
