@@ -967,6 +967,9 @@ class Envs:
     SGLANG_DISAGG_PREFILL_POLL_TRANSFERS_WHILE_WAITING = EnvBool(False)
     # Opt-in: drain HiCache L3 events while a prefill forward result is pending.
     SGLANG_DISAGG_PREFILL_POLL_HICACHE_WHILE_WAITING = EnvBool(False)
+    # Overlap PD prefill loop: take input and plan the next step only when about
+    # this many milliseconds of the in-flight forward remain. 0 plans at once.
+    SGLANG_OPT_DISAGG_PREFILL_LATE_INTAKE_MS = EnvInt(0)
     # Override NVML Confidential Computing autodetection. None = autodetect.
     SGLANG_FORCE_CONFIDENTIAL_COMPUTE = EnvBool(None)
 
@@ -1022,6 +1025,11 @@ class Envs:
     # forward ends; only the last stage, which samples the first token, sends the aux.
     # Set to 0 to disable; layouts outside the verified set keep the regular path.
     SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND = EnvBool(True)
+    # Overlap PD prefill loop (Mooncake, one pipeline stage): before launching a
+    # step of at least this many tokens, queue the last KV send of each request
+    # the in-flight step finishes. The transfer worker starts it, with the first
+    # token, when that step ends. 0 keeps the send behind the next launch.
+    SGLANG_OPT_DISAGG_PREFILL_FENCED_SEND = EnvInt(0)
     SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS = EnvInt(16384)
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)
@@ -1819,6 +1827,10 @@ class Envs:
     # looping over the row (identical values; at batch 1 and 100K+ contexts the
     # serial loop of dependent gathers costs tens of us per graph replay).
     SGLANG_OPT_TRTLLM_MHA_META_PAGE_PARALLEL = EnvBool(False)
+    # Grouped BF16-Q / FP8-KV context attention (trtllm_mha): take each group's
+    # query offsets from the host extend lengths instead of reading them back
+    # from the device in every global layer. Same groups, same kernel calls.
+    SGLANG_OPT_TRTLLM_MHA_CTX_HOST_OFFSETS = EnvBool(False)
     # KV cache dtype of a hybrid model's sliding-window sub-pool: "bf16" keeps the
     # SWA layers' K/V in BF16 next to an FP8 full pool. "" / "auto": BF16 for the
     # models that opt into it (Ergo) next to an fp8_e4m3 global KV on trtllm_mha,

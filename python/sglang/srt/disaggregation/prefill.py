@@ -260,6 +260,65 @@ def _set_stage_list_offsets(kv_args, *, pool, model_config, layer_shard_enabled)
         kv_args.hidden_swa_kv_layers = len(swa_layer_ids)
 
 
+class _FencedFirstToken:
+    """Wait event of a last send queued before its step's result: the transfer
+    worker waits for the result copy, which follows every KV write of the step,
+    and then stores the sampled first token in the request's metadata row."""
+
+    __slots__ = ("copy_done", "tokens", "row", "metadata", "index")
+
+    def __init__(self, copy_done, tokens, row: int, metadata, index: int):
+        self.copy_done = copy_done
+        self.tokens = tokens
+        self.row = row
+        self.metadata = metadata
+        self.index = index
+
+    def synchronize(self) -> None:
+        self.copy_done.synchronize()
+        self.metadata[self.index][0] = int(self.tokens[self.row])
+
+
+def _grammar_accepts_any_token(grammar) -> bool:
+    """No grammar, or a reasoning filter without an inner grammar, whose
+    accept_token only tracks state."""
+    if grammar is None:
+        return True
+    from sglang.srt.constrained.reasoner_grammar_backend import ReasonerGrammarObject
+
+    return isinstance(grammar, ReasonerGrammarObject) and grammar.grammar is None
+
+
+def _may_queue_fenced_send(req: Req) -> bool:
+    """Whether req's last send needs only its first token from the result.
+    Reads state every TP rank holds alike."""
+    return (
+        req.bootstrap_host is not None
+        and req.bootstrap_host != FAKE_BOOTSTRAP_HOST
+        and not req.pending_bootstrap
+        and req.metadata_buffer_index >= 0
+        and req.inflight_steps == 1
+        and req.extend_end == len(req.origin_input_ids)
+        and len(req.output_ids) == 0
+        and req.to_finish is None
+        and req.finished_reason is None
+        and req.discard_output_reason is None
+        and not req.return_logprob
+        and not req.return_sampling_mask
+        and not req.return_hidden_states
+        and not req.return_routed_experts
+        and not req.return_indexer_topk
+        and not req.customized_info
+        and not req.is_prefill_only
+        and req.multimodal_inputs is None
+        and req.session is None
+        and req.beam_group is None
+        and req.bidir_prefix_len < 0
+        and _grammar_accepts_any_token(req.grammar)
+        and _sender_takes_host_indices(req.disagg_kv_sender)
+    )
+
+
 class _DeviceRows:
     """Device state rows for a host-index sender: the send takes an async host
     copy, and the page-move ledger takes the device ids."""
@@ -879,6 +938,9 @@ class SchedulerDisaggregationPrefillMixin:
     # Event of the newest forward launched before the current iteration of the PP
     # prefill loop, which sets it.
     disagg_prefill_result_wait_event: Optional[object] = None
+    # Requests checkpointed and sent ahead of their result
+    # (SGLANG_OPT_DISAGG_PREFILL_FENCED_SEND); the overlap loop sets a real set.
+    disagg_prefill_fenced_reqs: frozenset = frozenset()
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
@@ -1160,12 +1222,121 @@ class SchedulerDisaggregationPrefillMixin:
             )
         return enabled
 
+    def _fenced_send_min_tokens(self: Scheduler) -> int:
+        """Read SGLANG_OPT_DISAGG_PREFILL_FENCED_SEND once on loop entry."""
+        min_tokens = envs.SGLANG_OPT_DISAGG_PREFILL_FENCED_SEND.get()
+        disagg, parallel = get_disagg(), get_parallel()
+        kv_mgr = self.disagg_prefill_bootstrap_queue.kv_manager
+        cache = self.tree_cache
+        supported = (
+            disagg.disaggregation_transfer_backend == "mooncake"
+            and disagg.disaggregation_decode_allocation_policy != "prefill_complete"
+            and not disagg.optimistic_prefill_attempts
+            and parallel.attn_dp_size == 1
+            and parallel.attn_cp_size == 1
+            and (self.spec_algorithm.is_none() or self.spec_algorithm.is_dspark())
+            and isinstance(cache, UnifiedRadixCache)
+            and (
+                cache.cache_controller is None
+                or cache.cache_controller.write_policy == "write_back"
+            )
+            and not (kv_mgr.is_mla_backend or kv_mgr.is_hybrid_mla_backend)
+            and set(kv_mgr.kv_args.state_types) <= {StateType.SWA}
+            and self.disagg_metadata_buffers.output_ids.device.type == "cpu"
+            and self.kv_checksum_computer is None
+            and not self.enable_staging
+            and not self.enable_unified_memory
+            and not self.enable_unified_cache_external_linker
+            and not _is_npu
+        )
+        if not supported:
+            logger.warning(
+                "SGLANG_OPT_DISAGG_PREFILL_FENCED_SEND is not supported in this "
+                "configuration; last KV sends wait for their results."
+            )
+            return 0
+        self.disagg_prefill_fenced_reqs = set()
+        logger.info(
+            "PD prefill fenced last send on (next step >= %d tokens)", min_tokens
+        )
+        return min_tokens
+
+    def _queue_fenced_sends(self: Scheduler) -> None:
+        """Checkpoint and queue the last send of each request the in-flight step
+        finishes, so the send starts when that step ends and not after the next
+        step's launch. Runs between planning and launching the next step: the
+        plan saw the same tree as without it, and no abort can arrive before the
+        result is processed. The checkpoint is the one process_prefill_chunk
+        already makes for an in-flight chunk."""
+        step = self.inflight_steps.oldest()
+        batch, result = step.batch, step.result
+        logits_output = result.logits_output
+        if (
+            result.copy_done is None
+            or not batch.forward_mode.is_extend()
+            or batch.is_prefill_only
+            or not result.has_sampled_token_ids
+            or result.next_token_ids.device.type != "cpu"
+            or result.next_token_ids.numel() != len(batch.reqs)
+            or result.auxiliary_host_output is not None
+            or result.forward_auxiliary_output is not None
+            or result.kv_weight_version_record is not None
+            or (
+                logits_output is not None
+                and (
+                    logits_output.customized_info is not None
+                    or logits_output.auxiliary_device_output is not None
+                )
+            )
+        ):
+            return
+        for row, req in enumerate(batch.reqs):
+            if req is batch.chunked_req or not _may_queue_fenced_send(req):
+                continue
+            self.checkpoint_disagg_prefill(req)
+            sender = req.disagg_kv_sender
+            sender._next_send_wait_event = _FencedFirstToken(
+                result.copy_done,
+                result.next_token_ids,
+                row,
+                self.disagg_metadata_buffers.output_ids,
+                req.metadata_buffer_index,
+            )
+            self._send_kv(req, end_idx=len(req.origin_input_ids), first_output_id=0)
+            # Left over when the sender had already concluded.
+            sender._next_send_wait_event = None
+            self.disagg_prefill_fenced_reqs.add(req)
+
     def _war_barrier_is_coarse(self: Scheduler) -> bool:
         # Same condition as Scheduler._apply_war_barrier's whole-forward fallback.
         if not self._war_barrier_enabled:
             return False
         ev = self.model_worker.last_shared_read_runner.shared_read_done_event
         return ev is None or envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get()
+
+    def _make_late_intake(self: Scheduler):
+        """Late intake holder on the rank that receives input; None elsewhere."""
+        lead_ms = envs.SGLANG_OPT_DISAGG_PREFILL_LATE_INTAKE_MS.get()
+        parallel = get_parallel()
+        if lead_ms <= 0 or parallel.tp_rank != 0:
+            return None
+        if (
+            parallel.attn_dp_size != 1
+            or parallel.attn_cp_size != 1
+            or self.enable_continuous_input_polling
+            or self.recv_skipper is not None
+            or not torch.cuda.is_available()
+            or _is_npu
+        ):
+            logger.warning(
+                "SGLANG_OPT_DISAGG_PREFILL_LATE_INTAKE_MS is not supported in this "
+                "configuration; the next prefill step is planned at once."
+            )
+            return None
+        from sglang.srt.disaggregation.late_intake import LateIntake
+
+        logger.info("PD prefill late intake on (%d ms before forward end)", lead_ms)
+        return LateIntake(lead_ms, self.model_config.num_hidden_layers)
 
     def _yield_gil_if_needed(self: Scheduler) -> None:
         if self.dp_tp_group.world_size == 1:
@@ -1188,6 +1359,9 @@ class SchedulerDisaggregationPrefillMixin:
         poll_transfers_while_waiting = self._is_transfer_wait_polling_enabled()
         poll_hicache_while_waiting = self._is_hicache_wait_polling_enabled()
         batch_result_completion_status = torch.empty(1, dtype=torch.int32, device="cpu")
+        late_intake = None
+        if envs.SGLANG_OPT_DISAGG_PREFILL_LATE_INTAKE_MS.get() > 0:
+            late_intake = self._make_late_intake()
         # True when intake repeats while the oldest batch result is unfinished.
         waiting_for_batch_result = False
         # Avoid retrying failed batch preparation after every copy poll.
@@ -1195,11 +1369,22 @@ class SchedulerDisaggregationPrefillMixin:
         # Keep the newer forward's batch across unfinished-result passes.
         batch = None
         war_barrier_pending = False
+        fenced_send_min_tokens = 0
+        if envs.SGLANG_OPT_DISAGG_PREFILL_FENCED_SEND.get() > 0:
+            fenced_send_min_tokens = self._fenced_send_min_tokens()
 
         while True:
             if self.gracefully_exit:
                 break
             self.increment_scheduler_iterations()
+            if (
+                late_intake is not None
+                and len(self.inflight_steps) == 1
+                and not waiting_for_batch_result
+                and not self.pause_state.paused
+            ):
+                # The other ranks wait in the input broadcast below.
+                late_intake.hold(self.inflight_steps.oldest().result.copy_done)
 
             # A result wait takes new work only with continuous input polling.
             should_ingest_requests = (
@@ -1255,9 +1440,20 @@ class SchedulerDisaggregationPrefillMixin:
 
                 # Launch the current batch
                 if batch:
+                    if (
+                        fenced_send_min_tokens
+                        and len(self.inflight_steps) == 1
+                        and not waiting_for_batch_result
+                        and (batch.extend_num_tokens or 0) >= fenced_send_min_tokens
+                    ):
+                        self._queue_fenced_sends()
                     if self.enable_staging:
                         self.maybe_prefetch_staging_for_batch(batch)
+                    if late_intake is not None:
+                        late_intake.begin()
                     batch_result = self.run_batch(batch)
+                    if late_intake is not None:
+                        late_intake.end()
                     if self._war_barrier_is_coarse():
                         # Defer a whole-forward barrier past result processing: it and
                         # the transfer queue mutate no request in this forward (a
@@ -1433,6 +1629,18 @@ class SchedulerDisaggregationPrefillMixin:
                 # Its KV never landed: abort instead of sending it to decode.
                 if req.discard_output_reason is not None:
                     req.request_finish(req.discard_output_reason)
+                fenced_reqs = getattr(self, "disagg_prefill_fenced_reqs", None)
+                fenced = bool(fenced_reqs) and req in fenced_reqs
+                if fenced:
+                    fenced_reqs.discard(req)
+                    if is_aborted(req):
+                        # Its send is queued: the transfer queue releases it.
+                        if req.to_finish is not None and not req.finished():
+                            req.update_finish_state()
+                        req.disagg_kv_sender.abort()
+                        move([req], self.disagg_prefill_transfer_queue)
+                        req.time_stats.set_prefill_transfer_queue_entry_time()
+                        continue
                 if is_aborted(req):
                     if self._retire_aborted_prefill_result(req):
                         req.time_stats.set_completion_time()
@@ -1494,7 +1702,7 @@ class SchedulerDisaggregationPrefillMixin:
                     req
                 ):
                     self._checkpoint_holding_frees(req)
-                else:
+                elif not fenced:  # A fenced send checkpointed when queued.
                     self.checkpoint_disagg_prefill(req)
                 move(
                     [req],
@@ -1546,7 +1754,7 @@ class SchedulerDisaggregationPrefillMixin:
                     req.disagg_kv_sender._next_send_wait_event = (
                         self.disagg_prefill_result_wait_event
                     )
-                if not req.pending_bootstrap:
+                if not req.pending_bootstrap and not fenced:
                     # A request prefill answers by itself writes no metadata
                     # row, so its send has nothing to wait for.
                     if auxiliary_output is None or answered_by_prefill(
