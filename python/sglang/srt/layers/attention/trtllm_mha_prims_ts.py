@@ -39,7 +39,10 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
+
 logger = logging.getLogger(__name__)
+_POSTINIT = envs.SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_POSTINIT.get()
 
 # Prims-TS decode's compute capabilities.
 SUPPORTED_COMPUTE_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
@@ -599,7 +602,7 @@ class PrimsTSVerifyAttention:
         for name in list(self.families):
             self._plan(name, batch_size, q_len)
 
-    def _plan(self, name: str, batch_size: int, q_len: int):
+    def _plan(self, name: str, batch_size: int, q_len: int, batches=_POSTINIT):
         key = (name, batch_size, q_len)
         wrapper = self._wrappers.get(key)
         if wrapper is not None:
@@ -629,9 +632,19 @@ class PrimsTSVerifyAttention:
         splits = fam.splits_for(batch_size, q_len)
         q_dtype, kv_dtype = self._dtypes(fam)
         t0 = time.perf_counter()
+        postinit = contextlib.nullcontext()
         try:
             wrapper = self._prims_ts.BatchDecodePagedTSWrapper("HND")
-            with self._forced(fam, batch_size, q_len):
+            if name == "swa" and q_len == 8 and fam.batch_splits:
+                if batches:
+                    from sglang.srt.layers.attention.trtllm_mha_prims_ts_postinit import (
+                        plan_postinit,
+                        select_batches,
+                    )
+
+                    if batch_size in select_batches(batches, q_len):
+                        postinit = plan_postinit(self, wrapper, fam, batch_size, q_len)
+            with self._forced(fam, batch_size, q_len), postinit:
                 workspace = self._ensure_workspace(
                     self._workspace_size(fam, batch_size, q_len)
                 )
@@ -654,8 +667,17 @@ class PrimsTSVerifyAttention:
             if workspace is not None:
                 self._workspace_bound = True
         except Exception as e:  # noqa: BLE001 - experimental API
+            if not isinstance(postinit, contextlib.nullcontext):
+                logger.warning(
+                    "SWA postinit plan(batch=%d, q_len=%d) failed (%r); keeping the "
+                    "default plan.",
+                    batch_size,
+                    q_len,
+                    e,
+                )
+                return self._plan(name, batch_size, q_len, "")
             if self._retry_plan(name, e):
-                return self._plan(name, batch_size, q_len)
+                return self._plan(name, batch_size, q_len, batches)
             self.disable(name, f"plan(batch={batch_size}, q_len={q_len}) failed: {e!r}")
             return None
         self._wrappers[key] = wrapper

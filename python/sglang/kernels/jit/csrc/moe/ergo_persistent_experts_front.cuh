@@ -117,8 +117,13 @@
 #if defined(ERGO_PE_T16) && !(defined(ERGO_PE_MEGA_SCALE) && defined(ERGO_PE_PRUNE_FC2))
 #error "ERGO_PE_T16 requires the Mega-scale TP8 raw-tail build with FC2 pruning"
 #endif
+#if defined(ERGO_PE_EARLY)
+#define ergo_persistent ergo_persistent_fi_early
+#define ErgoPersistentExperts ErgoPersistentExpertsFiEarly
+#else
 #define ergo_persistent ergo_persistent_fi_front
 #define ErgoPersistentExperts ErgoPersistentExpertsFiFront
+#endif
 #if ERGO_PE_SM103
 #include <sgl_kernel/ptx/async.cuh>
 
@@ -346,6 +351,10 @@ struct Params {
 #if ERGO_PE_RAW_TAIL
   uint8_t* aux;  // front pass output
   int4* rawMeta;  // [8 tokens][8 picks]: {slot or -1, window, weight bits, 0}, the picks in k order
+#endif
+#if defined(ERGO_PE_EARLY)
+  ::sglang::device::distributed::PushWorkSpace<8> ws;
+  bf16_t const* earlyIn;  // [T][8192] this rank's shared partial
 #endif
 };
 
@@ -2401,6 +2410,10 @@ __global__ void __launch_bounds__(256) frontRouteKernel(__grid_constant__ Params
   frontRoute(p, ms, scratch);
 }
 
+#if defined(ERGO_PE_EARLY)
+#include "ergo_pe8_early.cuh"
+#endif
+
 // ---- the kernel ----------------------------------------------------------------------------------------------------
 __global__ void __launch_bounds__(kThreads, 1) ergoExpertsKernel(__grid_constant__ Params const p) {
   extern __shared__ __align__(1024) uint8_t smRaw[];
@@ -2480,6 +2493,10 @@ __global__ void __launch_bounds__(kThreads, 1) ergoExpertsKernel(__grid_constant
     mmaLoopFast(p, smBase, barBase, tmem, c);
     __syncwarp();
   } else if (warp == 2) {
+#if defined(ERGO_PE_EARLY)
+    early::push(p);
+    __syncwarp();
+#endif
     mbarWait(xBar, 0, 20);
     loaderLoop(p, sm, smBase, barBase, c, epoch);
   } else if (warp == 3) {
@@ -2702,6 +2719,25 @@ struct ErgoPersistentExperts {
         auxPtr(aux));
   }
 
+#if defined(ERGO_PE_EARLY)
+  struct Early {
+    ::sglang::device::distributed::PushWorkSpace<8> ws;
+    bf16_t const* in;
+  };
+  static inline thread_local Early pending{};
+
+  /// Arms the next run_local_raw of this thread: it pushes `shared` into `comm`'s plane.
+  static void arm(::sglang::host::distributed::CommunicatorRef comm, tvm::ffi::TensorView shared) {
+    using namespace host;
+    namespace em = ergo_persistent;
+    const auto& plane = comm.get()->get_push_obj();
+    constexpr int64_t bytes = 2 * em::kTok * em::kHidden * 2;
+    CHECK_HOST(plane.world_size == 8 && plane.mc_workspace != nullptr && bytes <= plane.slot_bytes);
+    TensorMatcher({-1, em::kHidden}).with_dtype<bf16_t>().with_device<kDLCUDA>().ensure_alignment(16).verify(shared);
+    pending = Early{plane.get_workspace<8>(bytes), static_cast<bf16_t const*>(shared.data_ptr())};
+  }
+#endif
+
   static uint8_t* auxPtr(tvm::ffi::TensorView aux) {
     using namespace host;
     TensorMatcher({ergo_persistent::kAuxBytes}).with_dtype<uint8_t>().with_device<kDLCUDA>().verify(aux);
@@ -2910,6 +2946,12 @@ struct ErgoPersistentExperts {
     CHECK_HOST(raw_meta != nullptr) << "ergo_persistent_experts: the raw-tail build runs run_local_raw only";
     p.rawMeta = raw_meta;
     p.aux = aux;
+#endif
+#if defined(ERGO_PE_EARLY)
+    CHECK_HOST(pending.in != nullptr && t * em::early::kPerRow <= n_dom0 + n_dom1) << "ergo_persistent_experts: not armed";
+    p.ws = pending.ws;
+    p.earlyIn = pending.in;
+    pending.in = nullptr;
 #endif
     host::init_once([] {
       CHECK_CUDA(

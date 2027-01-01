@@ -205,6 +205,13 @@ class ForceGreedy:
 _DRAFT_NOISE_DOMAIN = 0x2D2A9C317E44B1F3
 
 
+_EXACT_WALK = None
+if (
+    envs.SGLANG_OPT_DSPARK_FUSED_MARKOV_STEP.get()
+    and envs.SGLANG_OPT_ERGO_EXACT_WALK.get()
+):
+    from sglang.srt.speculative.dspark_components import ergo_walk_exact as _EXACT_WALK
+
 _VOCAB_PARALLEL_DRAFT = envs.SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT.get()
 _FUSED_MARKOV_STEP = envs.SGLANG_OPT_DSPARK_FUSED_MARKOV_STEP.get()
 _FUSED_MARKOV_MAX_BS = envs.SGLANG_OPT_ERGO_FUSED_MARKOV_MAX_BS.get()
@@ -395,6 +402,18 @@ def draft_markov_block(
     if shard_logits is not None and _fused_markov_applies(
         markov_head, base_logits, tp_sync
     ):
+        if _EXACT_WALK is not None:
+            tokens = _EXACT_WALK.try_walk(
+                markov_head,
+                base_logits,
+                prev_tokens,
+                step_temperatures,
+                noise,
+                shard_logits,
+            )
+            if tokens is not None:
+                _gather_step_logits(markov_head, shard_logits, logits_out, bs * gamma)
+                return tokens, logits_out
         tokens = _fused_markov_block(
             markov_head=markov_head,
             base_logits=base_logits,

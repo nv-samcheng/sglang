@@ -180,6 +180,13 @@ _PE_RAW_TAIL = _PE_PUSH_BOUNDARY and envs.SGLANG_OPT_ERGO_PE_RAW_TAIL.get()
 _PE8_FRONT = None
 if _PE_RAW_TAIL and envs.SGLANG_OPT_ERGO_PE8_FRONT.get():
     from sglang.srt.layers.moe import ergo_pe8_front as _PE8_FRONT
+# SGLANG_OPT_ERGO_PE8_EARLY_SHARED / _AR_NORM_SMALL_ATTN.
+_EARLY = None
+if (
+    envs.SGLANG_OPT_ERGO_PE8_EARLY_SHARED.get()
+    or envs.SGLANG_OPT_ERGO_AR_NORM_SMALL_ATTN.get()
+):
+    from sglang.srt.layers.moe import ergo_pe8_early as _EARLY
 # MegaMoE owns prefill and larger batches. The SM103 short-row path has
 # two packed windows, MegaMoE scale rules, and FP32 routed partials.
 _PE8_MEGA = envs.SGLANG_OPT_ERGO_PE8_MEGA.get()
@@ -556,6 +563,16 @@ class ErgoModel(nn.Module):
             width = 6 * self.config.hidden_size
         if num_tokens * width > lease.request.push_slot_bytes:
             return None
+        if _EARLY is not None and not _EARLY.TRIED:
+            # Collective, on the first eager forward: the workspace is final here.
+            if not torch.cuda.is_current_stream_capturing():
+                with torch.inference_mode(False):
+                    _EARLY.setup(
+                        self,
+                        get_parallel().tp_group.cpu_group,
+                        _ar_norm_cluster(self.config.hidden_size),
+                        _AR_NORM_TRIGGER,
+                    )
         return lease.get_communicator()
 
     def _shared_split_comm(self, fb, num_tokens: int):
@@ -900,6 +917,19 @@ class ErgoBlock(nn.Module):
 
         fn, fr, ff = self.post_ffn_norm, self.post_ffn_residual, self.feed_forward
         raw = isinstance(routed, dict)
+        if raw and _EARLY is not None and routed.get("early"):
+            return _EARLY.moe_boundary(
+                comm,
+                shared,
+                routed,
+                res.contiguous(),
+                ff.shared_expert_output_norm.scale,
+                fn.weight,
+                fr.branch_coefficient,
+                fr.residual_coefficient,
+                next_norm.weight,
+                fn.eps,
+            )
         if raw and _PE8_MEGA:
             op = push.ergo_pe8_raw_moe_out_all_reduce_norm_residual_norm
         elif raw:
@@ -1370,8 +1400,9 @@ class ErgoAttention(nn.Module):
         tactic, rope, qn = WarpSplitKTactic(*tactic), self.rotary_emb, self.q_norm
         n_q, n_kv = self.wqkv.num_heads, self.wqkv.num_kv_heads
         capturing = get_is_capture_mode() or torch.cuda.is_current_stream_capturing()
-        if capturing and not qkv_epilogue_compiled(
-            qkv_epilogue_compile_key(
+        key = None
+        if capturing or _QKV_LEADER is not None:
+            key = qkv_epilogue_compile_key(
                 hidden_states.device.index,
                 *weight.shape,
                 tactic,
@@ -1385,12 +1416,14 @@ class ErgoAttention(nn.Module):
                 early_trigger=_QKV_GEMM_EARLY_TRIGGER,
                 store_fp8_kv=kc.dtype == torch.float8_e4m3fn,
             )
-        ):
+        if capturing and not qkv_epilogue_compiled(key):
             # Not precompiled: no JIT compile under graph capture. Never expected
             # (_precompile_qkv_epilogue covers every pool dtype the layer can get).
             sliding = self.attn.sliding_window_size >= 0
             _warn_qkv_epilogue_not_precompiled(sliding, kc.dtype, m)
             return None
+        if _QKV_LEADER is not None:
+            run_qkv_norm_rope_kv = _QKV_LEADER.runner(key, run_qkv_norm_rope_kv)
         return run_qkv_norm_rope_kv(
             hidden_states,
             weight.T,
@@ -1846,6 +1879,9 @@ class ErgoMoEFeedForward(nn.Module):
                 route(x, logits)
             else:
                 logits = side.get()
+            if _EARLY is not None and _EARLY.moe_on(front):
+                sh = sh.contiguous()
+                return sh, _EARLY.experts(self, x, logits, sh)
             return sh, _PE8_FRONT.forward(
                 front,
                 self.persistent_experts,
@@ -2180,6 +2216,17 @@ def _ar_norm_boundary(comm, partial, res, bn, blend, nn_, two_shot: bool):
     with `two_shot`; SGLANG_OPT_ERGO_AR_NORM_FUSION)."""
     from sglang.kernels.ops.communication.fused_all_reduce import push
 
+    if _EARLY is not None and not two_shot and _EARLY.attn_on(partial):
+        return _EARLY.attn_boundary(
+            comm,
+            partial.contiguous(),
+            res.contiguous(),
+            bn.weight,
+            blend.branch_coefficient,
+            blend.residual_coefficient,
+            nn_.weight,
+            bn.eps,
+        )
     return push.all_reduce_ergo_norm_residual_norm(
         comm,
         partial.contiguous(),
@@ -2524,6 +2571,9 @@ _QKV_GEMM_EPILOGUE = envs.SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE.get()
 # its main loop ends instead of at exit; the dependent (attention) still waits for
 # the QKV grid before reading Q / K / V (same bits).
 _QKV_GEMM_EARLY_TRIGGER = envs.SGLANG_OPT_ERGO_QKV_GEMM_EARLY_TRIGGER.get()
+_QKV_LEADER = None
+if envs.SGLANG_OPT_ERGO_QKV_LEADER_LOADS.get():
+    from sglang.kernels.ops.gemm import ergo_qkv_leader as _QKV_LEADER
 # TP8: 8 q heads + 1 k + 1 v head of 128, hidden 8192.
 _QKV_EPILOGUE_TACTICS_SM107 = {
     (1280, 8192): ((8, 8, (16, 8, 256, 16, 2)), (16, 16, (16, 8, 256, 16, 2))),
@@ -2682,6 +2732,8 @@ def _precompile_qkv_epilogue(model: nn.Module) -> int:
                 )
     for key in keys:
         precompile_qkv_epilogue(key)
+        if _QKV_LEADER is not None:
+            _QKV_LEADER.prepare(key)
     return len(keys)
 
 

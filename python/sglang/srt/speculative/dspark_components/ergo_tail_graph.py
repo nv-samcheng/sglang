@@ -57,6 +57,10 @@ DEFAULTS = dict(
     head_max_bs=8,  # largest batch whose target graph carries the projection
     relay=1,  # scatter into the FutureMap inside the graph
     exact=0,  # only the "green" projection, checked bit for bit against the replicated fc
+    # SGLANG_OPT_ERGO_TAIL_OVERLAP: start the tail graph before the projection ends
+    # and run the K/V write in a graph of its own after both. The draft softmax
+    # and the simulated bonus then run on branches of their own.
+    overlap=int(envs.SGLANG_OPT_ERGO_TAIL_OVERLAP.get()),
     check=0,  # diagnostic: compare this many served steps per batch with eager
     check_every=1,
 )
@@ -310,6 +314,7 @@ class _Batch:
         self.graphs = {}
         self.proj_graphs = {}
         self.pre_graph = None
+        self.write_graph = None
         self.verified = None
         self.served = 0
         self.checked = 0
@@ -553,6 +558,7 @@ class TailGraph:
         self.proj_stream = torch.cuda.Stream(device=dev)
         self.pre_done = torch.cuda.Event()
         self.proj_done = torch.cuda.Event()
+        self.branch3 = torch.cuda.Stream(device=dev)
         self.pools = {
             n: torch.cuda.graph_pool_handle() for n in ("tail", "pre", "proj", "kv")
         }
@@ -600,14 +606,19 @@ class TailGraph:
         b.df32.copy_(b.dlogits)
         self.softmax(self.ws_d, b.df32, b.dtemps, b.dprobs)
 
-    def _body(self, b, logits, hidden, pre, fused, relay, write=True):
+    def _body(self, b, logits, hidden, pre, fused, relay, write=True, overlap=0):
         main = torch.cuda.current_stream()
         side = self.branch
         side.wait_stream(main)
         with torch.cuda.stream(side):
             self._draw(b)
-            if pre == "inline":
+            if pre == "inline" and not overlap:
                 self._draft_probs(b)
+        if overlap and pre == "inline":
+            self.branch2.wait_stream(main)
+            with torch.cuda.stream(self.branch2):
+                self.k.widen_rows(b.dlogits, b.dsrc, b.df32, b.dtemps, self.gamma)
+                self.softmax(self.ws_d, b.df32, b.dtemps, b.dprobs)
         if fused:
             self.branch2.wait_stream(main)
             with torch.cuda.stream(self.branch2), self.proj.scope():
@@ -619,6 +630,14 @@ class TailGraph:
         if probs is None:
             raise RuntimeError("Ergo tail graph: cluster top-p declined")
         main.wait_stream(side)
+        early_bonus = bool(overlap) and self.sim is not None
+        if early_bonus:
+            # The simulated bonus reads only the target probabilities.
+            self.branch3.wait_stream(main)
+            with torch.cuda.stream(self.branch3):
+                self.k.bonus_partials(probs, b.noise, self.sim, b.partials, self.width)
+        if overlap and pre == "inline":
+            main.wait_stream(self.branch2)
         self.chain(target_probs=probs.view(b.bs, self.width, VOCAB), **b.chain)
         kw = dict(candidates=b.candidates, prefix_lens=b.prefix)
         if relay:
@@ -628,7 +647,10 @@ class TailGraph:
                 relay_bonus=self.relay.output_tokens,
             )
         if self.sim is not None:
-            self.k.bonus_partials(probs, b.noise, self.sim, b.partials, self.width)
+            if early_bonus:
+                main.wait_stream(self.branch3)
+            else:
+                self.k.bonus_partials(probs, b.noise, self.sim, b.partials, self.width)
             self.k.finalize(self.out, sim_len=self.sim, partials=b.partials, **kw)
         else:
             self.k.finalize(
@@ -640,12 +662,30 @@ class TailGraph:
             )
         if fused:
             main.wait_stream(self.branch2)
-        if write:
+        if write and not overlap:
             self.proj.write(b.kv, b.positions, b.locs, b.commit_lens, self.width)
         return probs
 
-    def _tail_graph(self, b, logits, hidden, pre, fused, relay):
+    def _write_graph(self, b):
+        if b.write_graph is None:
+            stream = self.cap_stream
+            stream.wait_stream(torch.cuda.current_stream())
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(
+                graph,
+                pool=self.pools["tail"],
+                stream=stream,
+                capture_error_mode="thread_local",
+            ):
+                self.proj.write(b.kv, b.positions, b.locs, b.commit_lens, self.width)
+            torch.cuda.current_stream().wait_stream(stream)
+            b.write_graph = graph
+        return b.write_graph
+
+    def _tail_graph(self, b, logits, hidden, pre, fused, relay, overlap=0):
         key = (logits.data_ptr(), hidden.data_ptr() if fused else 0, pre, relay)
+        if overlap:
+            key += (overlap,)
         g = b.graphs.get(key)
         if g is not None:
             return g[0]
@@ -660,7 +700,9 @@ class TailGraph:
                 self.relay.new_seq_lens[idx],
                 self.relay.output_tokens[idx],
             )
-        body = functools.partial(self._body, b, logits, hidden, pre, fused, relay)
+        body = functools.partial(
+            self._body, b, logits, hidden, pre, fused, relay, overlap=overlap
+        )
         try:
             # The warmup must leave the KV cache alone.
             stream = self.cap_stream
@@ -695,11 +737,12 @@ class TailGraph:
         self.num_graphs += 1
         if len(b.graphs) == 1:
             logger.info(
-                "Ergo tail graph captured bs=%d pre=%s fused=%s relay=%s",
+                "Ergo tail graph captured bs=%d pre=%s fused=%s relay=%s overlap=%d",
                 b.bs,
                 pre,
                 fused,
                 relay,
+                overlap,
             )
         return graph
 
@@ -983,16 +1026,25 @@ class TailGraph:
         ):
             return self._fallback(st, kwargs)
         fused = st.mode == "fused"
-        graph = self._tail_graph(b, st.logits, st.hidden, st.pre, fused, st.relay)
+        cfg = st.cfg
+        overlap = int(bool(cfg.overlap) and st.mode == "green" and self.proj_pending)
+        checking = b.checked < cfg.check and b.served % cfg.check_every == 0
+        graph = self._tail_graph(
+            b, st.logits, st.hidden, st.pre, fused, st.relay, overlap
+        )
         if graph is None:
             return self._fallback(st, kwargs)
+        write = self._write_graph(b) if overlap else None
         self._join_pre()
-        self._join_proj()
-        cfg = st.cfg
+        if not overlap or checking:
+            self._join_proj()
         ref = None
-        if b.checked < cfg.check and b.served % cfg.check_every == 0:
+        if checking:
             ref = self._reference(st, kwargs)
         graph.replay()
+        if overlap:
+            self._join_proj()
+            write.replay()
         slot = self.slot
         self.slot = (slot + 1) % RING
         accept = b.accepts[slot]

@@ -1831,6 +1831,10 @@ class Envs:
     # sglang at compile time (trtllm_mha_prims_ts_early). The dependents still wait
     # for the attention grid to complete: same bits.
     SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_EARLY_TRIGGER = EnvBool(False)
+    # "1": the SM103 BF16 sliding-window verify attention of one 8-row request
+    # reads its length after the PDL wait (trtllm_mha_prims_ts_postinit). Same
+    # bits. Empty keeps the default FlashInfer plan.
+    SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_POSTINIT = EnvStr("")
     # Standalone split-KV reducer of every Prims-TS verify family (target and
     # draft): "" keeps FlashInfer's; "wide[:threads=N][:batch=N][:trigger=0|1]"
     # runs trtllm_mha_prims_ts_reducer's (bit-identical: same per-lane split
@@ -3441,6 +3445,22 @@ class Envs:
     # Raw-tail push boundary: load only this many picks (1-8) before the barrier and
     # the rest on demand. Same arithmetic and order. 0 keeps the stock kernel.
     SGLANG_OPT_ERGO_PE_RAW_PRELOAD = EnvInt(0)
+    # Bit-exact trims for one-request TP8 Ergo decode on SM103. Each kernel change
+    # is compared with the stock path at startup and stays off on any difference.
+    # With SGLANG_OPT_DSPARK_FUSED_MARKOV_STEP: a one-request block's Markov steps
+    # in one launch (speculative/dspark_components/ergo_walk_exact.py).
+    SGLANG_OPT_ERGO_EXACT_WALK = EnvBool(False)
+    # With SGLANG_OPT_ERGO_TAIL_GRAPH: start the tail graph before the commit
+    # projection ends and wait for it only at the K/V write.
+    SGLANG_OPT_ERGO_TAIL_OVERLAP = EnvBool(False)
+    # With SGLANG_OPT_ERGO_PE8_FRONT: push the shared expert's partial from inside
+    # the experts kernel (layers/moe/ergo_pe8_early.py).
+    SGLANG_OPT_ERGO_PE8_EARLY_SHARED = EnvBool(False)
+    # Eight-row attention boundary: clear slots early, commit once per row.
+    SGLANG_OPT_ERGO_AR_NORM_SMALL_ATTN = EnvBool(False)
+    # QKV epilogue of sliding-window layers up to 8 rows: only the epilogue warp
+    # loads its metadata (kernels/ops/gemm/ergo_qkv_leader.py).
+    SGLANG_OPT_ERGO_QKV_LEADER_LOADS = EnvBool(False)
 
     # ===================================================================
     # MiniMax M3

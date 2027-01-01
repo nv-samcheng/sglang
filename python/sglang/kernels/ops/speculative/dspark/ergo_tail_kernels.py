@@ -268,3 +268,23 @@ def pack_aux(rows, out):
         for i, r in enumerate(rows):
             out[:, i * h : (i + 1) * h].copy_(r)
     return out
+
+
+@triton.jit
+def _widen_rows_kernel(
+    src, temps, out, temps_out, V: tl.constexpr, PER: tl.constexpr, BLOCK: tl.constexpr
+):
+    row = tl.program_id(1).to(tl.int64)
+    part = tl.program_id(0)
+    offs = row * V + part * BLOCK + tl.arange(0, BLOCK)
+    tl.store(out + offs, tl.load(src + offs).to(tl.float32))
+    if part == 0:
+        tl.store(temps_out + row, tl.load(temps + row // PER))
+
+
+def widen_rows(src, temps, out, temps_out, per: int):
+    """out.copy_(src) and expand_rows of `temps` in one launch."""
+    rows, v = src.shape
+    _widen_rows_kernel[(v // 4096, rows)](
+        src, temps, out, temps_out, V=v, PER=per, BLOCK=4096, num_warps=8
+    )
