@@ -125,6 +125,7 @@ def init(layers, final_norm, shared_fn):
     group = _group()
     dev = torch.device("cuda", torch.cuda.current_device())
     runtime.WIDE_ROWS = envs.SGLANG_OPT_ERGO_TP_EXPERTS_WIDE_ROWS.get()
+    runtime.SCHED = envs.SGLANG_OPT_ERGO_TP_EXPERTS_SCHED.get()
     rt = runtime.Runtime(group.cpu_group, group.rank_in_group, MAX_ROWS, dev)
     if FRONT not in ("auto", "base", "fast", "fused", "fusedlate"):
         raise ValueError(f"SGLANG_OPT_ERGO_TP_EXPERTS_FRONT: unknown front {FRONT}")
