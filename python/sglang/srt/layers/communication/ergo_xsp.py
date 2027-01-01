@@ -310,7 +310,9 @@ def setup(model):
             and E._FUSE_FFN_OUT_NORMS and E._ar_norm_cluster(H) == 8 and not E._PE8_MEGA),
         "SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM": envs.SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM.get(),
         "no NCCL symmetric memory": not is_symmetric_memory_enabled(),
-        "no expert replicas": not any(getattr(f, "replica_plan", None) is not None for f in moe),
+        "no expert replicas, or EP8 replicas with the route exchange": (
+            not any(getattr(f, "replica_plan", None) is not None for f in moe)
+            or _xrep.supported(mm, moe, dp)),
     }
     missing = [k for k, ok in need.items() if not ok]
     if missing:
@@ -963,3 +965,8 @@ def install(E):
 
     E.ErgoModel.forward = fwd
     E.ErgoForCausalLM.precompile_kernels_after_loading = precompile
+
+
+from sglang.srt.layers.communication import ergo_xsp_replicas as _xrep  # noqa: E402
+
+_xrep.install(__import__("sys").modules[__name__])
