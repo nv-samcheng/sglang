@@ -197,6 +197,10 @@ def get_ergo_mega_moe_buffer(module: ErgoMoEFeedForward) -> SymmBuffer:
     return buf
 
 
+# SGLANG_OPT_ERGO_EXPERT_BALANCE: the online placement (ergo_expert_balance.py).
+_BALANCE = None
+
+
 def _launch(
     module: ErgoMoEFeedForward,
     buf: SymmBuffer,
@@ -220,9 +224,18 @@ def _launch(
             activation="relu2",
             fast_math=True,
             post_expert_norm=True,
-            post_expert_norm_weight=module.mega_moe_norm_weight(),
+            post_expert_norm_weight=(
+                module.mega_moe_norm_weight()
+                if _BALANCE is None
+                else module.expert_balance.gain
+            ),
             post_expert_norm_eps=module.rms_norm_eps,
             broadcast_y=broadcast_y,
+            **(
+                {}
+                if _BALANCE is None
+                else _BALANCE.launch_args(module.expert_balance, y, broadcast_y)
+            ),
         )
 
 
@@ -477,6 +490,9 @@ def _try_fused_gate_dispatch(
     from sglang.srt.runtime_context import get_exec
     from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 
+    if _BALANCE is not None and not _BALANCE.fused_gate:
+        # This fused gate writes logical ids only.
+        return False
     router = module.topk_router
     cfg = router.topk_config
     if not (
@@ -519,6 +535,9 @@ def _try_fused_gate_dispatch(
 
     from sgl_nvidia_mega.ergo.gate_dispatch import gate_dispatch
 
+    if _BALANCE is not None:
+        gate_dispatch = _BALANCE.fused_gate
+
     gate_dispatch(
         rows,
         logits,
@@ -529,7 +548,7 @@ def _try_fused_gate_dispatch(
         buf.topk_weights,
         launch_rows,
         num_token_non_padded=count,
-        phys_ids=phys_ids,
+        phys_ids=module.expert_balance.table if _BALANCE is not None else phys_ids,
     )
     return True
 
@@ -758,5 +777,5 @@ def _route_into_buffer(
         buf.topk_weights,
         quant_group_size=32,
         # Launches without the per-step choice send every route to its owner's slot.
-        phys_ids=module.replica_prim_phys if replicas else None,
+        phys_ids=module.replica_prim_phys if replicas else (module.expert_balance.table if _BALANCE is not None else None),
     )

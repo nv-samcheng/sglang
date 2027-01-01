@@ -3505,6 +3505,22 @@ class Envs:
     # "deepgemm" (DeepGEMM's MegaMoE via layers/moe/ergo_mega_moe.py), the default;
     # any other value is a startup error.
     SGLANG_ERGO_MEGAMOE_IMPL = EnvStr("deepgemm")
+    # Online expert placement for Ergo MegaMoE (layers/moe/ergo_expert_balance.py):
+    # every this many forwards, swap whole experts between EP ranks to even out the
+    # load counted while serving. Starts from the checkpoint order. 0 disables.
+    SGLANG_OPT_ERGO_EXPERT_BALANCE = EnvInt(0)
+    SGLANG_OPT_ERGO_EXPERT_BALANCE_SWAPS = EnvInt(8)
+    # Launches of more rows per rank (prefill) are not counted.
+    SGLANG_OPT_ERGO_EXPERT_BALANCE_MAX_ROWS = EnvInt(256)
+    SGLANG_OPT_ERGO_EXPERT_BALANCE_VERIFY = EnvBool(False)
+    # Learn the placement from prefill instead: rebalance after this many prefill
+    # tokens (sooner at first), counting passes of at least _MIN_TOKENS tokens.
+    SGLANG_OPT_ERGO_EXPERT_BALANCE_PREFILL = EnvInt(0)
+    SGLANG_OPT_ERGO_EXPERT_BALANCE_PREFILL_MIN_TOKENS = EnvInt(1024)
+    # Diagnostic: request ids g45diag-{stock,live,learn}-* switch the layout.
+    SGLANG_OPT_ERGO_EXPERT_BALANCE_DIAG = EnvBool(False)
+    # "auto"/"peer": read peers' symmetric memory; "nccl": all_to_all_single.
+    SGLANG_OPT_ERGO_EXPERT_BALANCE_TRANSPORT = EnvStr("auto")
     # The sequence-parallel extend's reduce-scatters and all-gathers as NVLS
     # multimem kernels on two persistent symmetric buffers (2 x rows x hidden BF16,
     # rows = the largest extend pass) that wo and the down projections write

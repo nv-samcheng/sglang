@@ -2865,6 +2865,16 @@ def _precompile_dense_gemm_kernels(model: ErgoForCausalLM) -> None:
             "(SGLANG_OPT_ERGO_UP_RELU2_EPILOGUE): %d tactics precompiled",
             num_up_relu2,
         )
+    if (
+        envs.SGLANG_OPT_ERGO_EXPERT_BALANCE.get() > 0
+        or envs.SGLANG_OPT_ERGO_EXPERT_BALANCE_PREFILL.get() > 0
+    ) and getattr(model, "expert_placement", None) is None:
+        from sglang.srt.layers.moe import ergo_expert_balance
+
+        # ModelRunner.forward calls expert_placement.on_forward_end.
+        model.expert_placement = ergo_expert_balance.maybe_build(
+            ff for ff in model.model.modules() if isinstance(ff, ErgoMoEFeedForward)
+        )
     num_qkv_epilogue = _precompile_qkv_epilogue(model)
     if num_qkv_epilogue:
         logger.info(
