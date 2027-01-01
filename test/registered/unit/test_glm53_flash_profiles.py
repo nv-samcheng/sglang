@@ -23,6 +23,22 @@ class TestFlashProfiles(unittest.TestCase):
             presets.apply_preset_from_env(env)
             self.assertEqual((env[cluster], env[tile]), expected)
 
+    def test_tp16_defaults_do_not_leak_to_shared_preset(self):
+        base = {presets.PRESET_ENV: "gb300-tp8-c1"}
+        tp16 = {**base, presets.PROFILE_ENV: "tp16-c1"}
+        presets.apply_preset_from_env(tp16)
+        expected = {
+            "SGLANG_NVIDIA_MEGA_VERIFY_HEAD_PL2_MIB": "32",
+            "SGLANG_OPT_NEXTN_WAIT_INPUTS": "1",
+            "SGLANG_OPT_AGG_EARLY_PROMPT_RELEASE": "1",
+        }
+        for key, value in expected.items():
+            self.assertEqual(tp16[key], value)
+        for env in (base.copy(), {**base, presets.PROFILE_ENV: "tp8-c1"}):
+            presets.apply_preset_from_env(env)
+            for key in expected:
+                self.assertNotIn(key, env)
+
     def test_override_and_child(self):
         key = "SGLANG_OPT_GLM53_DENSE_M6_TP4_ONE_LAUNCH"
         env = {
