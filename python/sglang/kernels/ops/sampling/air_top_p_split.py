@@ -69,6 +69,8 @@ def top_p_renorm_probs_split_apply(
     probs: torch.Tensor,
     top_p: Union[torch.Tensor, float],
     write_splits: Optional[int] = None,
+    *,
+    plan_rows: Optional[int] = None,
 ) -> Optional[torch.Tensor]:
     if (
         not probs.is_cuda
@@ -98,14 +100,20 @@ def top_p_renorm_probs_split_apply(
     partials = torch.empty(
         (batch_size * _APPLY_THREADS,), dtype=torch.float32, device=probs.device
     )
-    module.air_top_p_renorm_split_apply(
+    run = (
+        module.air_top_p_renorm_split_apply
+        if plan_rows is None
+        else module.air_top_p_renorm_split_apply_planned
+    )
+    run(
         probs,
         out,
         top_p_arr,
         top_p_val,
         workspace,
         partials,
-        int(write_splits or _write_splits(batch_size)),
+        int(write_splits or _write_splits(plan_rows or batch_size)),
+        *(() if plan_rows is None else (plan_rows,)),
     )
     return out
 

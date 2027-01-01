@@ -116,6 +116,9 @@ class NVLinkVocabGather(VocabGather):
         cols_rows: int = 0,
         cols_graph_alias: bool = False,
     ) -> None:
+        from sglang.srt.environ import envs
+
+        self._draft_col_blocks = 64 if envs.SGLANG_OPT_ERGO_OWNER_TAIL.get() else 0
         self._lease = lease
         self.world_size = int(group.world_size)
         self.fallback = fallback
@@ -243,6 +246,31 @@ class NVLinkVocabGather(VocabGather):
             return local
         return local.clone(memory_format=torch.contiguous_format)
 
+    def _draft_columns(self, rows: int, width: int, dtype: torch.dtype) -> bool:
+        return (
+            self._draft_col_blocks > 0
+            and self.pull_out is not None
+            and self.pull_mc_ptr != 0
+            and dtype == self.pull_out.dtype == torch.bfloat16
+            and width == self.pull_out.shape[1]
+            and width % (_COLS_CHUNK_BYTES // 2) == 0
+            and 0 < rows * self.world_size <= self.pull_out.shape[0]
+        )
+
+    def draft_logits_buffer(
+        self, rows: int, vocab: int, dtype: torch.dtype
+    ) -> Optional[torch.Tensor]:
+        """Use only for the persistent, deferred draft block output.
+
+        Each call to gather_into fills the same allocation. The next push
+        writes locally after prior reads. Column gather rendezvous on every
+        peer before its first store, so earlier local readers have finished.
+        """
+        width, remainder = divmod(vocab, self.world_size)
+        if remainder or not self._draft_columns(rows, width, dtype):
+            return None
+        return self.pull_out.view(-1, vocab)[:rows]
+
     def gather_into(self, local: torch.Tensor, out: torch.Tensor) -> None:
         # SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS: the rank-major gathered rows go
         # into ``out`` with one transposing copy (no whole-row temporary, then a
@@ -262,6 +290,20 @@ class NVLinkVocabGather(VocabGather):
             if self.pull_out is None or total_rows > self.pull_out.shape[0]:
                 return super().gather_into(local, out)
             from sglang.kernels.ops.communication import nvlink_comm
+
+            if self._draft_columns(rows, width, local.dtype):
+                # SGLANG_OPT_ERGO_OWNER_TAIL: place the columns directly in the
+                # same symmetric allocation instead of transposing afterwards.
+                nvlink_comm.all_gather_cols(
+                    self.comm,
+                    self._kernel_input(local),
+                    self.pull_mc_ptr,
+                    num_blocks=self._draft_col_blocks,
+                    num_unroll=_COLS_UNROLL,
+                )
+                if out.data_ptr() != self.pull_out.data_ptr():
+                    out.copy_(self.pull_out[:total_rows].view_as(out))
+                return
 
             stacked = self.pull_out[:total_rows]
             nvlink_comm.all_gather_pull(
@@ -286,6 +328,26 @@ class NVLinkVocabGather(VocabGather):
         )
         nvlink_comm.all_gather_push(self.comm, self._kernel_input(local), gathered)
         return gathered
+
+    def gather_deferred(self, local: torch.Tensor) -> torch.Tensor:
+        """The full gather a captured graph deferred (SGLANG_OPT_ERGO_OWNER_TAIL),
+        with the lifetime the in-graph result would have had."""
+        if (
+            self.cols_graph_alias
+            and local.nbytes > self.slot_bytes
+            and self.cols_fits(local)
+        ):
+            from sglang.kernels.ops.communication import nvlink_comm
+
+            nvlink_comm.all_gather_cols(
+                self.comm,
+                self._kernel_input(local),
+                self.cols_mc_ptr,
+                num_blocks=_COLS_BLOCKS,
+                num_unroll=_COLS_UNROLL,
+            )
+            return self.cols_out[: local.shape[0]]
+        return self(local)
 
     def _cols(self, local: torch.Tensor) -> torch.Tensor:
         from sglang.kernels.ops.communication import nvlink_comm
@@ -381,6 +443,27 @@ def _default_symm_rows() -> int:
         )
     except Exception:
         return 0
+
+
+def owner_tail_rows(rows: int, *, draft: bool) -> int:
+    """SGLANG_OPT_ERGO_OWNER_TAIL: never size a verify gather below the largest batch."""
+    from sglang.srt.environ import envs
+
+    if not envs.SGLANG_OPT_ERGO_OWNER_TAIL.get():
+        return rows
+    from sglang.srt.runtime_context import get_exec, get_schedule, get_spec
+
+    try:
+        bs = max(
+            [int(get_schedule().max_running_requests or 0)]
+            + [int(b) for b in (get_exec().graph.cuda_graph_config.decode.bs or [])]
+        )
+        width = int(get_spec().speculative_num_draft_tokens or 0)
+    except Exception:  # noqa: BLE001
+        return rows
+    if width < 2:
+        return rows
+    return max(rows, min(bs, 256) * (width - 1 if draft else width))
 
 
 def make_vocab_gather(

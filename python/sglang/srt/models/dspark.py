@@ -15,7 +15,10 @@ from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
     MultimemAllGatherer,
     recommended_max_tokens,
 )
-from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
+from sglang.srt.distributed.device_communicators.vocab_gather import (
+    make_vocab_gather,
+    owner_tail_rows,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
@@ -281,7 +284,9 @@ class VanillaMarkov(BaseDSparkMarkovHead):
         self._w2_rows = slice(start, end)
         # SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS: room for the kept step logits
         # (bs * gamma rows) on the NVLink pull path; None keeps the default rows.
-        spec_rows = envs.SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS.get()
+        spec_rows = owner_tail_rows(
+            envs.SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS.get(), draft=True
+        )
         gather = make_vocab_gather(
             group,
             local_width=per_partition,
@@ -721,7 +726,19 @@ class DSparkDraftMixin:
         ``commit_proj_tp_columns_ready``: this rank's output columns of the fc weight,
         the multimem all-gather (no NCCL fallback), then ``hidden_norm``."""
         start, end = self._commit_proj_columns
-        local = F.linear(target_hidden, self.fc.weight[start:end])
+        matmul = torch.backends.cuda.matmul
+        if (
+            envs.SGLANG_OPT_ERGO_OWNER_TAIL.get()
+            and matmul.allow_bf16_reduced_precision_reduction
+        ):
+            # The narrower GEMM may take a split-K tactic: keep its partials in FP32.
+            matmul.allow_bf16_reduced_precision_reduction = False
+            try:
+                local = F.linear(target_hidden, self.fc.weight[start:end])
+            finally:
+                matmul.allow_bf16_reduced_precision_reduction = True
+        else:
+            local = F.linear(target_hidden, self.fc.weight[start:end])
         # The gathered rows are a view of the symmetric buffer; hidden_norm copies them
         # out before the next gather can overwrite it.
         return self.hidden_norm(self._commit_proj_gatherer(local))

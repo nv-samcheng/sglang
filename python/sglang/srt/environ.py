@@ -672,7 +672,16 @@ class Envs:
     # bit-identical to the replicated fc. Every rank gets the same rows. Prefill and
     # the inline commit keep the replicated fc; so does a step without multicast or
     # with more rows than the gather buffer.
-    SGLANG_OPT_DSPARK_COMMIT_PROJ_TP_COLUMNS = EnvBool(False)
+    SGLANG_OPT_DSPARK_COMMIT_PROJ_TP_COLUMNS = EnvBool(
+        lambda: envs.SGLANG_OPT_ERGO_OWNER_TAIL.get()
+    )
+    # TP8 Ergo DSpark on SM103: request-owned verification tail
+    # (speculative/dspark_components/ergo_owner_tail.py). Logits travel only to the
+    # rank that owns each request; also turns on the column-split commit projection
+    # above, a sparse verify mask, the SM103 radix top-p and peer-read embeddings.
+    # CFG is a JSON object of knobs (see DEFAULTS in that module).
+    SGLANG_OPT_ERGO_OWNER_TAIL = EnvBool(False)
+    SGLANG_ERGO_OWNER_TAIL_CFG = EnvStr("")
     # DSpark/DFlash verify target probs under top-p (no top-k): softmax(logits / T) on
     # FlashInfer's softmax and the top-p renorm on FlashInfer's one-launch cluster kernel
     # (#9598), launched from SGLang on compute capability 10.3 / 10.7 with the VR plan
@@ -687,6 +696,12 @@ class Envs:
     SGLANG_OPT_ERGO_PREBUILD_TOP_P_CLUSTER = EnvBool(False)
     # With FAST_PROBS on GB300 (10.3): rows <= 9 of the cluster top-p take launch config 3.
     SGLANG_OPT_ERGO_TOP_P_SM103_PLAN = EnvBool(False)
+    # For 1..320 aligned 262144-wide rows on SM103, use the FlashInfer 0.7.7
+    # radix specialization with stock summation order. Takes precedence over
+    # SGLANG_OPT_ERGO_TOP_P_SM103_PLAN on this path.
+    SGLANG_OPT_ERGO_TOP_P_SM103_RADIX = EnvBool(
+        lambda: envs.SGLANG_OPT_ERGO_OWNER_TAIL.get()
+    )
     # Deterministic AIR top-p renorm (FlashInfer top_p_renorm_probs, is_deterministic):
     # the same init and radix kernels, then its one-CTA-per-row apply kernel split over
     # many CTAs (kernels/ops/sampling/csrc/air_top_p_split_apply.cu, FlashInfer JIT).
