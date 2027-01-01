@@ -2852,6 +2852,12 @@ def _up_relu2_shapes(model: nn.Module) -> tuple[set, set]:
     return shapes, early_shapes
 
 
+from sglang.srt.layers.moe import ergo_split_experts as _spx  # noqa: E402
+
+if _spx.ENABLED:  # SGLANG_OPT_ERGO_SPLIT_EXPERTS: second, channel-split expert copy
+    _spx.attach(globals())
+
+
 def _precompile_up_relu2(model: nn.Module) -> int:
     """Compile the relu2-epilogue tactics of the up weights before CUDA graph
     capture (one compile per tactic serves every m; a cluster split-K tactic by

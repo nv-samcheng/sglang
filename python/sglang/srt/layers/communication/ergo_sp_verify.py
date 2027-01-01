@@ -38,6 +38,11 @@ try:  # Optional adapter for attention DP (MegaMoE across several attention-TP g
 except ImportError:
     _dp = None
 
+try:  # Optional channel-split experts in place of MegaMoE.
+    from sglang.srt.layers.moe import ergo_split_experts as _spx
+except ImportError:
+    _spx = None
+
 logger = logging.getLogger(__name__)
 
 W, H = 8, 8192
@@ -423,7 +428,7 @@ def _down(ff, a, cfg, dg=0):
         return F.linear(a, ff.spv_w[g][1])
 
 
-def _route(ff, buf, x, live, cfg, E, mm, view=None):
+def _route(ff, buf, x, live, cfg, E, mm, view=None, logits_only=False):
     st = _state
     R = x.shape[0]
     if view is not None:
@@ -439,6 +444,8 @@ def _route(ff, buf, x, live, cfg, E, mm, view=None):
         logits_fn = lambda rows: tm(rows, ff.gate_kernel)
     else:
         logits_fn = None
+    if logits_only:
+        return (logits_fn or ff.compute_router_logits)(x)
     dp = _dp is not None and _dp.active()
     phys = {}
     fused = cfg["fgate"] and R <= 128
@@ -562,6 +569,10 @@ def forward(model, input_ids, positions, fb, cfg):
 
         if not get_is_capture_mode():
             over = 0  # a CUDA graph schedule; eager passes run the shared expert first
+    spx = None
+    if _spx is not None and _spx.ENABLED and not st.replicas:
+        cfg = dict(cfg)
+        spx = _spx.plan(cfg, R)
     gsms = cfg["gsms"]
     if not over and cfg["over"]:
         cfg = {**cfg, "sms": 0, "pre": 0, "ctas": 2}
@@ -571,6 +582,21 @@ def forward(model, input_ids, positions, fb, cfg):
     # Routers that balance replicas across ranks read every token's rows and apply the pass's own bound.
     wide = bool(g == W and st.replicas and st.view_kw and n % W == 0
                 and max(1, getattr(mm, "_REPLICA_MIN_ROWS", 1)) <= R <= getattr(mm, "_REPLICA_MAX_ROWS", 0))
+
+    if spx is not None and live is not None and live.dtype != torch.int32:
+        live = live.to(torch.int32)
+
+    def route(ff):
+        if spx is None:
+            return _route(ff, buf, x, live, cfg, E, mm, view)
+
+        return _spx.route(ff, x, live, spx, lambda v: _route(ff, buf, v, live, cfg, E, mm, None, True))
+
+    def launch(ff, routed, tile):
+        if spx is None:
+            _launch(ff, buf, routed, cfg, mm, moe_flags)
+        else:
+            _spx.run(ff, tile, routed, spx, cfg["sms"])
 
     def send(sh, sw, eps, delay):
         """Side-stream half of the MoE boundary; returns what `_finish` consumes."""
@@ -625,10 +651,10 @@ def forward(model, input_ids, positions, fb, cfg):
                 # The shared expert beside MegaMoE, on the SMs MegaMoE leaves free.
                 if not cfg["fork"]:
                     st.side2.wait_stream(main)
-                _route(ff, buf, x, live, cfg, E, mm, view)
+                tile = route(ff)
                 if cfg["fork"]:
                     st.side2.wait_stream(main)
-                _launch(ff, buf, routed, cfg, mm, moe_flags)
+                launch(ff, routed, tile)
                 with torch.cuda.stream(st.side2):
                     if early:
                         _fence()
@@ -640,10 +666,10 @@ def forward(model, input_ids, positions, fb, cfg):
                 if cfg["side"]:
                     st.side.wait_stream(main)
                     with torch.cuda.stream(st.side):
-                        _route(ff, buf, x, live, cfg, E, mm, view)
+                        tile = route(ff)
                     x.record_stream(st.side)
                 else:
-                    _route(ff, buf, x, live, cfg, E, mm, view)
+                    tile = route(ff)
                 if early:
                     _fence()
                 sh = _down(ff, _up(ff, xs, cfg, E), cfg)
@@ -655,7 +681,7 @@ def forward(model, input_ids, positions, fb, cfg):
                     sh.record_stream(st.side2)
                 if cfg["side"]:
                     main.wait_stream(st.side)
-                _launch(ff, buf, routed, cfg, mm, moe_flags)
+                launch(ff, routed, tile)
                 if split:
                     main.wait_stream(st.side2)
                     sent.record_stream(main)
