@@ -450,3 +450,56 @@ def all_gather_direct(
         tuning.block_size,
     )
     return output
+
+
+@cache_once
+def _ergo_verify_module() -> Module:
+    return load_jit(
+        "ergo_verify_rs_norm",
+        cuda_files=["distributed/fused_all_reduce/push/ergo_verify.cuh"],
+        cuda_wrappers=[
+            ("run", "host::distributed::push::ergo_verify_rs_norm"),
+            ("run_moe", "host::distributed::push::ergo_verify_moe_rs_norm"),
+        ],
+        extra_cuda_cflags=["-O3"],
+    )
+
+
+def ergo_verify_rs_norm(
+    partial: torch.Tensor,
+    input_mc_ptr: int,
+    residual: torch.Tensor,
+    branch_norm_weight: torch.Tensor,
+    branch_coefficient: torch.Tensor,
+    residual_coefficient: torch.Tensor,
+    next_norm_weight: torch.Tensor,
+    eps: float,
+    *,
+    routed: torch.Tensor | None = None,
+    shared_norm_weight: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """TP8 verification only. The caller owns the symmetric partial buffer."""
+    residual_out = torch.empty_like(residual)
+    next_input = torch.empty_like(residual, dtype=torch.bfloat16)
+    module = _ergo_verify_module()
+    assert (routed is None) == (shared_norm_weight is None)
+    if routed is None:
+        op = module.run
+        inputs = (residual,)
+    else:
+        op = module.run_moe
+        inputs = (routed.contiguous(), residual, shared_norm_weight)
+    op(
+        _COMMS.get(8),
+        partial,
+        input_mc_ptr,
+        *inputs,
+        branch_norm_weight,
+        branch_coefficient,
+        residual_coefficient,
+        next_norm_weight,
+        residual_out,
+        next_input,
+        float(eps),
+    )
+    return residual_out, next_input

@@ -356,10 +356,54 @@ class SeqShard:
         ):
             output, _ = linear(self.pad(x), skip_all_reduce=True)
             return self.reduce_scatter(output)
+        return self.multimem.reduce_scatter(self.project_partial(linear, x))
+
+    def project_partial(self, linear, x: torch.Tensor) -> torch.Tensor:
+        """Project directly into the symmetric input of the next reduce-scatter."""
         partial = self.multimem.partial_rows(self.padded_tokens)
         linear(x, skip_all_reduce=True, output_tensor=partial[: x.shape[0]])
         partial[x.shape[0] :].zero_()
-        return self.multimem.reduce_scatter(partial)
+        return partial
+
+    def can_fuse_verify_rs(self, linear, x: torch.Tensor) -> bool:
+        return (
+            self.verify
+            and self.multimem is not None
+            and self.multimem.world_size == self.group.world_size == 8
+            and self.hidden_size == linear.output_size == 8192
+            and x.dtype == torch.bfloat16
+            and 17 <= self.rows <= 96
+            and self.padded_tokens == self.num_tokens
+            and _unquantized(linear)
+        )
+
+    def verify_rs_norm(
+        self,
+        partial,
+        res,
+        bn,
+        blend,
+        next_norm,
+        *,
+        routed=None,
+        shared_norm_weight=None,
+    ):
+        from sglang.kernels.ops.communication import sp_collective
+
+        assert self.verify and partial.data_ptr() == self.multimem.partial.data_ptr()
+        reduction_policy.maybe_record("multimem_rs", partial)
+        return sp_collective.ergo_verify_rs_norm(
+            partial,
+            self.multimem.partial_mc,
+            res.contiguous(),
+            bn.weight,
+            blend.branch_coefficient,
+            blend.residual_coefficient,
+            next_norm.weight,
+            bn.eps,
+            routed=routed,
+            shared_norm_weight=shared_norm_weight,
+        )
 
     def reduce_scatter_computed(
         self,

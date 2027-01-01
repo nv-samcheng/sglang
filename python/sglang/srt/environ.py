@@ -3481,6 +3481,12 @@ class Envs:
     # broadcast. Needs SGLANG_ERGO_SEQ_PARALLEL_MULTIMEM. 0 keeps every target
     # verify replicated. Not bit-exact with the all-reduce path.
     SGLANG_OPT_ERGO_VERIFY_SEQ_PARALLEL_MIN_ROWS = EnvInt(0)
+    # On GB300 TP8 target verify, fuse WO reduce-scatter and the attention
+    # boundary norms on this rank's local rows. Keep SP prefill unchanged.
+    SGLANG_OPT_ERGO_VERIFY_RS_NORM = EnvBool(False)
+    # Fuse the sharded shared expert's reduce-scatter with the MegaMoE
+    # output norms in SP target verify. Requires fused FFN output norms.
+    SGLANG_OPT_ERGO_VERIFY_MOE_RS_NORM = EnvBool(False)
 
     # ===================================================================
     # Symmetric memory

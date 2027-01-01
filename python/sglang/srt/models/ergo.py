@@ -146,6 +146,8 @@ _FUSE_FFN_OUT_NORMS = envs.SGLANG_OPT_ERGO_FUSE_FFN_OUT_NORMS.get()
 # target verify of at most _AR_NORM_MAX_TOKENS rows (SGLANG_OPT_ERGO_AR_NORM_FUSION).
 # The push kernels sum the ranks' bf16 partials in fp32, in rank order.
 _AR_NORM_FUSION = envs.SGLANG_OPT_ERGO_AR_NORM_FUSION.get()
+_VERIFY_RS_NORM = envs.SGLANG_OPT_ERGO_VERIFY_RS_NORM.get()
+_VERIFY_MOE_RS_NORM = envs.SGLANG_OPT_ERGO_VERIFY_MOE_RS_NORM.get()
 _AR_NORM_MAX_TOKENS = max(
     1, min(128, envs.SGLANG_OPT_ERGO_AR_NORM_FUSION_MAX_TOKENS.get())
 )
@@ -777,6 +779,17 @@ class ErgoBlock(nn.Module):
             parts = self.feed_forward.forward_partials(ffn_in, fb) if moe else None
             if parts is not None:
                 return self._ar_norm_moe_boundary(ar_comm, *parts, res, next_norm)
+        elif (
+            _VERIFY_RS_NORM
+            and sp is not None
+            and res.dtype == torch.float32
+            and an.eps == self.ffn_norm.eps
+            and sp.can_fuse_verify_rs(self.attention.wo, x)
+            and current_arch().is_sm(10, 3)
+            and not self.attention._use_sp_peer(sp, x)
+        ):
+            partial = self.attention(x, pos, fb, sp, skip_all_reduce=True)
+            res, ffn_in = sp.verify_rs_norm(partial, res, an, ar, self.ffn_norm)
         else:
             attn = self.attention(x, pos, fb, sp)
             res, ffn_in = _blend(attn, res, an, ar, self.ffn_norm)
@@ -820,7 +833,31 @@ class ErgoBlock(nn.Module):
         """SGLANG_OPT_ERGO_PREFILL_FUSE_FFN_OUT_NORMS: on this rank's rows of a
         sequence-parallel extend, the MoE output norm and the post-FFN
         norm-blend-norm in one launch (bit-identical to the two)."""
-        sh, routed = self.feed_forward.seq_parallel_parts(ffn_in, sp)
+        ff, fn, fr = self.feed_forward, self.post_ffn_norm, self.post_ffn_residual
+        if (
+            _VERIFY_MOE_RS_NORM
+            and sp.verify
+            and ff.shard_shared_expert
+            and ff.use_mega_moe
+            and not ff.allreduce_ep
+            and res.dtype == torch.float32
+            and fn.eps == next_norm.eps
+            and sp.can_fuse_verify_rs(ff.shared_down_proj, ffn_in)
+            and current_arch().is_sm(10, 3)
+        ):
+            # The rows-only MegaMoE path leaves the symmetric partial intact.
+            # Its side stream joins before the local routed result is produced.
+            partial, routed = ff.seq_parallel_parts(ffn_in, sp, defer_rs=True)
+            return sp.verify_rs_norm(
+                partial,
+                res,
+                fn,
+                fr,
+                next_norm,
+                routed=routed,
+                shared_norm_weight=ff.shared_expert_output_norm.scale,
+            )
+        sh, routed = ff.seq_parallel_parts(ffn_in, sp)
         return self._moe_blend(sh, routed, ffn_in.dtype, res, next_norm)
 
     def _moe_blend(self, sh, routed, dtype, res, next_norm, *, sp_fp32_add=False):
@@ -998,8 +1035,8 @@ class ErgoAttention(nn.Module):
     def forward(
         self, hidden_states, positions, forward_batch, sp=None, skip_all_reduce=False
     ):
-        """With `skip_all_reduce` (SGLANG_OPT_ERGO_AR_NORM_FUSION; not with `sp`),
-        this rank's partial of `wo`, for a caller that all-reduces it."""
+        """With `skip_all_reduce`, return this rank's partial of `wo` to
+        the caller that fuses its all-reduce or verify reduce-scatter."""
         # Idle DP ranks run empty batches, which RoPE cannot reshape.
         if hidden_states.shape[0] == 0:
             return hidden_states
@@ -1098,8 +1135,10 @@ class ErgoAttention(nn.Module):
         """wo summed over TP; under a sequence-parallel extend, this rank's
         rows of that sum. The peer path returns heads to their row owners for
         a single full-K BF16 projection with FP32 accumulation. With
-        `skip_all_reduce` (never with `sp`), this rank's partial."""
+        `skip_all_reduce`, this rank's partial."""
         if sp is not None:
+            if skip_all_reduce:
+                return sp.project_partial(self.wo, attn_out)
             if self._use_sp_peer(sp, attn_out):
                 x = self.sp_peer.wo(attn_out.contiguous(), sp.num_tokens)
                 result = _sp_peer_linear(x, self.wo_full)
@@ -1890,9 +1929,10 @@ class ErgoMoEFeedForward(nn.Module):
         sh_n = _rms_norm_rows_(sh, sh_sc, self.rms_norm_eps)
         return (routed.float() + sh_n.float()).to(dtype)
 
-    def seq_parallel_parts(self, x: torch.Tensor, sp):
+    def seq_parallel_parts(self, x: torch.Tensor, sp, *, defer_rs: bool = False):
         """The shared expert's output before its norm and the routed experts'
-        sum on this rank's rows of a sequence-parallel extend, both [rows, h]."""
+        sum on this rank's rows, both [rows, h]. With defer_rs the shared
+        output is a [padded_tokens, h] TP partial for the fused consumer."""
         # A verify step reads every weight once per step: the replicated copies
         # would read eight times the TP-sharded bytes.
         if self.sp_replicated_shared and not sp.verify:
@@ -1939,7 +1979,8 @@ class ErgoMoEFeedForward(nn.Module):
                 )
             else:
                 sh = relu2(self.shared_up_proj(all_rows)[0], fast_math=False)
-            sh = sp.row_parallel(self.shared_down_proj, sh)
+            project = sp.project_partial if defer_rs else sp.row_parallel
+            sh = project(self.shared_down_proj, sh)
         else:
             sh, _ = self.shared_up_proj(x)
             sh, _ = self.shared_down_proj(relu2(sh, fast_math=False))
