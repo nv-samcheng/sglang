@@ -2416,6 +2416,10 @@ class Envs:
     # See docs/references/environment_variables.
     SGLANG_ENABLE_PCIE_IPC_ALLREDUCE = EnvBool(False)
     SGLANG_PCIE_IPC_MAX_NUMEL = EnvInt(0)
+    # TP8 Ergo DSpark draft on SM103: "1", "all" or a comma list of stages
+    # (see models/ergo_draft.py), and a JSON object of knob overrides.
+    SGLANG_OPT_ERGO_DRAFT = EnvStr("")
+    SGLANG_OPT_ERGO_DRAFT_CFG = EnvStr("")
 
     # ===================================================================
     # RoPE cache

@@ -2015,6 +2015,12 @@ class DFlash2BeamDraftModel(DFlash2DraftModel):
     """Alias for checkpoints declaring architectures=["DFlash2BeamDraftModel"]."""
 
 
+from sglang.srt.models import ergo_draft as _ergo_draft  # noqa: E402
+
+if _ergo_draft.ENABLED:
+    # SGLANG_OPT_ERGO_DRAFT: wrap the draft forward of this module.
+    _ergo_draft.attach(globals())
+
 EntryClass = [
     DFlashDraftModel,
     DFlashLagunaForCausalLM,
