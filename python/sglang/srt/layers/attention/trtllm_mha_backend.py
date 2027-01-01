@@ -62,6 +62,7 @@ from sglang.srt.layers.attention.trtllm_mha_prims_ts import (
 from sglang.srt.layers.attention.trtllm_mla_backend import (
     make_persistent_multi_ctas_kv_counter_buffer,
 )
+from sglang.srt.layers.attention import ergo_attn_chain as _achain
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
 from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
 from sglang.srt.layers.cp.utils import is_cp_active
@@ -3219,6 +3220,17 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             # SGLANG_OPT_BQV_VERIFY: BF16-Q global-layer verify on the bqv kernel.
             o = self._run_bqv_verify(
                 q, k_cache, v_cache, page_table, layer, bmm1_scale, bmm2_scale
+            )
+        if (
+            o is None
+            and _achain.ENABLED
+            and forward_batch.forward_mode.is_target_verify()
+            and layer.attn_type == AttentionType.DECODER
+            and not uses_native_fp4
+            and attention_sink is None
+        ):
+            o = _achain.swa(
+                self, q, k_cache_raw, v_cache_raw, page_table, layer, bmm1_scale, bmm2_scale
             )
         if (
             o is None

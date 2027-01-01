@@ -2787,4 +2787,10 @@ def _precompile_dense_gemm_kernels(model: ErgoForCausalLM) -> None:
             )
 
 
+from sglang.srt.layers.attention import ergo_attn_chain as _achain  # noqa: E402
+
+if _achain.ENABLED:
+    # SGLANG_OPT_ERGO_ATTN_CHAIN: wrap the verify attention path of this module.
+    _achain.attach(globals())
+
 EntryClass = ErgoForCausalLM

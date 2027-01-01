@@ -1818,6 +1818,19 @@ class Envs:
     SGLANG_OPT_BQV_VERIFY = EnvBool(False)
     # SM120 FlashMLA decode backend: "flashinfer" (default), "triton", or "torch".
     SGLANG_SM120_FLASHMLA_BACKEND = EnvStr("flashinfer")
+    # TP8 Ergo target verify on SM103: "1" (tuned set), "all" or a comma list of
+    # qkv,swa,wo,shared served by sgl_nvidia_mega.ergo.achain
+    # (see layers/attention/ergo_attn_chain.py).
+    SGLANG_OPT_ERGO_ATTN_CHAIN = EnvStr("")
+    SGLANG_OPT_ERGO_ATTN_CHAIN_QKV_MIN_ROWS = EnvInt(1)
+    SGLANG_OPT_ERGO_ATTN_CHAIN_QKV_MAX_ROWS = EnvInt(256)
+    SGLANG_OPT_ERGO_ATTN_CHAIN_SWA_MIN_BS = EnvInt(1)
+    SGLANG_OPT_ERGO_ATTN_CHAIN_SWA_MAX_BS = EnvInt(8)
+    SGLANG_OPT_ERGO_ATTN_CHAIN_WO_MIN_ROWS = EnvInt(33)
+    SGLANG_OPT_ERGO_ATTN_CHAIN_WO_MAX_ROWS = EnvInt(64)
+    SGLANG_OPT_ERGO_ATTN_CHAIN_SHARED_MIN_ROWS = EnvInt(9)
+    SGLANG_OPT_ERGO_ATTN_CHAIN_SHARED_MAX_ROWS = EnvInt(128)
+    SGLANG_OPT_ERGO_ATTN_CHAIN_KNOBS = EnvStr("")
     # Store DeepSeek-V4 SWA KV directly in FlashInfer's 64-token SM120 page
     # layout. The scheduler continues to allocate 256-token logical pages.
     SGLANG_OPT_SM120_DIRECT_SWA_KV = EnvBool(False)
