@@ -436,6 +436,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # staging, not an L2 tier); resolved in init_hicache, which also
         # constructs the pipeline collaborator (None = cache mode).
         self.host_memory_mode = "cache"
+        self._swa_chunk_marks: dict[NodeId, bool] | None = None
         self.buffer_pipeline: Optional[BufferModePipeline] = None
         # Session of the insert whose actions are being applied (see ``insert``).
         self.insert_session_id: Optional[str] = None
@@ -562,6 +563,9 @@ class UnifiedRadixCache(BasePrefixCache):
         for event in self._backup_copy_events:
             event.synchronize()
         self._backup_copy_events = []
+        if self._swa_chunk_marks is not None:
+            self._swa_chunk_marks.clear()
+        self._swa_chunk_skips = 0
         self.tree_core.reset()
         self.session_refs.reset()
 
@@ -723,6 +727,22 @@ class UnifiedRadixCache(BasePrefixCache):
             and self.cache_controller.write_policy == "write_back"
         )
         self._init_mamba_path_cap_counts_host()
+        self._swa_chunk_marks = None
+        if (
+            envs.SGLANG_OPT_ERGO_SWA_CHUNK_EVICTION.get()
+            and get_disagg().disaggregation_mode == "prefill"
+            and self.is_write_back
+            and self.host_memory_mode == "cache"
+            and storage_backend is None
+            and self._tree_core_backend == "rust"
+            and not self.evicts_by_joint_lru
+            and not self.is_mamba_enabled
+            and params.swa_gates_prefix_match
+            and self.sliding_window_size is not None
+        ):
+            self._swa_chunk_marks = {}
+            if get_parallel().tp_rank == 0:
+                logger.info("Intermediate prefill SWA checkpoint eviction enabled")
         # Pre-seed the logical dropped-tokens series.
         if self.metrics_collector is not None and self.cache_controller is not None:
             reasons = ["host_pressure"]
@@ -1257,6 +1277,46 @@ class UnifiedRadixCache(BasePrefixCache):
         for ct, n in delta.items():
             tracker[ct] += n
 
+    def _mark_swa_chunk(
+        self, req: Req, node_id: NodeId, up_to: int, inserted: int
+    ) -> None:
+        # Rust node IDs are monotonic, including across splits and tree resets.
+        # A repeat at the same endpoint, even on a different request, cancels
+        # the hint. Leave at least one whole window plus alignment slack.
+        marks = self._swa_chunk_marks
+        window = self.sliding_window_size
+        if (
+            inserted < window
+            or req.bidir_prefix_len >= 0
+            or len(req.origin_input_ids) - up_to < window + 2 * self.page_size
+        ):
+            marks.pop(node_id, None)
+            return
+        # Marks for nodes evicted via other paths may never be consulted.
+        # Forgetting one only restores normal backup behavior.
+        if len(marks) >= 65536:
+            marks.clear()
+        marks[node_id] = True
+
+    def _expire_swa_chunk(self, node_id: NodeId, needed: int) -> bool:
+        # Only the Rust walk can select this victim. It filters SWA locks and
+        # dispatches ordinary leaves separately. Leave all pending copies and
+        # partial or multi-window reservations on the usual path.
+        if not self._swa_chunk_marks.pop(node_id, False):
+            return False
+        page = self.page_size
+        if (
+            self.ongoing_write_through
+            or needed != ((self.sliding_window_size + page - 1) // page) * page
+        ):
+            return False
+        self._swa_chunk_skips += 1
+        if self._swa_chunk_skips % 256 == 1 and get_parallel().tp_rank == 0:
+            logger.info(
+                "Intermediate prefill SWA backups skipped=%d", self._swa_chunk_skips
+            )
+        return True
+
     def _evict_device_next_node(
         self, component_type: ComponentType, tracker: dict[ComponentType, int]
     ) -> tuple[Optional[NodeId], bool]:
@@ -1297,13 +1357,18 @@ class UnifiedRadixCache(BasePrefixCache):
             # even if host allocation fails.
             node_id = result.swa_backup_node_id
             needed = result.swa_backup_num_tokens
-            window_host_pool = self.components[component_type]._swa_kv_pool_host
-            if (
-                window_host_pool is not None
-                and window_host_pool.available_size() < needed
+            if self._swa_chunk_marks is None or not self._expire_swa_chunk(
+                node_id, needed
             ):
-                self.evict_host(needed, component_type)
-            self.backup_node_for_write_back(node_id)
+                window_host_pool = self.components[component_type]._swa_kv_pool_host
+                if (
+                    window_host_pool is not None
+                    and window_host_pool.available_size() < needed
+                ):
+                    self.evict_host(needed, component_type)
+                self.backup_node_for_write_back(node_id)
+            # As on failed backup, finish rechecks locks before tombstoning
+            # SWA only. Full KV remains eligible for ordinary leaf write-back.
             result = self.tree_core.finish_swa_state_eviction(node_id)
         self._apply_eviction_result(result)
         if self._tracks_write_through_unbacked_evictions():
@@ -2008,6 +2073,10 @@ class UnifiedRadixCache(BasePrefixCache):
         # Update req fields
         req.kv.protect_prefix(len(new_indices))
         req.last_node = new_last_node
+        if self._swa_chunk_marks is not None:
+            self._mark_swa_chunk(
+                req, new_last_node, up_to, page_aligned_len - new_prefix_len
+            )
 
         # cleanup
         for comp in self._components_tuple:
