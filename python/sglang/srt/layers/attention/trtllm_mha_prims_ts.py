@@ -39,6 +39,8 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
+
 logger = logging.getLogger(__name__)
 
 # Prims-TS decode's compute capabilities.
@@ -631,7 +633,18 @@ class PrimsTSVerifyAttention:
         t0 = time.perf_counter()
         try:
             wrapper = self._prims_ts.BatchDecodePagedTSWrapper("HND")
-            with self._forced(fam, batch_size, q_len):
+            postinit = contextlib.nullcontext()
+            if name == "swa" and q_len in (7, 8) and fam.batch_splits:
+                batches = envs.SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_POSTINIT.get()
+                if batches:
+                    from sglang.srt.layers.attention.trtllm_mha_prims_ts_postinit import (
+                        plan_postinit,
+                        select_batches,
+                    )
+
+                    if batch_size in select_batches(batches, q_len):
+                        postinit = plan_postinit(self, wrapper, fam, batch_size, q_len)
+            with self._forced(fam, batch_size, q_len), postinit:
                 workspace = self._ensure_workspace(
                     self._workspace_size(fam, batch_size, q_len)
                 )

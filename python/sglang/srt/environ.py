@@ -1757,6 +1757,9 @@ class Envs:
     # sglang at compile time (trtllm_mha_prims_ts_early). The dependents still wait
     # for the attention grid to complete: same bits.
     SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_EARLY_TRIGGER = EnvBool(False)
+    # Comma-separated verify batches for the SM103 BF16 SWA late PDL wait.
+    # Empty keeps the default FlashInfer plan.
+    SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_POSTINIT = EnvStr("")
     # Standalone split-KV reducer of every Prims-TS verify family (target and
     # draft): "" keeps FlashInfer's; "wide[:threads=N][:batch=N][:trigger=0|1]"
     # runs trtllm_mha_prims_ts_reducer's (bit-identical: same per-lane split
