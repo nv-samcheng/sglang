@@ -40,6 +40,9 @@
 #include <climits>
 #include <flashinfer/top_p_renorm_specialized.cuh>
 
+#ifdef SGLANG_ERGO_TOP_P_SM103_RADIX
+#include "sm103_top_p_radix.cuh"
+#endif
 #include "tvm_ffi_utils.h"
 
 namespace topp = flashinfer::sampling::top_p_renorm_specialized;
@@ -70,8 +73,9 @@ inline int plan_launch_sm103(int B, int V) {
 // current stream; no host sync. A distributed caller may process only a
 // contiguous subset of the rows. Choose the same launch configuration (and FP32
 // summation order) as the full batch.
-void top_p_renorm_cluster_planned(TensorView probs, TensorView top_p,
-                                  TensorView renorm_probs, int64_t plan_rows) {
+static void top_p_renorm_cluster_impl(TensorView probs, TensorView top_p,
+                                      TensorView renorm_probs,
+                                      int64_t plan_rows, bool allow_radix) {
   CHECK_INPUT_AND_TYPE(probs, dl_float32);
   CHECK_INPUT_AND_TYPE(top_p, dl_float32);
   CHECK_INPUT_AND_TYPE(renorm_probs, dl_float32);
@@ -123,10 +127,18 @@ void top_p_renorm_cluster_planned(TensorView probs, TensorView top_p,
   const bool aligned =
       ((reinterpret_cast<uintptr_t>(in) | reinterpret_cast<uintptr_t>(out)) &
        uintptr_t(15)) == 0;
-  cudaError_t status =
-      ((V & 3) == 0 && aligned)
-          ? topp::dispatch<true>(config, in, p, out, B, V, stream)
-          : topp::dispatch<false>(config, in, p, out, B, V, stream);
+  cudaError_t status;
+#ifdef SGLANG_ERGO_TOP_P_SM103_RADIX
+  if (allow_radix && major == 10 && minor == 3 && B >= 1 && B <= 320 &&
+      V == 262144 && aligned) {
+    status = sglang::sampling::sm103_radix::launch(in, p, out, B, stream);
+  } else
+#endif
+  {
+    status = ((V & 3) == 0 && aligned)
+                 ? topp::dispatch<true>(config, in, p, out, B, V, stream)
+                 : topp::dispatch<false>(config, in, p, out, B, V, stream);
+  }
   if (status != cudaSuccess) {
     // A rejected launch configuration is not sticky; clear it so the caller's
     // fallback path and later kernels do not observe it.
@@ -137,9 +149,14 @@ void top_p_renorm_cluster_planned(TensorView probs, TensorView top_p,
       << cudaGetErrorString(status);
 }
 
+void top_p_renorm_cluster_planned(TensorView probs, TensorView top_p,
+                                  TensorView renorm_probs, int64_t plan_rows) {
+  top_p_renorm_cluster_impl(probs, top_p, renorm_probs, plan_rows, false);
+}
+
 void top_p_renorm_cluster(TensorView probs, TensorView top_p,
                           TensorView renorm_probs) {
-  top_p_renorm_cluster_planned(probs, top_p, renorm_probs, probs.size(0));
+  top_p_renorm_cluster_impl(probs, top_p, renorm_probs, probs.size(0), true);
 }
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(top_p_renorm_cluster, top_p_renorm_cluster);

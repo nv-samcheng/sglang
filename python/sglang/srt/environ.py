@@ -688,6 +688,11 @@ class Envs:
     SGLANG_OPT_ERGO_PREBUILD_TOP_P_CLUSTER = EnvBool(False)
     # With FAST_PROBS on GB300 (10.3): rows <= 9 of the cluster top-p take launch config 3.
     SGLANG_OPT_ERGO_TOP_P_SM103_PLAN = EnvBool(False)
+    # For 1..320 aligned 262144-wide rows on SM103, use the FlashInfer 0.7.7
+    # radix specialization with stock summation order. Takes precedence over
+    # SGLANG_OPT_ERGO_TOP_P_SM103_PLAN on this path. Ignored when
+    # SGLANG_OPT_DSPARK_TP_TOP_P_LOCAL is enabled.
+    SGLANG_OPT_ERGO_TOP_P_SM103_RADIX = EnvBool(False)
     # Deterministic AIR top-p renorm (FlashInfer top_p_renorm_probs, is_deterministic):
     # the same init and radix kernels, then its one-CTA-per-row apply kernel split over
     # many CTAs (kernels/ops/sampling/csrc/air_top_p_split_apply.cu, FlashInfer JIT).

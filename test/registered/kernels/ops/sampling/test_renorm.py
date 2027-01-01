@@ -252,5 +252,63 @@ def test_top_p_cluster_gb300_plan_matches_stock(rows):
             assert torch.equal(expected.view(torch.int32), actual.view(torch.int32))
 
 
+@pytest.mark.parametrize("rows", [7, 8, 9, 10, 20, 21, 40, 41, 112, 320])
+def test_top_p_cluster_gb300_radix_reduction_order(rows):
+    """Cover a row where a different FP32 reduction changes the integer target."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("SM103 cluster top-p")
+    import hashlib
+    from pathlib import Path
+
+    from flashinfer.jit import env as jit_env
+
+    from sglang.kernels.ops.sampling.top_p_renorm_cluster import (
+        _RADIX_HEADER_SHA256,
+        _module,
+    )
+
+    header = Path(
+        jit_env.FLASHINFER_INCLUDE_DIR, "flashinfer/top_p_renorm_specialized.cuh"
+    )
+    if (
+        not header.exists()
+        or hashlib.sha256(header.read_bytes()).hexdigest() != _RADIX_HEADER_SHA256
+    ):
+        pytest.skip("SM103 radix top-p requires the FlashInfer 0.7.7 header")
+
+    stock = _module((10, 3), False)
+    radix = _module((10, 3), False, True)
+    assert stock is not None and radix is not None and stock is not radix
+
+    gen = torch.Generator(device="cuda").manual_seed(137)
+    x = torch.randn((rows, 262144), device="cuda", generator=gen)
+    probs = torch.softmax(x * 3.0, dim=-1)
+    p = torch.full((rows,), 0.99, device="cuda", dtype=torch.float32)
+    probs[0] = 0
+    probs[0, 0] = p[0]
+    probs[0, 1] = (1 - p[0]) - 2.0**-24
+    probs[0, 2] = 2.0**-60
+    probs[0, 2048:2052] = 2.0**-26
+    probs[1].fill_(2.0**-18)
+    probs[2].zero_()
+    probs[3].zero_()
+    probs[3, -1] = 1
+    p[4:7] = torch.tensor([0.0, 0.5, 1.0], device="cuda")
+    expected = torch.empty_like(probs)
+    actual = torch.empty_like(probs)
+    stock.top_p_renorm_cluster(probs, p, expected)
+    radix.top_p_renorm_cluster(probs, p, actual)
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+    # Owner rows can be much narrower than their logical matrix. Explicit
+    # plans must also bypass RADIX when all rows happen to be local.
+    for plan_rows in {rows, min(320, 8 * rows)}:
+        stock.top_p_renorm_cluster_planned(probs, p, expected, plan_rows)
+        radix.top_p_renorm_cluster_planned(probs, p, actual, plan_rows)
+        assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+    stock.top_p_renorm_cluster(probs, p, expected)
+    if rows in (8, 9):
+        assert expected[0, 0].item() == 1.0 and expected[0, 1].item() == 0.0
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
