@@ -45,6 +45,7 @@ from sglang.srt.layers.communication import ergo_seq_parallel as _sp
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.ergo_mega_moe import (
+    ErgoMegaMoeRowsSideRoute,
     ErgoMegaMoeSideRoute,
     check_ergo_mega_moe_parallelism,
     forward_ergo_mega_moe,
@@ -802,7 +803,13 @@ class ErgoBlock(nn.Module):
             if routed is not None:
                 # The shared partial was pushed beside MegaMoE: reduce it here.
                 return self._split_megamoe_boundary(ar_split, routed, res, next_norm)
-        if sp is not None and moe and _PREFILL_FUSE_FFN_OUT_NORMS:
+        # A verify pass keeps the replicated verify path's MoE-out kernel
+        # (SGLANG_OPT_ERGO_FUSE_FFN_OUT_NORMS), run on this rank's rows.
+        if (
+            sp is not None
+            and moe
+            and (_PREFILL_FUSE_FFN_OUT_NORMS or (sp.verify and _FUSE_FFN_OUT_NORMS))
+        ):
             return self._seq_parallel_moe_blend(ffn_in, res, next_norm, sp)
         if sp is None and moe and _FUSE_FFN_OUT_NORMS and ffn_in.shape[0]:
             sh, routed = self.feed_forward.forward_parts(ffn_in, fb)
@@ -1913,6 +1920,7 @@ class ErgoMoEFeedForward(nn.Module):
                 )
             all_rows = sp.gather(x) if self.allreduce_ep else None
             return sh, self._seq_parallel_routed(x, all_rows, sp)
+        side = self._seq_parallel_side_route(x, sp)
         # The TP-sharded shared expert and all-reduce EP's experts see every token.
         all_rows = (
             sp.gather(x) if self.shard_shared_expert or self.allreduce_ep else None
@@ -1935,7 +1943,23 @@ class ErgoMoEFeedForward(nn.Module):
         else:
             sh, _ = self.shared_up_proj(x)
             sh, _ = self.shared_down_proj(relu2(sh, fast_math=False))
+        if side is not None:
+            return sh, side.launch(self)
         return sh, self._seq_parallel_routed(x, all_rows, sp)
+
+    def _seq_parallel_side_route(self, x, sp) -> ErgoMegaMoeRowsSideRoute | None:
+        """A verify pass's MegaMoE routing front, started on the side stream so it
+        runs beside the shared expert as on the replicated verify path
+        (SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM), or None."""
+        if not (
+            sp.verify
+            and self.use_mega_moe
+            and envs.SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM.get()
+        ):
+            return None
+        return ErgoMegaMoeRowsSideRoute.start(
+            self, x, sp.num_real_rows, live_rows=sp.live_rows
+        )
 
     def _seq_parallel_routed(self, x, all_rows, sp) -> torch.Tensor:
         """The routed experts' sum on this rank's rows, [rows, h] (padding rows

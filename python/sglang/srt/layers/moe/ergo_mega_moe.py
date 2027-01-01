@@ -473,6 +473,77 @@ class ErgoMegaMoeSideRoute:
         return y[: self._num_tokens]
 
 
+class ErgoMegaMoeRowsSideRoute:
+    """``forward_ergo_mega_moe_rows`` of a sequence-parallel target verify with its
+    routing front on ``ErgoMegaMoeSideRoute``'s side stream
+    (SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM): the same kernels on the same
+    rows, so the routes and the output are bit-identical. Same hazards as
+    ``ErgoMegaMoeSideRoute``: the fork follows the previous layer's MegaMoE in
+    the current stream's order and MegaMoE reads the buffer only after the join."""
+
+    def __init__(self, main, side, buf, hidden_states):
+        self._main, self._side, self._buf = main, side, buf
+        self._hidden_states = hidden_states
+        self._launched = False
+
+    @classmethod
+    @torch.no_grad()
+    def start(
+        cls,
+        module: ErgoMoEFeedForward,
+        hidden_states: torch.Tensor,
+        num_real_rows: int,
+        live_rows: torch.Tensor | None = None,
+    ) -> ErgoMegaMoeRowsSideRoute | None:
+        """Fork and route this rank's rows on the side stream; None (nothing run)
+        where ``forward_ergo_mega_moe_rows`` would not make exactly one launch, or
+        where ``ErgoMegaMoeSideRoute.start`` keeps routing on the current stream."""
+        if not hidden_states.is_cuda:
+            return None
+        if not getattr(module.experts, "_mega_moe_weights_built", False):
+            return None
+        from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+            is_symmetric_memory_enabled,
+        )
+
+        if is_symmetric_memory_enabled():
+            return None
+        rows = hidden_states.shape[0]
+        buf = get_ergo_mega_moe_buffer(module)
+        if rows == 0 or rows > buf.num_max_tokens_per_rank:
+            return None
+        device = hidden_states.device
+        main = torch.cuda.current_stream(device)
+        side = _ROUTE_SIDE_STREAMS.get(device)
+        if side is None:
+            side = torch.cuda.Stream(device=device)
+            _ROUTE_SIDE_STREAMS[device] = side
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            _route_into_buffer(
+                module,
+                buf,
+                hidden_states[:num_real_rows],
+                num_token_non_padded=live_rows,
+            )
+        # Only the side stream reads these: keep their memory until it has.
+        hidden_states.record_stream(side)
+        if live_rows is not None:
+            live_rows.record_stream(side)
+        return cls(main, side, buf, hidden_states)
+
+    @torch.no_grad()
+    def launch(self, module: ErgoMoEFeedForward) -> torch.Tensor:
+        """Join the side stream and launch MegaMoE; this rank's routed rows,
+        ``[rows, hidden]`` BF16, as ``forward_ergo_mega_moe_rows`` returns them."""
+        assert not self._launched, "ErgoMegaMoeRowsSideRoute.launch called twice"
+        self._launched = True
+        self._main.wait_stream(self._side)
+        out = self._hidden_states.new_empty(self._hidden_states.shape)
+        _launch(module, self._buf, out, broadcast_y=False)
+        return out
+
+
 def _try_fused_gate_dispatch(
     module, buf, rows, logits, launch_rows: int, *, phys_ids=None
 ) -> bool:
