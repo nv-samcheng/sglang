@@ -527,7 +527,16 @@ class ErgoForCausalLM(nn.Module):
         self.vr_gemm_table = _register_vr_gemm_table()
         self.vr_qkv_wide_table = _register_vr_qkv_wide_table()
         self.gb_wide_rows = _register_gb_wide_rows()
-        self.replica_refresh = _ergo_replica_refresh(self.model)
+        if envs.SGLANG_OPT_ERGO_EP8_REPLICAS_DECODE.get():
+            from sglang.srt.layers.moe import ergo_ep8_decode
+
+            self.replica_refresh = ergo_ep8_decode.build(
+                [m for m in self.model.modules() if isinstance(m, ErgoMoEFeedForward)]
+            )
+            # ModelRunner.forward calls on_forward_end outside every CUDA graph.
+            self.expert_placement = self.replica_refresh
+        else:
+            self.replica_refresh = _ergo_replica_refresh(self.model)
 
     def precompile_kernels_after_loading(self) -> None:
         m, hidden = self.model, self.config.hidden_size
@@ -556,6 +565,8 @@ class ErgoForCausalLM(nn.Module):
             m.shared_split_ok = _log_shared_split(m.ar_norm_lease, hidden)
         if envs.SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM.get():
             _log_mega_moe_route_side()
+        if envs.SGLANG_OPT_ERGO_EP8_REPLICAS_DECODE.get():
+            self.replica_refresh.attach()
         _precompile_dense_gemm_kernels(self)
         min_rows = envs.SGLANG_OPT_ERGO_WO_OWNER_MIN_ROWS.get()
         if min_rows and m.direct_wo is None:

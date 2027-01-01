@@ -3222,6 +3222,17 @@ class Envs:
     # ===================================================================
     # Ergo MoE: routing and routed-expert kernels
     # ===================================================================
+    # Drive the dynamic EP8 replicas (SGLANG_OPT_ERGO_EP8_REPLICAS with the XOR gate)
+    # from decode / verify steps alone, for a worker that runs no prefill (PD decode).
+    # The gates count their routes into the step votes; the first selection follows
+    # FIRST_ROWS decode rows, later windows double up to REFRESH_ROWS rows, and one
+    # changed layer is refilled every STRIDE steps after a target forward. ABBA > 0 is
+    # diagnostic: it hides the replicas on alternate phases of that many steps.
+    SGLANG_OPT_ERGO_EP8_REPLICAS_DECODE = EnvBool(False)
+    SGLANG_OPT_ERGO_EP8_REPLICAS_DECODE_FIRST_ROWS = EnvInt(1 << 15)
+    SGLANG_OPT_ERGO_EP8_REPLICAS_DECODE_REFRESH_ROWS = EnvInt(1 << 20)
+    SGLANG_OPT_ERGO_EP8_REPLICAS_DECODE_STRIDE = EnvInt(2)
+    SGLANG_OPT_ERGO_EP8_REPLICAS_DECODE_ABBA = EnvInt(0)
     # The sigmoid router masks the padded rows (ids -1, weights 0) itself when the
     # one-warp / Triton router serves it, instead of a separate mask launch after it.
     SGLANG_ERGO_FUSE_ROUTE_PAD_MASK = EnvBool(False)
