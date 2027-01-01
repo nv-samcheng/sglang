@@ -179,10 +179,24 @@ def config(model, fb, n):
     return plan(model, fb, n, cfg)
 
 
+# Beside the output-split experts of two attention-DP groups, 40-64 rows run the shared expert on a plain stream
+# with 12 SMs left free. There the green context slows both sides more than it saves.
+SPLIT_PLAIN = (40, 64, 12)
+
+
+def _split_schedule(n, fb, cfg):
+    st = _state
+    lo, hi, g = SPLIT_PLAIN
+    if (st.dp is None or st.split is None or not lo <= n <= hi or cfg.get("over", -1) >= 0 or cfg.get("g", 0)
+            or _split_experts(n, fb, {**DEFAULT, **cfg}) is None):
+        return cfg
+    return {**cfg, "over": 2, "g": g}
+
+
 def plan(model, fb, n, cfg):
     """Resolved settings for n rows after the first-use checks, or None."""
     st = _state
-    cfg = _resolve(cfg, n)
+    cfg = _resolve(_split_schedule(n, fb, cfg), n)
     key = (n, cfg["c"], cfg["c2"])
     mode = st.modes.get(key)
     if mode is None:
