@@ -3421,6 +3421,9 @@ class Envs:
     # rank's rows (two today); bit-identical (same per-row reductions and
     # roundings).
     SGLANG_OPT_ERGO_PREFILL_FUSE_FFN_OUT_NORMS = EnvBool(False)
+    # Fuse the SP prefill MoE boundary with an explicit FP32 addition between
+    # the BF16 shared RMS output and the BF16-rounded MoE output.
+    SGLANG_OPT_ERGO_SP_FP32_MOE_BLEND = EnvBool(False)
     # The sequence-parallel extend above inside breakable prefill CUDA graphs: a
     # captured bucket of at least ..._SEQ_PARALLEL_MIN_TOKENS tokens takes the
     # sequence-parallel row layout of its padded token count (MegaMoE routes the

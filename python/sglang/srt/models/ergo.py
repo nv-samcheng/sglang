@@ -134,7 +134,10 @@ _FUSED_MOE_FINALIZE_COL_SPLITS = (
 )
 # The MoE output norm and the post-FFN norm-blend-norm in one launch on each
 # rank's rows of a sequence-parallel extend (bit-identical).
-_PREFILL_FUSE_FFN_OUT_NORMS = envs.SGLANG_OPT_ERGO_PREFILL_FUSE_FFN_OUT_NORMS.get()
+_SP_FP32_MOE_BLEND = envs.SGLANG_OPT_ERGO_SP_FP32_MOE_BLEND.get()
+_PREFILL_FUSE_FFN_OUT_NORMS = (
+    not _SP_FP32_MOE_BLEND and envs.SGLANG_OPT_ERGO_PREFILL_FUSE_FFN_OUT_NORMS.get()
+)
 # The same outside sequence-parallel extends (decode, verify, other extends).
 _FUSE_FFN_OUT_NORMS = envs.SGLANG_OPT_ERGO_FUSE_FFN_OUT_NORMS.get()
 # Each layer's TP all-reduces fused with the boundary norms after them, in decode and
@@ -723,6 +726,24 @@ class ErgoBlock(nn.Module):
         else:
             attn = self.attention(x, pos, fb, sp)
             res, ffn_in = _blend(attn, res, an, ar, self.ffn_norm)
+        if sp is not None and moe and _SP_FP32_MOE_BLEND:
+            # The replicated shared expert produces a private BF16 result.
+            # Preserve both roundings around its sum with the routed result.
+            if (
+                fb.forward_mode == ForwardMode.EXTEND
+                and self.feed_forward.sp_replicated_shared
+                and self.feed_forward.rms_norm_eps == fn.eps
+                and ffn_in.is_cuda
+                and torch.version.hip is None
+                and ffn_in.dtype == torch.bfloat16
+                and res.dtype == torch.float32
+                and ffn_in.shape[1] == 8192
+                and 0 < ffn_in.shape[0] <= 2048
+            ):
+                sh, routed = self.feed_forward.seq_parallel_parts(ffn_in, sp)
+                return self._moe_blend(
+                    sh, routed, ffn_in.dtype, res, next_norm, sp_fp32_add=True
+                )
         if ar_split is not None and moe:
             routed = self.feed_forward.forward_mega_moe_split(ffn_in, fb, ar_split)
             if routed is not None:
@@ -742,7 +763,7 @@ class ErgoBlock(nn.Module):
         sh, routed = self.feed_forward.seq_parallel_parts(ffn_in, sp)
         return self._moe_blend(sh, routed, ffn_in.dtype, res, next_norm)
 
-    def _moe_blend(self, sh, routed, dtype, res, next_norm):
+    def _moe_blend(self, sh, routed, dtype, res, next_norm, *, sp_fp32_add=False):
         """The MoE output from its parts (the shared expert's output before its
         norm and the routed sum) blended into `res`, as one launch where the
         parts allow (SGLANG_OPT_ERGO_[PREFILL_]FUSE_FFN_OUT_NORMS)."""
@@ -758,6 +779,7 @@ class ErgoBlock(nn.Module):
                 residual_coefficient=fr.residual_coefficient,
                 next_norm_weight=next_norm.weight,
                 eps=fn.eps,
+                sp_fp32_add=sp_fp32_add,
             )
         out = ff.moe_output(sh, routed, dtype)
         return _blend(out, res, fn, fr, next_norm)

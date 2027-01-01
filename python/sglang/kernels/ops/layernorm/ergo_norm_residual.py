@@ -90,6 +90,7 @@ def _ergo_moe_out_norm_residual_norm_kernel(
     B: tl.constexpr,
     USE_PDL: tl.constexpr = False,
     PDL_EARLY_TRIGGER: tl.constexpr = False,
+    SP_FP32_ADD: tl.constexpr = False,
 ):
     if USE_PDL:
         # launch_pdl (SGLANG_OPT_ERGO_TRITON_PDL): every read after the wait
@@ -104,7 +105,20 @@ def _ergo_moe_out_norm_residual_norm_kernel(
     swv = tl.load(sw + o, mask=m, other=0.0).to(tl.float32)
     sh = (sh / rms * swv).to(sh_.dtype).to(tl.float32)
     rt = tl.load(rtp + row + o, mask=m, other=0.0).to(tl.float32)
-    br = (rt + sh).to(sh_.dtype).to(tl.float32)
+    if SP_FP32_ADD:
+        # Keep the ATen SP sum in FP32 between the two BF16 roundings.
+        # Plain addition here can lower to add.bf16x2.
+        total = tl.inline_asm_elementwise(
+            "add.rn.f32 $0, $1, $2;",
+            constraints="=f,f,f",
+            args=[rt, sh],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    else:
+        total = rt + sh
+    br = total.to(sh_.dtype).to(tl.float32)
     bwv = tl.load(bw + o, mask=m, other=0.0)
     bn = br * tl.rsqrt(tl.sum(br * br, axis=0) / H + eps) * bwv
     bcv = tl.load(bc + o, mask=m, other=0.0)
@@ -114,6 +128,45 @@ def _ergo_moe_out_norm_residual_norm_kernel(
     nwv = tl.load(nw + o, mask=m, other=0.0)
     nxt = res * tl.rsqrt(tl.sum(res * res, axis=0) / H + eps) * nwv
     tl.store(no + row + o, nxt, mask=m)
+
+
+# Name the SP entry separately so graph traces distinguish it from non-SP.
+@triton.jit
+def _ergo_sp_moe_out_norm_residual_norm_kernel(
+    ro,
+    no,
+    shp,
+    rtp,
+    rp,
+    sw,
+    bw,
+    bc,
+    rc,
+    nw,
+    eps: tl.constexpr,
+    H: tl.constexpr,
+    B: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
+    PDL_EARLY_TRIGGER: tl.constexpr = False,
+):
+    _ergo_moe_out_norm_residual_norm_kernel(
+        ro,
+        no,
+        shp,
+        rtp,
+        rp,
+        sw,
+        bw,
+        bc,
+        rc,
+        nw,
+        eps,
+        H,
+        B,
+        USE_PDL,
+        PDL_EARLY_TRIGGER,
+        SP_FP32_ADD=True,
+    )
 
 
 def ergo_moe_out_norm_residual_norm(
@@ -127,11 +180,13 @@ def ergo_moe_out_norm_residual_norm(
     residual_coefficient: torch.Tensor,
     next_norm_weight: torch.Tensor,
     eps: float,
+    sp_fp32_add: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """`ergo_norm_residual_norm(moe_out, residual, ...)` with moe_out the bf16 round
     of `routed + fused_rmsnorm(shared, shared_norm_weight, eps)`, in one launch,
     bit-identical to the three. shared and routed: [num_rows, hidden] in the
-    compute dtype, at least one row; residual fp32."""
+    compute dtype, at least one row; residual fp32. CUDA SP prefill uses
+    sp_fp32_add to preserve the explicit float32 addition of moe_output."""
     if routed.shape != shared.shape or residual.shape != shared.shape:
         raise ValueError(
             f"shared/routed/residual shapes: {shared.shape}/{routed.shape}/"
@@ -150,7 +205,10 @@ def ergo_moe_out_norm_residual_norm(
     )
     args = (r_out, n_in, shared.contiguous(), routed.contiguous())
     args += (residual.contiguous(), *w)
-    _ergo_moe_out_norm_residual_norm_kernel[(nr,)](
-        *args, eps, h, bh, num_warps=nw_, **_pdl_kwargs()
+    kernel = (
+        _ergo_sp_moe_out_norm_residual_norm_kernel
+        if sp_fp32_add
+        else _ergo_moe_out_norm_residual_norm_kernel
     )
+    kernel[(nr,)](*args, eps, h, bh, num_warps=nw_, **_pdl_kwargs())
     return r_out, n_in

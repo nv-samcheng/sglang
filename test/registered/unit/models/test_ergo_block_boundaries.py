@@ -24,6 +24,7 @@ _DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 class TestErgoBoundaryKnobs(CustomTestCase):
     def test_defaults_off(self):
         self.assertFalse(envs.SGLANG_OPT_ERGO_FUSE_FFN_OUT_NORMS.get())
+        self.assertFalse(envs.SGLANG_OPT_ERGO_SP_FP32_MOE_BLEND.get())
         self.assertFalse(envs.SGLANG_OPT_ERGO_AR_NORM_FUSION.get())
         self.assertEqual(envs.SGLANG_OPT_ERGO_AR_NORM_FUSION_MAX_TOKENS.get(), 16)
         self.assertEqual(envs.SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_MIN_ROWS_ATTN.get(), 0)
@@ -186,6 +187,56 @@ class TestErgoArNormMoeBoundaryRawTail(CustomTestCase):
 
 @unittest.skipUnless(_RUN_TRITON, "needs CUDA or TRITON_INTERPRET=1")
 class TestErgoMoeOutNormResidualNorm(CustomTestCase):
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.version.hip is None, "requires CUDA PTX"
+    )
+    def test_sp_fp32_moe_blend(self):
+        from sglang.kernels.ops.layernorm.ergo_norm_residual import (
+            ergo_moe_out_norm_residual_norm,
+            ergo_norm_residual_norm,
+        )
+        from sglang.kernels.ops.layernorm.fused_rmsnorm import fused_rmsnorm
+
+        h, eps = 8192, 1e-12
+        gen = torch.Generator(device="cuda").manual_seed(814)
+
+        def rand(*shape, dtype=torch.float32):
+            return torch.randn(*shape, device="cuda", generator=gen, dtype=dtype)
+
+        sw, bw, nw = (1.0 + 0.1 * rand(h) for _ in range(3))
+        bc, rc = rand(h), rand(h)
+        for rows in (256, 257, 512, 768, 1024, 2048):
+            shared = rand(rows, h, dtype=torch.bfloat16)
+            routed = rand(rows, h, dtype=torch.bfloat16)
+            residual = rand(rows, h)
+            normalized = fused_rmsnorm(shared.clone(), sw, eps, inplace=True)
+            routed[0] = -normalized[0]
+            ref = ergo_norm_residual_norm(
+                (routed.float() + normalized.float()).to(torch.bfloat16),
+                residual,
+                bw,
+                bc,
+                rc,
+                nw,
+                eps=eps,
+            )
+            actual = ergo_moe_out_norm_residual_norm(
+                shared,
+                routed,
+                residual,
+                shared_norm_weight=sw,
+                branch_norm_weight=bw,
+                branch_coefficient=bc,
+                residual_coefficient=rc,
+                next_norm_weight=nw,
+                eps=eps,
+                sp_fp32_add=True,
+            )
+            for got, expected in zip(actual, ref):
+                self.assertTrue(
+                    torch.equal(got.view(torch.uint8), expected.view(torch.uint8))
+                )
+
     def test_matches_the_unfused_kernels(self):
         from sglang.kernels.ops.layernorm.ergo_norm_residual import (
             ergo_moe_out_norm_residual_norm,
