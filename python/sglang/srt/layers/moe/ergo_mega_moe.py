@@ -60,15 +60,20 @@ _MAILBOX_DISPATCH_BIT = 16
 _MAILBOX_MAX_ROWS = 16
 # SGLANG_OPT_ERGO_EP_REPLICAS: the balanced gate covers launches of at most this many
 # rows per rank (at most 64, and 256 rows over all ranks).
-_REPLICA_MAX_ROWS = envs.SGLANG_OPT_ERGO_EP_REPLICAS_MAX_ROWS.get()
-_REPLICA_MIN_ROWS = envs.SGLANG_OPT_ERGO_EP_REPLICAS_MIN_ROWS.get()
+_EP8_REPLICAS_ENABLED = envs.SGLANG_OPT_ERGO_EP8_REPLICAS.get() > 0
+if _EP8_REPLICAS_ENABLED:
+    _REPLICA_MAX_ROWS = envs.SGLANG_OPT_ERGO_EP_REPLICAS_MAX_ROWS.get()
+    _REPLICA_MIN_ROWS = envs.SGLANG_OPT_ERGO_EP_REPLICAS_MIN_ROWS.get()
+else:
+    _REPLICA_MAX_ROWS = 0
+    _REPLICA_MIN_ROWS = 1
 _BALANCED_LOGGED: set = set()
 # Per device: the stream of the all-row GEMM that chooses the replicas.
 _REPLICA_CHOICE_STREAMS: dict = {}
 # Stands in for [rows, 256] fp32 logits where only dtype and width are read.
 _LOGITS_PROBE = (
     torch.empty((1, 256), dtype=torch.float32, device="meta")
-    if envs.SGLANG_OPT_ERGO_EP8_REPLICAS.get()
+    if _EP8_REPLICAS_ENABLED
     else None
 )
 
