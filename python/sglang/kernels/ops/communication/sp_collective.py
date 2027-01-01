@@ -455,7 +455,7 @@ def all_gather_direct(
 @cache_once
 def _ergo_verify_module() -> Module:
     return load_jit(
-        "ergo_verify_rs_norm",
+        "ergo_verify_rs_norm_gather",
         cuda_files=["distributed/fused_all_reduce/push/ergo_verify.cuh"],
         cuda_wrappers=[
             ("run", "host::distributed::push::ergo_verify_rs_norm"),
@@ -477,10 +477,14 @@ def ergo_verify_rs_norm(
     *,
     routed: torch.Tensor | None = None,
     shared_norm_weight: torch.Tensor | None = None,
+    next_input: torch.Tensor | None = None,
+    gathered_mc: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """TP8 verification only. The caller owns the symmetric partial buffer."""
     residual_out = torch.empty_like(residual)
-    next_input = torch.empty_like(residual, dtype=torch.bfloat16)
+    assert (next_input is None) == (gathered_mc == 0)
+    if next_input is None:
+        next_input = torch.empty_like(residual, dtype=torch.bfloat16)
     module = _ergo_verify_module()
     assert (routed is None) == (shared_norm_weight is None)
     if routed is None:
@@ -500,6 +504,7 @@ def ergo_verify_rs_norm(
         next_norm_weight,
         residual_out,
         next_input,
+        gathered_mc,
         float(eps),
     )
     return residual_out, next_input

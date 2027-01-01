@@ -3487,6 +3487,9 @@ class Envs:
     # Fuse the sharded shared expert's reduce-scatter with the MegaMoE
     # output norms in SP target verify. Requires fused FFN output norms.
     SGLANG_OPT_ERGO_VERIFY_MOE_RS_NORM = EnvBool(False)
+    # Publish a fused boundary's normalized output directly to the symmetric
+    # gather plane when the following projection consumes all token rows.
+    SGLANG_OPT_ERGO_VERIFY_RS_GATHER = EnvBool(False)
 
     # ===================================================================
     # Symmetric memory

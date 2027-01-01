@@ -110,6 +110,17 @@ SGL_DEVICE VecStorage<bf16_t> next_norm(const F8& residual, float r, const F8& w
   return out.to_bf16();
 }
 
+/// For SP verify, publish this rank's normalized rows to the full gathered
+/// plane on every rank. All other consumers retain their rank-local store.
+template <bool kMulticast>
+SGL_DEVICE void store_next(const VecStorage<bf16_t>& result, bf16_t* dst, uint32_t vid) {
+  if constexpr (kMulticast) {
+    device::ptx::st_multimem_16B(result, dst, vid);
+  } else {
+    result.store(dst, vid);
+  }
+}
+
 }  // namespace ergo
 
 /// The tensors of Ergo's TP boundary: fp32 residual stream, per-channel fp32 norm weights and blend coefficients.
@@ -147,7 +158,7 @@ struct ErgoNormResidualNorm {
     m_in.next_norm_weight.load(p.next_norm_weight, col);
   }
 
-  template <typename SmemT>
+  template <bool kMulticast = false, typename SmemT>
   SGL_DEVICE void store(const Vec& x, SmemT& smem) const {
     smem.wait_peers();
     const auto branch = ergo::F8::from_bf16(x);
@@ -155,7 +166,7 @@ struct ErgoNormResidualNorm {
     const auto residual = ergo::blend(branch, r, m_in);
     residual.store(m_params.residual_out, m_vid);
     const float r2 = ergo::rms_factor<kHiddenSize>(smem.sum(residual.square_sum(), 1), m_params.eps);
-    ergo::next_norm(residual, r2, m_in.next_norm_weight).store(m_params.next_input, m_vid);
+    ergo::store_next<kMulticast>(ergo::next_norm(residual, r2, m_in.next_norm_weight), m_params.next_input, m_vid);
   }
 
  private:
@@ -462,7 +473,7 @@ struct ErgoMoeOutLocalRoutedNormResidualNorm {
     m_in.next_norm_weight.load(p.b.next_norm_weight, col);
   }
 
-  template <typename SmemT>
+  template <bool kMulticast = false, typename SmemT>
   SGL_DEVICE void store(const Vec& x, SmemT& smem) const {
     smem.wait_peers();
     const auto shared = ergo::F8::from_bf16(x);
@@ -479,7 +490,7 @@ struct ErgoMoeOutLocalRoutedNormResidualNorm {
     const auto residual = ergo::blend(branch, r, m_in);
     residual.store(m_params.residual_out, m_vid);
     const float r2 = ergo::rms_factor<kHiddenSize>(smem.sum(residual.square_sum(), 2), m_params.eps);
-    ergo::next_norm(residual, r2, m_in.next_norm_weight).store(m_params.next_input, m_vid);
+    ergo::store_next<kMulticast>(ergo::next_norm(residual, r2, m_in.next_norm_weight), m_params.next_input, m_vid);
   }
 
  private:

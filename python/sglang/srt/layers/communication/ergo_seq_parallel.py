@@ -293,6 +293,7 @@ class SeqShard:
         # A target-verify pass (SGLANG_OPT_ERGO_VERIFY_SEQ_PARALLEL_MIN_ROWS): it
         # keeps the TP-sharded shared expert even with replicated copies loaded.
         self.verify = verify
+        self._published: Optional[torch.Tensor] = None
         self.num_tokens = num_tokens
         self.rows = -(-num_tokens // group.world_size)
         self.padded_tokens = self.rows * group.world_size
@@ -335,6 +336,11 @@ class SeqShard:
         """Every rank's rows, [padded_tokens, ...]; the first `num_tokens` are the
         pass's tokens in order, the rest zero. On the multimem path the result is
         a view that the next gather overwrites."""
+        # Only a matching immediate consumer can reuse an earlier multicast.
+        # Tensor identity avoids stale matches when an allocator reuses a VA.
+        published, self._published = self._published, None
+        if published is local:
+            return self.multimem.gathered[: self.padded_tokens]
         if (
             self.multimem is not None
             and local.dtype == torch.bfloat16
@@ -387,12 +393,19 @@ class SeqShard:
         *,
         routed=None,
         shared_norm_weight=None,
+        publish=False,
     ):
         from sglang.kernels.ops.communication import sp_collective
 
         assert self.verify and partial.data_ptr() == self.multimem.partial.data_ptr()
         reduction_policy.maybe_record("multimem_rs", partial)
-        return sp_collective.ergo_verify_rs_norm(
+        next_input = None
+        if publish:
+            assert self._published is None and self.padded_tokens == self.num_tokens
+            next_input = self.multimem.gathered[
+                self.first_row : self.first_row + self.rows
+            ]
+        result = sp_collective.ergo_verify_rs_norm(
             partial,
             self.multimem.partial_mc,
             res.contiguous(),
@@ -403,7 +416,11 @@ class SeqShard:
             bn.eps,
             routed=routed,
             shared_norm_weight=shared_norm_weight,
+            next_input=next_input,
+            gathered_mc=self.multimem.gathered_mc if publish else 0,
         )
+        self._published = next_input
+        return result
 
     def reduce_scatter_computed(
         self,

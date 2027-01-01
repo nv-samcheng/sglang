@@ -148,6 +148,7 @@ _FUSE_FFN_OUT_NORMS = envs.SGLANG_OPT_ERGO_FUSE_FFN_OUT_NORMS.get()
 _AR_NORM_FUSION = envs.SGLANG_OPT_ERGO_AR_NORM_FUSION.get()
 _VERIFY_RS_NORM = envs.SGLANG_OPT_ERGO_VERIFY_RS_NORM.get()
 _VERIFY_MOE_RS_NORM = envs.SGLANG_OPT_ERGO_VERIFY_MOE_RS_NORM.get()
+_VERIFY_RS_GATHER = envs.SGLANG_OPT_ERGO_VERIFY_RS_GATHER.get()
 _AR_NORM_MAX_TOKENS = max(
     1, min(128, envs.SGLANG_OPT_ERGO_AR_NORM_FUSION_MAX_TOKENS.get())
 )
@@ -737,6 +738,7 @@ class ErgoForCausalLM(nn.Module):
 class ErgoBlock(nn.Module):
     def __init__(self, c: ErgoConfig, lid: int, qcfg, prefix: str) -> None:
         super().__init__()
+        self._has_next_attention = lid + 1 < c.num_hidden_layers
         h, eps = c.hidden_size, c.rms_norm_eps
         self.attention_norm, self.ffn_norm = ErgoRMSNorm(h, eps), ErgoRMSNorm(h, eps)
         self.attention = ErgoAttention(c, lid, add_prefix("attention", prefix))
@@ -789,7 +791,18 @@ class ErgoBlock(nn.Module):
             and not self.attention._use_sp_peer(sp, x)
         ):
             partial = self.attention(x, pos, fb, sp, skip_all_reduce=True)
-            res, ffn_in = sp.verify_rs_norm(partial, res, an, ar, self.ffn_norm)
+            # Only publish rows whose next consumer calls sp.gather. The
+            # rows-only MegaMoE route reads this rank's slice until the join.
+            publish = _VERIFY_RS_GATHER and (
+                not moe
+                or (
+                    self.feed_forward.use_mega_moe
+                    and self.feed_forward.shard_shared_expert
+                )
+            )
+            res, ffn_in = sp.verify_rs_norm(
+                partial, res, an, ar, self.ffn_norm, publish=publish
+            )
         else:
             attn = self.attention(x, pos, fb, sp)
             res, ffn_in = _blend(attn, res, an, ar, self.ffn_norm)
@@ -856,6 +869,9 @@ class ErgoBlock(nn.Module):
                 next_norm,
                 routed=routed,
                 shared_norm_weight=ff.shared_expert_output_norm.scale,
+                publish=_VERIFY_RS_GATHER
+                and self._has_next_attention
+                and not self.attention._use_sp_peer(sp, ffn_in),
             )
         sh, routed = ff.seq_parallel_parts(ffn_in, sp)
         return self._moe_blend(sh, routed, ffn_in.dtype, res, next_norm)
