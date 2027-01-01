@@ -1172,6 +1172,10 @@ class Envs:
     # synchronous all-layer Mooncake batch. Set to a positive value to split
     # larger transfers; 0 preserves the legacy single-batch behavior.
     SGLANG_MOONCAKE_MAX_TRANSFER_BATCH_INDICES = EnvInt(0)
+    # Copy KV pages to a decode peer with one kernel on this many CTAs instead of
+    # one Mooncake copy per run of pages: "<ctas>[,audit=N][,port=P][,log=N]".
+    # Set on both roles (disaggregation/mooncake/direct_kv.py). "" keeps Mooncake.
+    SGLANG_OPT_MOONCAKE_DIRECT_KV = EnvStr("")
     ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE = EnvBool(False)
     ASCEND_NPU_PHY_ID = EnvInt(-1)
     SGLANG_MOONCAKE_SEND_AUX_TCP = EnvBool(False)

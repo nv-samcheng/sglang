@@ -169,6 +169,51 @@ class PeerBuffers(msgspec.Struct, frozen=True):
     keys: BufferKeys
 
 
+def _open_direct_kv(mgr):
+    """The direct page copy for this manager, or None to stay on Mooncake."""
+    from sglang.srt.disaggregation.mooncake import direct_kv
+
+    cfg = direct_kv.parse(envs.SGLANG_OPT_MOONCAKE_DIRECT_KV.get())
+    if cfg is None:
+        return None
+    args, keys = mgr.kv_args, mgr._local_keys
+    if (
+        type(mgr) is not MooncakeKVManager
+        or check_mooncake_custom_mem_pool_enabled() != (True, "NVLINK")
+        or envs.SGLANG_MOONCAKE_TRANSFER_ENGINE.get() != "te"
+        or mgr.enable_staging
+        or get_memory().enable_unified_memory
+        or mgr.pp_size > 1
+        or mgr.dcp_size > 1
+        or mgr.kv_shard_size > 1
+        or mgr.enable_all_cp_ranks_for_transfer
+    ):
+        logger.warning("direct KV: unsupported setup, staying on Mooncake")
+        return None
+    bufs = {
+        k: (p, n)
+        for k, p, n in zip(keys.kv, args.kv_data_ptrs or [], args.kv_data_lens or [])
+    }
+    for i, st in enumerate(getattr(args, "state_types", None) or []):
+        if st == StateType.SWA:
+            bufs.update(
+                (k, (p, n))
+                for k, p, n in zip(
+                    keys.state[i], args.state_data_ptrs[i], args.state_data_lens[i]
+                )
+            )
+    try:
+        if mgr.disaggregation_mode == DisaggregationMode.PREFILL:
+            return direct_kv.DirectKV(cfg, args.gpu_id, bufs)
+        if mgr.disaggregation_mode == DisaggregationMode.DECODE:
+            return direct_kv.Exporter(
+                mgr.get_session_id(), bufs.values(), args.gpu_id, cfg["port"]
+            )
+    except Exception as exc:
+        logger.warning("direct KV: staying on Mooncake: %s", exc)
+    return None
+
+
 class _DcpEntryCopy(msgspec.Struct, frozen=True):
     """One KV entry copied token by token over shared token groups."""
 
@@ -258,6 +303,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supports_role_switch = True
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
+    # Optional direct NVLink page copy (SGLANG_OPT_MOONCAKE_DIRECT_KV).
+    _direct_kv = None
 
     def __init__(
         self,
@@ -290,6 +337,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self._peer_sessions: Dict[Tuple[str, int], str] = {}
         self.register_buffer_to_engine()
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+        if envs.SGLANG_OPT_MOONCAKE_DIRECT_KV.get():
+            self._direct_kv = _open_direct_kv(self)
         self.draft_kv_tensors = None
         self._draft_head_packer = None
         self._draft_head_packer_lock = threading.Lock()
@@ -443,6 +492,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self.transport.register_all(self._kv_args_registrations())
 
     def deregister_buffer_to_engine(self):
+        if self._direct_kv is not None:
+            self._direct_kv.close()
+            self._direct_kv = None
         self.transport.deregister([r.key for r in self._kv_args_registrations()])
 
         if hasattr(self, "connection_pool"):
@@ -525,6 +577,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._zmq_ctx.destroy(linger=0)
         except Exception:
             logger.exception("Failed to destroy mooncake zmq context during teardown")
+
+        if self._direct_kv is not None:
+            self._direct_kv.close()
+            self._direct_kv = None
 
         # Deregister memory from the transfer engine, staging buffers included.
         try:
@@ -965,6 +1021,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._peers[mooncake_session_id] = self._import_peer(
                 mooncake_session_id, decode_kv_args
             )
+            if self._direct_kv is not None:
+                self._direct_kv.register(
+                    mooncake_session_id,
+                    decode_kv_args.endpoint,
+                    self._peers[mooncake_session_id].remote.bases,
+                    ok=mismatch is None
+                    and not decode_kv_args.requires_dcp_relayout
+                    and decode_kv_args.dst_attn_tp_size == self.attn_tp_size,
+                )
         return mismatch
 
     def _reject_decode_without_fan_in(
@@ -1354,6 +1419,23 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 mooncake_session_id,
                 [make_layer_copy(*params, units) for params in layers_params],
             )
+
+        if (
+            self._direct_kv is not None
+            and dst_device_entries is None
+            and not force_flat
+            and (state_type is None or state_type == StateType.SWA)
+        ):
+            ret = self._direct_kv.send(
+                mooncake_session_id,
+                [(src_keys[i], dst_keys[j], n) for i, j, n in layers_params],
+                prefill_data_indices,
+                dst_data_indices,
+                len(units[0]),
+                lambda part: process_layers(layers_params, units_for(part)),
+            )
+            if ret is not None:
+                return ret
 
         if (
             self.enable_custom_mem_pool
