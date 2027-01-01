@@ -418,6 +418,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     # dtype (None: the global one's).
     _q_strict: bool = True
     _bf16q_fp8kv_transform: str = "k_only"
+    _bf16q_fp8kv_ctx_fa4: int = 0
+    _bf16q_fp8kv_replay_logged: bool = False
+    _bf16q_fp8kv_fa4_logged: bool = False
     swa_data_type: Optional[torch.dtype] = None
     _pf_sm_count: Optional[int] = None
     _encoder_verify_kv_splits: int = 0
@@ -773,6 +776,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 f"got {mode!r}"
             )
         self._bf16q_fp8kv_transform = mode
+        fa4 = envs.SGLANG_OPT_ERGO_CTX_FA4.get()
+        if fa4 not in (0, 4, 8):
+            raise ValueError("SGLANG_OPT_ERGO_CTX_FA4 must be 0, 4 or 8")
+        if fa4 and tuple(torch.cuda.get_device_capability(self.device)) == (10, 3):
+            self._bf16q_fp8kv_ctx_fa4 = fa4
         if (
             self._q_strict
             and not self.is_xqa_impl
@@ -3039,6 +3047,90 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             )
         return out
 
+    def _allow_bf16q_context_replay(self, q, out, forward_batch) -> bool:
+        # The BCG flag also covers warmup and capture. Only the runner's
+        # live replay publishes a raw row count to the eager graph break.
+        if self._bf16q_fp8kv_ctx_fa4 not in (4, 8):
+            return False
+        from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
+            get_breakable_capture_recorder,
+        )
+        from sglang.srt.model_executor.runner_utils.prefill_graph import (
+            get_prefill_raw_num_tokens,
+            is_in_full_prefill_graph,
+            should_zero_prefill_padding,
+        )
+
+        n = get_prefill_raw_num_tokens()
+        owned = forward_batch._attn_output
+        return (
+            type(n) is int
+            and n == forward_batch.global_num_token_non_padded_cpu == q.size(0)
+            and getattr(forward_batch, "attn_cp_metadata", None) is None
+            and out is not None
+            and owned is not None
+            and owned.data_ptr() == out.data_ptr()
+            and owned.size(0) == n
+            and owned.numel() == out.numel()
+            and get_breakable_capture_recorder() is None
+            and not is_in_full_prefill_graph()
+            and should_zero_prefill_padding()
+        )
+
+    def _try_bf16q_fp8kv_ctx_fa4(
+        self, q, kv_cache, page_table, forward_batch, bmm1_scale, bmm2_scale, out
+    ):
+        # Called only for global causal eager context with no sink or
+        # context parallelism. Mixed prefill has a separate code path.
+        from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+            is_in_breakable_cuda_graph,
+        )
+
+        replay = is_in_breakable_cuda_graph()
+        if (
+            forward_batch.forward_mode != ForwardMode.EXTEND
+            or (replay and not self._allow_bf16q_context_replay(q, out, forward_batch))
+            or forward_batch.spec_info is not None
+            or self._draft_kv_ring is not None
+            or self.q_data_type != torch.bfloat16
+            or envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        from sglang.kernels.ops.attention.bf16_causal_context import try_causal_context
+
+        md = self.forward_metadata
+        result = try_causal_context(
+            q,
+            kv_cache,
+            page_table,
+            out,
+            md.cu_seqlens_q,
+            md.cu_seqlens_k,
+            forward_batch.extend_seq_lens_cpu,
+            forward_batch.extend_prefix_lens_cpu,
+            self._extend_seq_lens_cpu(forward_batch, md.cache_seqlens_int32),
+            bmm1_scale,
+            bmm2_scale,
+            self._bf16q_fp8kv_ctx_fa4,
+        )
+        if result is not None and replay and not self._bf16q_fp8kv_replay_logged:
+            logger.info(
+                "SM103 BF16 causal context using FA4 on BCG replay (q=%d, batch=%d)",
+                q.size(0),
+                forward_batch.batch_size,
+            )
+            self._bf16q_fp8kv_replay_logged = True
+        if result is not None and not self._bf16q_fp8kv_fa4_logged:
+            logger.info(
+                "SM103 BF16 causal context using FA4 (policy=%d, q=%d, batch=%d)",
+                self._bf16q_fp8kv_ctx_fa4,
+                q.size(0),
+                forward_batch.batch_size,
+            )
+            self._bf16q_fp8kv_fa4_logged = True
+        return result
+
     def _pf_ctx_use_gen_kernel(
         self, forward_batch: ForwardBatch, num_q_heads: int, num_tokens: int
     ) -> bool:
@@ -3565,7 +3657,17 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                             multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
                             **self._bf16q_fp8kv_kwargs(q, kv_cache),
                         )
-                    elif o is None:
+                    elif gen_ok and bf16q_fp8kv and self._bf16q_fp8kv_ctx_fa4:
+                        o = self._try_bf16q_fp8kv_ctx_fa4(
+                            q,
+                            kv_cache,
+                            page_table,
+                            forward_batch,
+                            bmm1_scale,
+                            bmm2_scale,
+                            out,
+                        )
+                    if o is None:
                         o = _trtllm_context_attn(
                             q,
                             self.forward_metadata.cu_seqlens_q,

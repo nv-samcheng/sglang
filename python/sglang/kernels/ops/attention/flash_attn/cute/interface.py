@@ -419,6 +419,7 @@ def _flash_attn_fwd(
     v_sf_vec_size: Optional[int] = None,
     rel_bias_prep_cache: Optional[dict] = None,
     rel_bias_presheared: bool = False,
+    _bf16_context_descale: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Forward pass for FlashAttention.
 
@@ -763,7 +764,15 @@ def _flash_attn_fwd(
             lse.fill_(float("-inf"))
         return out, lse
 
-    if is_fp8 or fp8_kv_dequant:
+    if _bf16_context_descale:
+        # The caller widened E4M3 to BF16 exactly. Retain its FP32 V
+        # scale in the SM100-family epilogue before the BF16 output store.
+        assert q_dtype == k.dtype == v.dtype == torch.bfloat16 and arch == 103
+        assert head_dim == head_dim_v == 128 and causal and not requires_grad
+        assert cu_seqlens_q is not None and cu_seqlens_k is not None
+        assert page_table is None and qv is None and learnable_sink is None
+        assert all(x is not None for x in (q_descale, k_descale, v_descale))
+    if is_fp8 or fp8_kv_dequant or _bf16_context_descale:
         for t, name in (
             (q_descale, "q_descale"),
             (k_descale, "k_descale"),
