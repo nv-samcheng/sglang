@@ -2137,6 +2137,27 @@ class Envs:
     # Suppress routes for graph padding in replicated Ergo MegaMoE. Bit 1
     # enables target verify, bit 2 breakable prefill. SP already has a bound.
     SGLANG_OPT_ERGO_MEGA_MOE_LIVE_ROWS = EnvInt(0)
+    # Limit per-step dynamic replica choice to this inclusive per-rank range.
+    SGLANG_OPT_ERGO_EP_REPLICAS_MAX_ROWS = EnvInt(8)
+    # Launches of fewer rows per rank skip the per-step choice and take the fused
+    # gate with owner slots (stock routing cost; one row per rank gains little).
+    SGLANG_OPT_ERGO_EP_REPLICAS_MIN_ROWS = EnvInt(1)
+    # Ergo MegaMoE EP8. Zero disables slots, eight enables dynamic copies.
+    # Slots start empty. Eager prefill passes of at least
+    # VOTE_ROWS rows count their live top-8 routes, and after REFRESH_TOKENS of their
+    # rows each owner's most used experts are copied into them, LAYERS_PER_PASS layers
+    # per such pass. VERIFY reads every copy back and compares bytes.
+    SGLANG_OPT_ERGO_EP8_REPLICAS = EnvInt(0)
+    SGLANG_OPT_ERGO_EP8_REPLICAS_REFRESH_TOKENS = EnvInt(1 << 20)
+    SGLANG_OPT_ERGO_EP8_REPLICAS_LAYERS_PER_PASS = EnvInt(8)
+    SGLANG_OPT_ERGO_EP8_REPLICAS_VOTE_ROWS = EnvInt(4096)
+    SGLANG_OPT_ERGO_EP8_REPLICAS_VERIFY = EnvBool(False)
+    # Up to 64 rows. Seven rounds of parallel rank pairs replace the greedy
+    # selector for dynamic replicas with at most two alternatives per pair.
+    SGLANG_OPT_ERGO_EP8_REPLICAS_XOR = EnvBool(False)
+    # Supplement eager prefill votes with presence (1) or occurrence (2)
+    # counts from the small token-major XOR gate. Zero leaves voting unchanged.
+    SGLANG_OPT_ERGO_EP8_REPLICAS_STEP_VOTES = EnvInt(0)
 
     # ===================================================================
     # Top-k kernels
@@ -3253,6 +3274,14 @@ class Envs:
     # TP8 MegaMoE with persistent experts on short decode and verify batches.
     # Requires SM103, raw PDL, the FP32 push boundary and two windows.
     SGLANG_OPT_ERGO_PE8_MEGA = EnvBool(False)
+    # Coalesce FC2 transfers and overlap X quantization with routing at M <= 8.
+    # Requires the SM103 PE8 raw PDL producer with FC2 pruning, W2, G2 and L2 ahead 2.
+    SGLANG_OPT_ERGO_PE8_COALESCED = EnvBool(False)
+    # Additional 9..16-row specialization of the TP8 hybrid raw kernel.
+    SGLANG_OPT_ERGO_PE_T16 = EnvBool(False)
+    # Opt in to TP8/EP8 physical T32 on selected DSpark target verification
+    # batches. The value must match --speculative-dspark-block-size.
+    SGLANG_OPT_ERGO_PE_T32_DEPTH = EnvInt(0)
 
     # ===================================================================
     # MiniMax M3

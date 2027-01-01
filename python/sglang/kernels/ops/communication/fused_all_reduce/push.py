@@ -857,3 +857,125 @@ def ergo_pe8_raw_moe_out_all_reduce_norm_residual_norm(
         float(eps),
     )
     return residual_out, next_input
+
+
+def admit_pe32(
+    preload: int, device_index: int
+) -> tuple[Module, tuple[int, int], tuple[int, int]]:
+    """Reject a stale rank/device binding even on a cache hit."""
+    if device_index != torch.cuda.current_device():
+        raise ValueError("Admit PE32 on the active device")
+    return _pe32_for_device(preload, device_index)
+
+
+@cache_once
+def _pe32_for_device(
+    preload: int, device_index: int
+) -> tuple[Module, tuple[int, int], tuple[int, int]]:
+    """Bind a separate JIT specialization and test both transport branches before capture."""
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("Admit Ergo PE wide before graph capture on each device")
+    if (
+        type(preload) is not int
+        or preload != 4
+        or device_index != torch.cuda.current_device()
+        or torch.cuda.get_device_capability() != (10, 3)
+        or not is_arch_support_pdl()
+    ):
+        raise ValueError(
+            "Ergo PE wide preloading requires SM103, PDL and a prefix of 4"
+        )
+    ns = "host::distributed::push::"
+    name = "ergo_pe32_raw_moe_out_all_reduce_norm_residual_norm"
+    args = make_cpp_args(8, 8192, 8, True, True, 32, True, preload)
+    mod = load_jit(
+        "ergo_pe32_rank_preload",
+        *args,
+        cuda_files=["distributed/fused_all_reduce/push/pe32_norm.cuh"],
+        cuda_wrappers=[
+            ("run", f"{ns}{name}<{args}>"),
+            ("capacity", f"{ns}pe_wide_capacity<{preload}>"),
+        ],
+        cuda_arch_policy="specific",
+    )
+    caps = []
+    for multicast in (False, True):
+        word = mod.capacity(multicast)
+        regs, clusters = word >> 16, word & 0xFFFF
+        if not (0 < regs <= 128 and 32 <= clusters < 1024):
+            raise RuntimeError(
+                f"PE wide preload={preload} multicast={multicast} needs 32 resident clusters, "
+                f"regs={regs}, clusters={clusters}"
+            )
+        caps.append((regs, clusters))
+    return mod, caps[0], caps[1]
+
+
+def ergo_pe32_raw_moe_out_all_reduce_norm_residual_norm(
+    comm: Communicator,
+    shared: torch.Tensor,
+    pe_raw: dict[str, Any],
+    residual: torch.Tensor,
+    *,
+    shared_norm_weight: torch.Tensor,
+    branch_norm_weight: torch.Tensor,
+    branch_coefficient: torch.Tensor,
+    residual_coefficient: torch.Tensor,
+    next_norm_weight: torch.Tensor,
+    eps: float,
+    cluster_size: int,
+    trigger_after_push: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """TP8 raw experts with FP32 routed partials and a single BF16 cast after reduction.
+
+    Each contribution is BF16(y * gain) times the FP32 routing weight and inverse
+    RMS. Summing per rank before combining ranks changes the FP32 addition order.
+    The shared branch can reduce at a rotating owner. Both norms are unchanged.
+    The flattened raw outputs use [64, 32, 8192] and [64, 32, 64].
+    The rank specializes the consumer before target verification capture.
+    """
+    if comm.world_size != 8 or shared.shape[1] != 8192 or cluster_size != 8:
+        raise ValueError("PE32 requires TP8, H8192 and 8 CTAs per cluster")
+    if not (
+        trigger_after_push
+        and shared.shape[0] == pe_raw["rows"]
+        and shared.shape[0] in (18, 21, 24, 28, 30, 32)
+        and pe_raw["y"].numel() == 64 * 32 * 8192
+    ):
+        raise ValueError(
+            "PE32 requires a supported verify row count and raw T32 after-push reduction"
+        )
+    mod, _, _ = admit_pe32(4, torch.cuda.current_device())
+    residual_out = torch.empty_like(residual)
+    next_input = torch.empty_like(shared)
+    mod.run(
+        comm,
+        shared,
+        pe_raw["y"],
+        pe_raw["ssq"],
+        pe_raw["gain"],
+        pe_raw["meta"],
+        float(pe_raw["eps"]),
+        residual,
+        shared_norm_weight,
+        branch_norm_weight,
+        branch_coefficient,
+        residual_coefficient,
+        next_norm_weight,
+        residual_out,
+        next_input,
+        float(eps),
+    )
+    if torch.cuda.is_current_stream_capturing():
+        _log_pe32_capture(shared.shape[0])
+    return residual_out, next_input
+
+
+@cache_once
+def _log_pe32_capture(rows: int) -> bool:
+    import logging
+
+    logging.getLogger(__name__).info(
+        "Ergo PE32 captured raw rank reduction rows=%d physical=32 preload=4", rows
+    )
+    return True

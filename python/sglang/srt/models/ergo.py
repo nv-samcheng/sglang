@@ -9,6 +9,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from typing import Iterable
 
+import msgspec
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -165,6 +166,13 @@ _PE_RAW_TAIL = _PE_PUSH_BOUNDARY and envs.SGLANG_OPT_ERGO_PE_RAW_TAIL.get()
 # MegaMoE owns prefill and larger batches. The SM103 short-row path has
 # two packed windows, MegaMoE scale rules, and FP32 routed partials.
 _PE8_MEGA = envs.SGLANG_OPT_ERGO_PE8_MEGA.get()
+_PE_T16 = envs.SGLANG_OPT_ERGO_PE_T16.get()
+_PE_LIMIT = 16 if _PE_T16 else 8
+_PE_T32_DEPTH = envs.SGLANG_OPT_ERGO_PE_T32_DEPTH.get()
+_PE_T32_ROWS = {0: (), 5: (18, 24, 30), 6: (21, 28), 7: (24, 32)}.get(_PE_T32_DEPTH)
+if _PE_T32_ROWS is None:
+    raise ValueError("PE T32 depth must be disabled (0) or match DSpark 5, 6 or 7")
+_PE_PEAK_ROWS = max(_PE_T32_ROWS, default=_PE_LIMIT)
 # MegaMoE layers: the shared expert's all-reduce split around MegaMoE, a push-only
 # kernel beside it and the reduce + MoE boundary norms after it, in decode and target
 # verify of at most _SHARED_AR_SPLIT_MAX_ROWS rows
@@ -514,7 +522,10 @@ class ErgoModel(nn.Module):
             return None
         # PE8 pushes a BF16 shared partial and an FP32 routed partial.
         width = self.ar_norm_row_bytes
-        if _PE8_MEGA and num_tokens <= 8:
+        if _PE8_MEGA and (
+            num_tokens <= _PE_LIMIT
+            or (num_tokens in _PE_T32_ROWS and fb.forward_mode.is_target_verify())
+        ):
             width = 6 * self.config.hidden_size
         if num_tokens * width > lease.request.push_slot_bytes:
             return None
@@ -564,6 +575,7 @@ class ErgoForCausalLM(nn.Module):
         self.vr_gemm_table = _register_vr_gemm_table()
         self.vr_qkv_wide_table = _register_vr_qkv_wide_table()
         self.gb_wide_rows = _register_gb_wide_rows()
+        self.replica_refresh = _ergo_replica_refresh(self.model)
 
     def precompile_kernels_after_loading(self) -> None:
         m, hidden = self.model, self.config.hidden_size
@@ -575,7 +587,7 @@ class ErgoForCausalLM(nn.Module):
             if (
                 m.ar_norm_lease is None
                 or m.ar_norm_lease.world_size != 8
-                or m.ar_norm_lease.request.push_slot_bytes < 8 * 6 * hidden
+                or m.ar_norm_lease.request.push_slot_bytes < _PE_PEAK_ROWS * 6 * hidden
             ):
                 raise ValueError(
                     "Ergo PE8 Mega requires a TP8 symmetric push workspace"
@@ -585,9 +597,34 @@ class ErgoForCausalLM(nn.Module):
                 for ff in m.modules()
             )
             logger.info(
-                "Ergo PE8 Mega SM103 raw PDL W2 on %d layers, FP32 reduction for decode/verify rows 1..8, MegaMoE fallback",
+                "Ergo PE8 Mega SM103 raw PDL W2 on %d layers, FP32 reduction for decode/verify rows 1..%d, MegaMoE fallback",
                 layers,
+                _PE_LIMIT,
             )
+            if _PE_T32_ROWS:
+                from sglang.kernels.ops.communication.fused_all_reduce import push
+                from sglang.srt.runtime_context import get_spec
+
+                spec = get_spec()
+                if not (
+                    spec.speculative_algorithm == "DSPARK"
+                    and spec.speculative_num_draft_tokens == _PE_T32_DEPTH + 1
+                    and hidden == 8192
+                    and _ar_norm_cluster(hidden) == 8
+                    and layers == 63
+                ):
+                    raise ValueError(
+                        "PE32 requires matching DSpark width, H8192, 8 CTA clusters and 63 MoE layers"
+                    )
+                _, uc, mc = push.admit_pe32(4, torch.cuda.current_device())
+                logger.info(
+                    "Ergo PE32 verify depth=%d rows=%s preload=4 unicast=%s multicast=%s push_slot=%d",
+                    _PE_T32_DEPTH,
+                    _PE_T32_ROWS,
+                    uc,
+                    mc,
+                    m.ar_norm_lease.request.push_slot_bytes,
+                )
         if _SHARED_AR_SPLIT:
             m.shared_split_ok = _log_shared_split(m.ar_norm_lease, hidden)
         if envs.SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM.get():
@@ -596,7 +633,13 @@ class ErgoForCausalLM(nn.Module):
 
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
+        refresh, voting = self.replica_refresh, False
+        if refresh is not None:
+            x = input_ids if input_embeds is None else input_embeds
+            voting = refresh.begin(forward_batch, x.shape[0], x.device)
         h, aux = self.model(input_ids, positions, forward_batch, input_embeds)
+        if voting:
+            refresh.finish(get_parallel().moe_ep_group.device_group)
         lp = self.logits_processor
         return lp(input_ids, h, self.output, forward_batch, aux_hidden_states=aux)
 
@@ -632,8 +675,11 @@ class ErgoForCausalLM(nn.Module):
                 loaded.add(name)
         if not self._weights_loaded:
             for name, cov in local_ex.items():
-                mod_e = self.get_submodule(name.rpartition(".")[0]).experts
-                if len(cov) != (n_loc := mod_e.num_local_experts):
+                module = self.get_submodule(name.rpartition(".")[0])
+                n_loc = module.experts.num_local_experts
+                if module.replica_dynamic:
+                    n_loc -= module.replica_plan.num_replicas
+                if len(cov) != n_loc:
                     msg = f"Ergo {name}: {len(cov)}/{n_loc} (ep={p.moe_ep_rank})"
                     raise ValueError(msg)
                 loaded.add(name)
@@ -651,6 +697,7 @@ class ErgoForCausalLM(nn.Module):
             elif isinstance(module, ErgoAttention) and module.sp_peer is not None:
                 module.build_sp_peer_weights()
             elif isinstance(module, ErgoMoEFeedForward):
+                module.finalize_replicas()
                 if module.persistent_experts is not None:
                     pe_layers.append(module)
                 if module.sp_replicated_shared:
@@ -793,7 +840,9 @@ class ErgoBlock(nn.Module):
 
         fn, fr, ff = self.post_ffn_norm, self.post_ffn_residual, self.feed_forward
         raw = isinstance(routed, dict)
-        if raw and _PE8_MEGA:
+        if raw and _PE8_MEGA and shared.shape[0] in _PE_T32_ROWS:
+            op = push.ergo_pe32_raw_moe_out_all_reduce_norm_residual_norm
+        elif raw and _PE8_MEGA:
             op = push.ergo_pe8_raw_moe_out_all_reduce_norm_residual_norm
         elif raw:
             op = push.ergo_pe_raw_moe_out_all_reduce_norm_residual_norm
@@ -1328,6 +1377,19 @@ class ErgoMoEFeedForward(nn.Module):
         n_loc = ne // p.moe_ep_size
         self.first_local_expert_id = p.moe_ep_rank * n_loc
         self.end_local_expert_id = self.first_local_expert_id + n_loc
+        # MegaMoE sends a route to rank (physical id // experts per rank), so replica
+        # slots only widen the physical id space; the router stays over `ne` experts.
+        self.replica_plan = _ergo_replica_plan(
+            num_experts=ne,
+            ep_size=p.moe_ep_size,
+            ep_rank=p.moe_ep_rank,
+            use_mega_moe=self.use_mega_moe,
+        )
+        n_replicas = 0 if self.replica_plan is None else self.replica_plan.num_replicas
+        # SGLANG_OPT_ERGO_EP8_REPLICAS: slots refilled at runtime; votes are an int32
+        # [256] histogram attached only during a voting prefill pass.
+        self.replica_dynamic = envs.SGLANG_OPT_ERGO_EP8_REPLICAS.get() > 0
+        self.replica_votes = None
         # flashinfer_mxfp4 keeps the dispatcher's global expert ids (its kernel
         # takes the local offset); the route finalizer indexes local experts.
         self.global_topk_ids = (
@@ -1348,24 +1410,53 @@ class ErgoMoEFeedForward(nn.Module):
         if q_on_load:
             ex_qcfg.is_checkpoint_fp8_serialized = True
         pf = lambda n: add_prefix(n, prefix)
-        ex = {"num_experts": ne, "top_k": c.num_experts_per_tok, "hidden_size": h}
+        n_phys = ne + p.moe_ep_size * n_replicas
+        ex = {"num_experts": n_phys, "top_k": c.num_experts_per_tok, "hidden_size": h}
         ex |= {"intermediate_size": c.moe_intermediate_size, "layer_id": lid}
         ex |= {"quant_config": ex_qcfg, "prefix": pf("experts")}
         ex |= {"activation": "relu2", "is_gated": False, "inplace": False}
         self.experts = FusedMoE(**ex, no_combine=True, no_combine_rows=True)
         self.expert_output_norm = ErgoNormScale((ne, h))
+        if self.replica_plan is not None:
+            rp = self.replica_plan
+            # [256] int32 tables read by the balanced gate kernel; not checkpoint state.
+            for name, values in (
+                ("replica_prim_phys", rp.prim_phys),
+                ("replica_alt_phys", rp.alt_phys),
+                ("replica_pairs", rp.pair_members),
+            ):
+                self.register_buffer(
+                    name, torch.tensor(values, dtype=torch.int32), persistent=False
+                )
+            # The per-expert gain of every local physical slot, set after loading.
+            self.register_buffer(
+                "replica_norm_scale",
+                torch.zeros((rp.num_local, h), dtype=torch.float32),
+                persistent=False,
+            )
+            # Balanced gate scratch (gate_dispatch_balanced.WORKSPACE_WORDS int32),
+            # zero between launches: the kernel resets its arrival counter.
+            self.register_buffer(
+                "replica_gate_ws",
+                torch.zeros(3841, dtype=torch.int32),
+                persistent=False,
+            )
         self.routed_scaling_factor = c.moe_routed_scaling_factor
-        # Decode / verify steps of <= 8 rows on the persistent experts kernel
+        # Decode / verify steps of <= _PE_LIMIT rows on the persistent experts kernel
         # (SGLANG_OPT_ERGO_PERSISTENT_EXPERTS); its own window of expert copies.
         self.persistent_experts = None
         qm = self.experts.quant_method
+        if _PE_T32_ROWS and not (_PE_T16 and _AR_NORM_TRIGGER):
+            raise ValueError("PE32 requires PE16 and after-push trigger")
+        if _PE_T16 and not (_PE8_MEGA and envs.SGLANG_OPT_ERGO_PE_PRUNE_FC2.get()):
+            raise ValueError("PE16 requires the PE8 Mega path with FC2 pruning")
         if _PE8_MEGA and not (
             self.use_mega_moe
             and dg
             and p.enable_shared_experts_attn_tp
             and self.attn_tp_size == p.moe_ep_size == 8
             and _AR_NORM_FUSION
-            and _AR_NORM_MAX_TOKENS >= 8
+            and _AR_NORM_MAX_TOKENS >= _PE_PEAK_ROWS
             and _PE_RAW_TAIL
             and envs.SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_PDL.get() == 1
             and envs.SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_WINDOWS.get() == 2
@@ -1622,12 +1713,21 @@ class ErgoMoEFeedForward(nn.Module):
         return routed
 
     def _use_persistent_experts(self, x: torch.Tensor, fb) -> bool:
-        if self.persistent_experts is None or not 1 <= x.shape[0] <= 8:
+        if x.shape[0] in _PE_T32_ROWS:
+            return (
+                self.persistent_experts is not None
+                and fb.forward_mode.is_target_verify()
+            )
+        if self.persistent_experts is None or not 1 <= x.shape[0] <= _PE_LIMIT:
             return False
         mode = fb.forward_mode
         return mode.is_decode() or mode.is_target_verify()
 
     def _persistent_experts_forward(self, x: torch.Tensor, pack: bool):
+        if _PE8_MEGA:
+            raise RuntimeError(
+                "TP8 Mega persistent experts require the raw FP32 push path"
+            )
         # The kernel routes, runs the window experts, normalizes and sums the
         # routes, and all-reduces them with the shared partial (pack) itself.
         side = None
@@ -1697,6 +1797,61 @@ class ErgoMoEFeedForward(nn.Module):
 
     def compute_router_logits(self, x: torch.Tensor) -> torch.Tensor:
         return _router_logits(x, self.gate_kernel)
+
+    def router_logits_row_invariant(self, num_rows: int) -> bool:
+        """Whether every row's logits have the same bits for any batch of at most
+        `num_rows` rows (the JIT GEMV); cuBLAS tactics may change with M."""
+        h = self.gate_kernel.shape[1]
+        return _ROUTER_GEMV and router_gemv_covered(
+            num_rows, h, self.gate_kernel.shape[0]
+        )
+
+    def router_token_major_covers(self, num_rows: int) -> bool:
+        """Whether `num_rows` rows take the token-major router GEMV, whose cost barely
+        grows with the row count (row-invariant like every JIT GEMV call)."""
+        return (
+            _ROUTER_GEMV_TOKEN_MAJOR
+            and self.router_logits_row_invariant(num_rows)
+            and self.gate_kernel.shape == (256, 8192)
+            and current_arch().is_sm(10, 3)
+        )
+
+    def mega_moe_norm_weight(self) -> torch.Tensor:
+        """[local physical experts, hidden] fp32 per-expert gains for MegaMoE."""
+        if self.replica_plan is not None:
+            return self.replica_norm_scale
+        lo, hi = self.first_local_expert_id, self.end_local_expert_id
+        return self.expert_output_norm.scale[lo:hi]
+
+    def finalize_replicas(self) -> None:
+        if self.replica_plan is None:
+            return
+        idx = torch.tensor(
+            self.replica_plan.local_logical,
+            dtype=torch.long,
+            device=self.expert_output_norm.scale.device,
+        )
+        self.replica_norm_scale.copy_(self.expert_output_norm.scale.data[idx])
+        if self.replica_dynamic:
+            # Unused until the first refresh (no route can reach them): zero weights,
+            # unit UE8M0 scales and zero gain instead of uninitialized memory.
+            own = self.replica_plan.num_local - self.replica_plan.num_replicas
+            for name, param in _expert_stack_params(self).items():
+                if param.element_size() != 1:
+                    raise ValueError(
+                        "EP8 dynamic replicas need byte-packed MXFP4 experts"
+                    )
+                param.data[own:].view(torch.uint8).fill_(
+                    127 if name.endswith("_scale") else 0
+                )
+            self.replica_norm_scale[own:].zero_()
+
+    def replica_payloads(self) -> tuple[torch.Tensor, ...]:
+        """Expert-major tensors refilled together per physical slot. After loading,
+        the MXFP4 MegaMoE weights and UE8M0 scales share storage with these parameters
+        (quantization/mxfp4.py repoints them at the transformed tensors)."""
+        params = _expert_stack_params(self)
+        return (*(param.data for param in params.values()), self.replica_norm_scale)
 
     def mega_moe_buffer(self):
         """The MegaMoE symmetric buffer; `allocate_mega_moe_buffers` creates it
@@ -2034,6 +2189,89 @@ def _checkpoint_weight_names(model: nn.Module) -> set[str]:
         if isinstance(mod, ErgoMoEFeedForward):
             names |= {f"{name}.{leaf}" for leaf in _expert_stack_params(mod)}
     return names
+
+
+class _ErgoReplicaPlan(msgspec.Struct, frozen=True):
+    """Owner slots at initialization, before replica refresh. Physical id of rank r's
+    local slot s is r * num_local + s; slots [0, own) hold the rank's own experts."""
+
+    num_replicas: int
+    num_local: int
+    prim_phys: tuple[int, ...]  # [num_experts] owner slot
+    alt_phys: tuple[int, ...]  # [num_experts] replica slot, -1 if none
+    pair_members: tuple[
+        int, ...
+    ]  # [64 * 4] replicated experts per (owner, replica) pair
+    local_logical: tuple[int, ...]  # [num_local] logical expert of this rank's slots
+
+
+def _ergo_replica_refresh(model: nn.Module):
+    """SGLANG_OPT_ERGO_EP8_REPLICAS: the live refresh of every MoE layer's replica slots."""
+    if (slots := envs.SGLANG_OPT_ERGO_EP8_REPLICAS.get()) <= 0:
+        return None
+    from sglang.srt.layers.moe.ergo_ep8 import ReplicaRefresh
+
+    layers = [m for m in model.modules() if isinstance(m, ErgoMoEFeedForward)]
+    plan = layers[0].replica_plan
+    step_mode = envs.SGLANG_OPT_ERGO_EP8_REPLICAS_STEP_VOTES.get()
+    if step_mode and not envs.SGLANG_OPT_ERGO_EP8_REPLICAS_XOR.get():
+        raise ValueError("EP8 small-step votes require the XOR gate")
+    return ReplicaRefresh(
+        layers,
+        step_mode=step_mode,
+        num_ranks=get_parallel().moe_ep_size,
+        own=plan.num_local - plan.num_replicas,
+        slots=slots,
+        interval=envs.SGLANG_OPT_ERGO_EP8_REPLICAS_REFRESH_TOKENS.get(),
+        layers_per_pass=envs.SGLANG_OPT_ERGO_EP8_REPLICAS_LAYERS_PER_PASS.get(),
+        verify=envs.SGLANG_OPT_ERGO_EP8_REPLICAS_VERIFY.get(),
+        min_rows=envs.SGLANG_OPT_ERGO_EP8_REPLICAS_VOTE_ROWS.get(),
+    )
+
+
+def _ergo_dynamic_replica_plan(
+    *, num_experts: int, ep_size: int, ep_rank: int, use_mega_moe: bool, n_rep: int
+) -> _ErgoReplicaPlan:
+    """SGLANG_OPT_ERGO_EP8_REPLICAS: empty slots, no replica until the first live refresh."""
+    own = num_experts // ep_size
+    if not (
+        use_mega_moe
+        and ep_size == 8
+        and num_experts == 256
+        and n_rep == 8
+        and 0 <= ep_rank < 8
+    ):
+        raise ValueError(
+            "SGLANG_OPT_ERGO_EP8_REPLICAS needs Ergo MegaMoE over EP8 with 256 experts, "
+            f"8 slots, got EP{ep_size}, "
+            f"{num_experts} experts, {n_rep} slots, megamoe={use_mega_moe}"
+        )
+    n_local = own + n_rep
+    return _ErgoReplicaPlan(
+        num_replicas=n_rep,
+        num_local=n_local,
+        prim_phys=tuple((e // own) * n_local + e % own for e in range(num_experts)),
+        alt_phys=(-1,) * num_experts,
+        pair_members=(-1,) * (64 * 4),
+        local_logical=tuple(range(ep_rank * own, (ep_rank + 1) * own)) + (0,) * n_rep,
+    )
+
+
+def _ergo_replica_plan(
+    *, num_experts: int, ep_size: int, ep_rank: int, use_mega_moe: bool
+) -> _ErgoReplicaPlan | None:
+    slots = envs.SGLANG_OPT_ERGO_EP8_REPLICAS.get()
+    if slots == 0:
+        return None
+    if _PE8_MEGA:
+        raise ValueError("EP8 replica slots and PE8 require different expert layouts")
+    return _ergo_dynamic_replica_plan(
+        num_experts=num_experts,
+        ep_size=ep_size,
+        ep_rank=ep_rank,
+        use_mega_moe=use_mega_moe,
+        n_rep=slots,
+    )
 
 
 def _expert_stack_params(mod: ErgoMoEFeedForward) -> dict[str, nn.Parameter]:
