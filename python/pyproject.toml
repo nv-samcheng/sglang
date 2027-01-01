@@ -82,7 +82,7 @@ dependencies = [
   "sentencepiece==0.2.1",  # 0.2.2 rejects null pieces in InternVL tokenizers.
   "setproctitle",
   "sgl-deep-ep==0.1.3.post2",
-  "sgl-deep-gemm==0.3.0",
+  "sgl-deep-gemm>=0.2.9,<=0.3.0",
   "sgl-deepseek-recipe==0.2.3 ; (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or sys_platform == 'darwin'",
   "sgl-fa3==0.1.0.post1 ; sys_platform == 'linux' and platform_machine == 'x86_64'",  # Only an x86_64 wheel is published.
   "sgl-flash-mla==1.0.5",
@@ -131,6 +131,12 @@ torchaudio = [{ index = "pytorch-cu134", marker = "sys_platform == 'linux'" }]
 torchvision = [{ index = "pytorch-cu134", marker = "sys_platform == 'linux'" }]
 
 [project.optional-dependencies]
+ergo = [
+  "sgl-deep-gemm==0.2.9+ergo.1",
+  "sgl-nvidia-mega==0.1.0.dev0+ergo.1",
+  "python-hostlist==2.3.0",
+  "mooncake-transfer-engine-cuda13==0.3.14",
+]
 checkpoint-engine = ["checkpoint-engine==0.1.2"]
 instanttensor = ["instanttensor>=0.1.9"]
 runai = ["runai-model-streamer[s3,gcs,azure]>=0.15.7"]

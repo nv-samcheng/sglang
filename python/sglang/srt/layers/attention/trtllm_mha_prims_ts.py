@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-"""FlashInfer Prims-TS paged decode for trtllm_mha's fixed-length verify calls.
+"""Native Ergo Prims-TS paged decode for trtllm_mha's fixed-length verify calls.
 
 trtllm_mha runs speculative verify through trtllm-gen's decode kernel. Prims-TS
 serves two of those call kinds (families):
@@ -19,13 +19,9 @@ updated in place. All plans of one owner share one zeroed workspace: Prims-TS
 keeps its zero-at-rest control state at the buffer end and every plan and
 launch happens on the owner's forward stream.
 
-plan() has no split-count knob and its automatic choice (SMs / batch splits
-per request) is as slow as trtllm-gen's default on skewed lengths, so the KV
-split count is forced through ``make_decode_config`` while planning. That
-module is private FlashInfer API (0.7.7 layout, trtllm_mha_prims_ts_fi), and
-the whole prims_ts package is marked experimental; any failure disables the
-family (logged once) and the caller falls back to trtllm-gen, or raises under
-SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT.
+The native planner in sgl-nvidia-mega scopes split counts and reducer choices
+to each plan. SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT makes a planning failure
+fatal for the selected families.
 """
 
 from __future__ import annotations
@@ -75,8 +71,8 @@ class PrimsTSFamily:
     # (name, value) pairs: ("use_pdl", True) (SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PDL). They
     # change only how the grid is ordered against its neighbours, not the math.
     launch_fields: tuple = ()
-    # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_EARLY_TRIGGER on a FlashInfer without patch 0004:
-    # plan with trtllm_mha_prims_ts_early's release after the PDL acquire.
+    # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_EARLY_TRIGGER selects the native
+    # release after the PDL acquire.
     early_trigger: bool = False
     # Standalone split-KV reducer: "" keeps FlashInfer's; "wide[:k=v]" plans
     # with trtllm_mha_prims_ts_reducer's (SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_REDUCER).
@@ -222,9 +218,7 @@ def parse_batch_splits(spec: str) -> tuple:
 
 
 def prims_ts_window_split_supported() -> bool:
-    """Whether the installed FlashInfer plans a forced sliding-window split with
-    the cluster SMEM reducer and PDL (FlashInfer patch 0005: window-span split
-    fanout, cluster split PDL). Stock FlashInfer 0.7.7 does not."""
+    """Check for window-aware split support in the loaded planner."""
     from sglang.srt.layers.attention import trtllm_mha_prims_ts_fi as pts_fi
 
     try:
@@ -304,7 +298,6 @@ def forced_kv_splits(
     # The planner imports make_decode_config lazily from kernel.selection and
     # memoizes resolve_decode_launch_spec (functools.cache).
     selection = pts_fi.module("selection")
-    launch_spec = pts_fi.module("launch").resolve_decode_launch_spec
     original = selection.make_decode_config
     fields = dict(config_fields)
     fields.update(launch_fields)
@@ -350,13 +343,11 @@ def forced_kv_splits(
             )
         return original(*args, **kwargs)
 
-    launch_spec.cache_clear()
-    selection.make_decode_config = make_decode_config
-    try:
+    from sgl_nvidia_mega.ergo.decode.policy import plan_with
+
+    with plan_with(planner=make_decode_config):
         yield
-    finally:
-        selection.make_decode_config = original
-        launch_spec.cache_clear()
+
 
 
 @contextlib.contextmanager
@@ -389,7 +380,7 @@ class PrimsTSVerifyAttention:
         strict: bool = False,
         padded_rows: bool = False,
     ) -> None:
-        from flashinfer.attention import prims_ts
+        from sgl_nvidia_mega.ergo import decode as prims_ts
 
         self._prims_ts = prims_ts
         self.families: dict[str, PrimsTSFamily] = {f.name: f for f in families}

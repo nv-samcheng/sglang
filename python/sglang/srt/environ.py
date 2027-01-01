@@ -2180,8 +2180,7 @@ class Envs:
     SGLANG_OPT_ERGO_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK = EnvIntWithAlias(
         1920, deprecated_name="SGLANG_ERGO_MEGA_MOE_TOKENS_PER_RANK"
     )
-    # Ergo DeepGEMM MegaMoE small-M decode features (docker/ergo/deepgemm/dg-0.2.9
-    # patches 0002 / 0003), an OR of: 1 combine in 8 chunks per token with every
+    # Ergo DeepGEMM MegaMoE small-M features in sgl-nvidia-mega/ergo_deepgemm, an OR of: 1 combine in 8 chunks per token with every
     # top-k slot loaded at once (bitwise the same output), 2 last-arriver grid syncs
     # for the combine-ready and output-ready signals, 4 PDL trigger at the combine's
     # start, 16 mailbox dispatch (0003 v5: launches of at most 16

@@ -147,32 +147,6 @@ class TestLayerDtypes(CustomTestCase):
         self.assertEqual(b.layer_kv_dtype(types.SimpleNamespace(layer_id=3)), FP8)
 
 
-class TestKOnlyFixPatch(CustomTestCase):
-    def test_patch_text(self):
-        from sglang.srt.layers.attention import trtllm_gen_konly_fix as fix
-
-        text = (
-            "x\n"
-            + fix._ANCHOR_SWIZZLE
-            + "y "
-            + fix._ANCHOR_RESHAPE
-            + " z\n"
-            + fix._ANCHOR_TMA_V
-            + "\n"
-        )
-        out = fix._patched_kernel_params(text)
-        self.assertIn(
-            "bool const swizzleV{swizzleKv || kernelMeta.mEnablesBf16QFp8KvKOnlyTransform};",
-            out,
-        )
-        self.assertIn("!swizzleKv && !swizzleV &&", out)
-        self.assertIn(
-            "/*swizzled = */ swizzleV, /*unpack4b = */ storeTransformedKvInTmem);", out
-        )
-        self.assertEqual(fix._patched_kernel_params(out), out)
-        self.assertIsNone(fix._patched_kernel_params("no anchors"))
-
-
 @unittest.skipUnless(
     torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10,
     "trtllm-gen K-only cubins: sm_10x only",
@@ -185,7 +159,7 @@ class TestKOnlyFixGpu(CustomTestCase):
             )
         except Exception as e:  # noqa: BLE001
             raise unittest.SkipTest(repr(e))
-        self.assertIn("fmha_gen_sgl_konly1", ensure_konly_fmha(torch.device("cuda", 0)))
+        self.assertIn("ergo_fmha_konly_077_v1", ensure_konly_fmha(torch.device("cuda", 0)))
 
 
 @unittest.skipUnless(_FP8_GPU, "needs an FP8 (sm_89+) GPU")

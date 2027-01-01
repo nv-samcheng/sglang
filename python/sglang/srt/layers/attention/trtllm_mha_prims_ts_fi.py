@@ -1,15 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-"""FlashInfer Prims-TS decode internals that sglang's Prims-TS verify attention
-patches or reuses (FlashInfer >= 0.7.7: ``attention/prims_ts/variants/decode``).
-
-Everything here is a module object or a symbol looked up on it, never a copied
-function, so a patch made through it is the one FlashInfer calls: the planner
-imports ``make_decode_config`` lazily from ``kernel.selection``, the launch-spec
-and compiled-decode memos (``resolve_decode_launch_spec``,
-``get_compiled_decode``) are ``functools.cache``, and ``launch`` calls
-``build_and_load_attention_kernel`` as a module global.
-"""
+"""Resolve the native Ergo planner and the upstream arithmetic helpers."""
 
 from __future__ import annotations
 
@@ -18,7 +9,7 @@ import importlib
 from types import ModuleType
 from typing import Optional
 
-_DECODE = "flashinfer.attention.prims_ts.variants.decode"
+_DECODE = "sgl_nvidia_mega.ergo.decode"
 
 _MODULES = {
     "config": f"{_DECODE}.kernel.config",
@@ -35,7 +26,7 @@ _MODULES = {
 
 @functools.cache
 def available() -> bool:
-    """Whether the installed FlashInfer has the 0.7.7 Prims-TS decode layout."""
+    """Whether the native Ergo decode planner loads with this FlashInfer."""
     try:
         importlib.import_module(_MODULES["config"])
     except Exception:  # noqa: BLE001 - experimental API, probe only
@@ -44,11 +35,10 @@ def available() -> bool:
 
 
 def module(role: str) -> ModuleType:
-    """The installed FlashInfer's module for ``role`` (see _MODULES)."""
+    """The module implementing ``role`` (see _MODULES)."""
     if not available():
         raise ImportError(
-            "this FlashInfer has no Prims-TS decode under "
-            "attention/prims_ts/variants/decode (needs FlashInfer >= 0.7.7)"
+            "Ergo decode requires sgl-nvidia-mega 0.1.0.dev0+ergo.1 and FlashInfer 0.7.7"
         )
     return importlib.import_module(_MODULES[role])
 
@@ -69,5 +59,5 @@ def describe() -> str:
         version = "?"
     return (
         f"FlashInfer {version} Prims-TS decode "
-        f"{'variants layout' if available() else 'absent'}"
+        f"{'native Ergo planner' if available() else 'absent'}"
     )

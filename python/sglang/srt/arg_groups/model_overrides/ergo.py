@@ -62,7 +62,7 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
     if quant == "mxfp4" and not get_platform().is_sm100:
         raise ValueError("Ergo with --quantization mxfp4 requires a Blackwell GPU.")
     if cfg.moe_a2a_backend == "megamoe":
-        # DeepGEMM MegaMoE (layers/moe/ergo_mega_moe.py): the patched DeepGEMM's
+        # DeepGEMM MegaMoE (layers/moe/ergo_mega_moe.py): the Ergo DeepGEMM's
         # FP8 x FP4 kernel with ReLU2 and per-expert norm gains.
         if not get_platform().is_sm100:
             msg = "Ergo with --moe-a2a-backend megamoe requires a Blackwell GPU."

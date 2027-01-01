@@ -31,14 +31,11 @@ bit-identical. It changes only
   the whole reducer to finish and flush, so ordering is unchanged. When 0, a
   family planned with the early PDL release (SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_
   EARLY_TRIGGER) triggers right after the reducer's own
-  wait, as FlashInfer's reducer does with patch 0004; otherwise at exit.
+  wait. The other modes trigger at exit.
 
-Only the runtime-split schedule with more than four live splits is replaced;
-every other reducer schedule (compact S2-S4, clustered static splits, the
-serial reference) still launches FlashInfer's kernel. The replacement is
-installed only while sglang plans a family whose ``reducer`` is set, and the
-reducer's persistent compile-cache key gets this file's digest and the mode,
-so stock and wide reducers never share a cached artifact.
+The native planner selects this reducer for runtime splits above four.
+The compile key records both the implementation version and the resolved mode.
+Other schedules use the standard reduction implementation.
 
 Mode string: ``wide[:threads=N][:batch=N][:trigger=0|1]`` (defaults 128, 0 = auto, 0).
 """
@@ -47,9 +44,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
-import hashlib
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Optional
 
 
@@ -100,16 +95,6 @@ def parse_reducer_mode(spec: str) -> Optional[WideReducerMode]:
 
 
 @functools.cache
-def _source_digest() -> str:
-    here = Path(__file__).resolve()
-    digest = hashlib.sha256(here.read_bytes())
-    digest.update((here.parent / "trtllm_mha_prims_ts_reducer_kernel.py").read_bytes())
-    digest.update((here.parent / "trtllm_mha_prims_ts_fi.py").read_bytes())
-    digest.update((here.parent / "trtllm_mha_prims_ts_early.py").read_bytes())
-    return digest.hexdigest()[:16]
-
-
-@functools.cache
 def _launch_for(mode: WideReducerMode):
     """The replacement for reduction.launch_separate_reduction."""
     return _kernels().make_launch(mode.threads, mode.batch, mode.trigger)
@@ -126,45 +111,12 @@ def _kernels():
 
 @contextlib.contextmanager
 def wide_reducer(mode: Optional[WideReducerMode], splits: int = 0):
-    """While active, Prims-TS decode compiles with the wide reducer
-    (``splits``: the plan's forced split count, for an automatic load batch).
-
-    Drops ``get_compiled_decode``'s in-process memo on entry and exit so the
-    plan made inside compiles (or loads) the wide reducer and later stock
-    plans do not reuse it.
-    """
+    """Scope the native reducer and its compile key to one plan."""
     if mode is None:
         yield
         return
-    from sglang.srt.layers.attention import trtllm_mha_prims_ts_fi as pts_fi
+    from sgl_nvidia_mega.ergo.decode.policy import plan_with
 
-    # FlashInfer 0.7.7: variants.decode.launch imports launch_separate_reduction
-    # from variants.decode.kernel.reduction inside the compile path and calls
-    # build_and_load_attention_kernel as a module global.
-    pts_decode = pts_fi.module("launch")
-    pts_reduction = pts_fi.module("reduction")
-    launch_name = "launch_separate_reduction"
-    compiled_decode = pts_decode.get_compiled_decode
-
-    mode = mode.resolve(splits)
-    launch = _launch_for(mode)
-    original_launch = getattr(pts_reduction, launch_name)
-    original_build = pts_decode.build_and_load_attention_kernel
-    key = ("sglang_prims_ts_reducer", mode.tag, _source_digest())
-
-    def build_and_load_attention_kernel(
-        family, kind, spec, options, compile_fn, *, extra=()
-    ):
-        if kind == "reducer":
-            extra = tuple(extra) + (key,)
-        return original_build(family, kind, spec, options, compile_fn, extra=extra)
-
-    compiled_decode.cache_clear()
-    setattr(pts_reduction, launch_name, launch)
-    pts_decode.build_and_load_attention_kernel = build_and_load_attention_kernel
-    try:
+    resolved = mode.resolve(splits)
+    with plan_with(reducer=_launch_for(resolved), tag=resolved.tag):
         yield
-    finally:
-        setattr(pts_reduction, launch_name, original_launch)
-        pts_decode.build_and_load_attention_kernel = original_build
-        compiled_decode.cache_clear()

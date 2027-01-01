@@ -3,6 +3,14 @@
 import platform as _platform
 import sys as _sys
 
+# A server preset must precede import-time model and kernel registration.
+if "sglang.launch_server" in getattr(_sys, "orig_argv", ()) or (
+    _sys.argv and _sys.argv[0].endswith("/sglang") and _sys.argv[1:2] == ["serve"]
+):
+    from sglang.srt.presets.ergo import activate as _activate_ergo
+
+    _activate_ergo(_sys.argv[1:])
+
 from sglang.srt.debug_utils.rocprofiler_register import torch_built_with_hip as _is_hip
 
 # sglang.srt.environ must run before anything imports torch or FlashInfer:

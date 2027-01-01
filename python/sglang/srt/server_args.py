@@ -792,6 +792,9 @@ def prepare_server_args(argv: list[str]) -> ServerArgs:
         config_merger = ConfigArgumentMerger(parser)
         argv = config_merger.merge_config_with_args(argv)
 
+    from sglang.srt.presets.ergo import with_defaults
+
+    argv = with_defaults(argv)
     radix_eviction_policy_explicitly_set = any(
         arg == "--radix-eviction-policy" or arg.startswith("--radix-eviction-policy=")
         for arg in argv

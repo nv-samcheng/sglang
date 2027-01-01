@@ -1,0 +1,61 @@
+# syntax=docker/dockerfile:1.7
+# Build from the SGLang repository root with BuildKit contexts mega and inferencex.
+FROM ghcr.io/astral-sh/uv:0.10.9 AS uv
+FROM nvidia/cuda:13.4.1-cudnn-devel-ubuntu24.04 AS base
+COPY --from=uv /uv /usr/local/bin/uv
+ENV CUDA_HOME=/usr/local/cuda VIRTUAL_ENV=/opt/sglang
+ENV PATH="/opt/sglang/bin:${PATH}"
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    ca-certificates curl git build-essential cmake ninja-build pkg-config \
+    libssl-dev libnuma-dev numactl libibverbs-dev librdmacm-dev rdma-core ibverbs-providers \
+    libnl-route-3-dev libunwind-dev libelf-dev libdw-dev libboost-dev libcurl4-openssl-dev \
+    libprotobuf-dev libgrpc++-dev protobuf-compiler protobuf-compiler-grpc \
+    python3-dev python3-venv ffmpeg libgl1 libsndfile1 libgomp1 && \
+    python3 -m venv /opt/sglang
+
+FROM base AS builder
+ENV PATH="/root/.cargo/bin:${PATH}"
+WORKDIR /build
+COPY sgl-router sgl-router
+COPY rust rust
+RUN bash sgl-router/scripts/build.sh /opt/sglang/bin/sgl-router && cd rust && cargo --version
+ENV RUSTUP_TOOLCHAIN=1.92
+RUN uv pip install 'setuptools>=77' 'setuptools-rust>=1.11' 'setuptools-scm>=8' wheel ninja \
+    'torch==2.15.0+cu134' --extra-index-url https://download.pytorch.org/whl/cu134 \
+    --index-strategy unsafe-best-match
+COPY --from=mega /ergo_deepgemm mega/ergo_deepgemm
+RUN python -m pip wheel --no-build-isolation --no-deps ./mega/ergo_deepgemm -w /wheels
+COPY --from=mega /NOTICE /LICENSE /pyproject.toml /README.md mega/
+COPY --from=mega /sgl_nvidia_mega mega/sgl_nvidia_mega
+RUN python -m pip wheel --no-build-isolation --no-deps ./mega -w /wheels
+COPY python python
+COPY README.md LICENSE python/
+RUN cd rust && SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG=1.0.0.dev0+ergo.1 \
+    python -m pip wheel --no-build-isolation --no-deps ../python -w /wheels
+RUN uv pip install --no-deps --index-url https://docs.sglang.ai/whl/cu134/ 'sglang-kernel==0.4.12' && \
+    uv pip install --no-deps --index-url https://flashinfer.ai/whl 'flashinfer-cubin==0.7.7' && \
+    uv pip install --extra-index-url https://download.pytorch.org/whl/cu134 --index-strategy unsafe-best-match \
+    --extra-index-url https://docs.sglang.ai/whl/cu134/ \
+    /wheels/*.whl 'sglang[ergo]==1.0.0.dev0+ergo.1' 'torch==2.15.0+cu134' && uv pip check
+COPY --from=mega /test_ergo_install.py /build/test_ergo_install.py
+RUN FLASHINFER_CUDA_ARCH_LIST=10.3a python -I /build/test_ergo_install.py
+# Independent, immutable client interpreter. The benchmark never installs the server.
+COPY --from=inferencex /inferencex-e2e/infx/bench/agentic/requirements.txt /opt/agentx/image-requirements.txt
+RUN UV_PYTHON_INSTALL_DIR=/opt/python uv venv --managed-python --python 3.11 /opt/agentx/venv && \
+    uv pip install --python /opt/agentx/venv/bin/python -r /opt/agentx/image-requirements.txt && \
+    uv pip check --python /opt/agentx/venv/bin/python && \
+    test -x /opt/agentx/venv/bin/agentx && test -x /opt/agentx/venv/bin/hf
+
+FROM base AS ergo
+COPY --from=builder /opt/sglang /opt/sglang
+COPY --from=builder /opt/python /opt/python
+COPY --from=builder /opt/agentx /opt/agentx
+COPY --from=inferencex /inferencex-e2e/infx /infmax-workspace/infx
+COPY --from=inferencex /inferencex-e2e/benchmarks/srt_agentic.sh /infmax-workspace/benchmarks/
+ENV AIPERF_RUNTIME_DIR=/opt/agentx INFX_AGENTX_PREBUILT=1
+WORKDIR /infmax-workspace
+RUN command -v mooncake_master && sgl-router --version && \
+    python -c 'from sglang.srt.presets.ergo import check_install; check_install()' && \
+    python -m sglang.launch_server --help > /dev/null && \
+    /opt/agentx/venv/bin/python -m infx.bench agentic --help > /dev/null
+CMD ["python3", "-m", "sglang.launch_server", "--help"]

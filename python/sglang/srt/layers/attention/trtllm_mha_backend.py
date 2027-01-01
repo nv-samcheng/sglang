@@ -18,7 +18,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
-
 from sglang.kernels.ops.attention.trtllm_mha_graph_metadata import (
     Q_MODE_NONE,
     Q_MODE_STRIDED,
@@ -30,6 +29,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import canonicalize_stride
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention import ergo_attn_chain as _achain
 from sglang.srt.layers.attention import (
     trtllm_mha_prims_ts_early,
     trtllm_mha_prims_ts_fi,
@@ -62,7 +62,6 @@ from sglang.srt.layers.attention.trtllm_mha_prims_ts import (
 from sglang.srt.layers.attention.trtllm_mla_backend import (
     make_persistent_multi_ctas_kv_counter_buffer,
 )
-from sglang.srt.layers.attention import ergo_attn_chain as _achain
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
 from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
 from sglang.srt.layers.cp.utils import is_cp_active
@@ -686,6 +685,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             "trtllm_mha_default_kv_scale",
             lambda: torch.ones(1, dtype=torch.float32, device=self.device),
         )
+        self._ergo_native_fmha = (
+            "ErgoForCausalLM"
+            in (getattr(getattr(config, "hf_config", None), "architectures", None) or ())
+            and get_platform().device_sm == 103
+        )
         self._init_q_precision_policy()
         self.decode_seq_len_splits = envs.SGLANG_TRTLLM_MHA_DECODE_SEQ_LEN_SPLITS.get()
         if self.decode_seq_len_splits < 1:
@@ -812,13 +816,14 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         if (
             mode == "k_only"
             and has_fp8_kv
+            and getattr(self, "_ergo_native_fmha", False)
             and not self.is_xqa_impl
             and getattr(self, "device", None) is not None
             and torch.device(self.device).type == "cuda"
             and torch.cuda.is_available()
         ):
             # FlashInfer's K-only cubins read V through an unswizzled TMA box (wrong
-            # attention output); install the host-side fix and self-test it, or refuse
+            # attention output); self-test the native V descriptor, or refuse
             # to start.
             from sglang.srt.layers.attention.trtllm_gen_konly_fix import (
                 ensure_konly_fmha,
@@ -844,6 +849,16 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 f"with a {q.dtype} query (model dtype {self.q_data_type}); the "
                 "InferenceX Ergo precision policy allows only a BF16 attention query."
             )
+
+    def _paged_decode(self, **kwargs):
+        if (
+            getattr(self, "_ergo_native_fmha", False)
+            and kwargs.get("bf16q_fp8kv_transform_mode") == "k_only"
+        ):
+            from sgl_nvidia_mega.ergo.fmha import decode
+
+            return decode(**kwargs)
+        return flashinfer.decode.trtllm_batch_decode_with_kv_cache(**kwargs)
 
     def _bf16q_fp8kv_kwargs(self, query: torch.Tensor, kv_cache) -> dict:
         """trtllm_batch_decode_with_kv_cache's transform mode for a BF16 Q over FP8
@@ -924,7 +939,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             logger.warning(
                 "SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_BF16_SPLITS: %s cannot plan a "
                 "sliding-window KV split (the cluster SMEM merge with PDL needs "
-                "FlashInfer patch 0005); the BF16 SWA family runs %s.",
+                "window split support); the BF16 SWA family runs %s.",
                 trtllm_mha_prims_ts_fi.describe(),
                 one_split,
             )
@@ -2766,7 +2781,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 batch_size=group_query.shape[0] // q_len_per_req,  # as FlashInfer
                 kv_cache=kv_cache,
             ):
-                return flashinfer.decode.trtllm_batch_decode_with_kv_cache(
+                return self._paged_decode(
                     query=group_query,
                     kv_cache=kv_cache,
                     workspace_buffer=self.workspace_buffer,
@@ -3374,7 +3389,14 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             and attention_sink is None
         ):
             o = _achain.swa(
-                self, q, k_cache_raw, v_cache_raw, page_table, layer, bmm1_scale, bmm2_scale
+                self,
+                q,
+                k_cache_raw,
+                v_cache_raw,
+                page_table,
+                layer,
+                bmm1_scale,
+                bmm2_scale,
             )
         if (
             o is None
@@ -3443,7 +3465,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     splits=self._encoder_verify_kv_splits,
                     min_bs=1,
                 ):
-                    o = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
+                    o = self._paged_decode(
                         query=encoder_q,
                         kv_cache=kv_cache,
                         workspace_buffer=self.workspace_buffer,
@@ -3469,7 +3491,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                         .reshape(q.shape)
                     )
             elif self.forward_metadata.is_ragged_verify:
-                o = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
+                o = self._paged_decode(
                     query=q,
                     kv_cache=kv_cache,
                     workspace_buffer=self.workspace_buffer,
@@ -3702,7 +3724,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     if use_gen:
                         # Stock trtllm-gen generation kernels with ragged causal Q and
                         # multi-CTA KV (the ragged-verify call), tokens x heads grouped.
-                        o = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
+                        o = self._paged_decode(
                             query=q,
                             kv_cache=kv_cache,
                             workspace_buffer=self.workspace_buffer,

@@ -6,8 +6,8 @@ Ergo's experts are ReLU2 and not gated, and each expert's output is RMS-normaliz
 with that expert's own gain before the route-weighted sum
 (``ErgoMoEFeedForward._finalize_routes``). DeepGEMM's SM100 FP8 x FP4 MegaMoE runs
 the whole block in one persistent kernel: dispatch, the ReLU2 FC1, FC2, the
-per-expert norm and gain, and the weighted combine. It needs the patched
-sgl-deep-gemm of ``docker/ergo/deepgemm`` (``activation="relu2"`` and a
+per-expert norm and gain, and the weighted combine. It uses the native
+sgl-deep-gemm from ``sgl-nvidia-mega/ergo_deepgemm`` (``activation="relu2"`` and a
 ``[num_local_experts, hidden]`` ``post_expert_norm_weight``). The routed scaling
 factor is already in the top-k weights, which the kernel applies after the norm,
 as Ergo does.
@@ -55,7 +55,7 @@ _SYMM_BUFFERS: dict = {}
 _SMALL_M_FLAGS = envs.SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M.get()
 _SMALL_M_MAX_ROWS = envs.SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M_MAX_ROWS.get()
 _small_m_configured = False
-# DeepGEMM patch 0003 (small-M bit 16, "mailbox_dispatch"): each rank pushes its
+# Ergo DeepGEMM (small-M bit 16, "mailbox_dispatch"): each rank pushes its
 # rows into the other ranks' mailboxes and builds its expert lists locally (no
 # count barrier, no remote pull), for launches of at most 16 rows per rank. It is
 # a different cross-rank protocol, so every rank must launch the same row count:
@@ -95,7 +95,7 @@ def _configure_small_m(deep_gemm) -> bool:
         if not _small_m_configured:
             logger.warning(
                 "SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M is set but this DeepGEMM has no "
-                "small-M MegaMoE (patch 0002): ignored."
+                "small-M MegaMoE support, ignoring this option."
             )
             _small_m_configured = True
         return False
