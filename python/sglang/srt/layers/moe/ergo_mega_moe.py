@@ -706,7 +706,7 @@ class ErgoMegaMoeSideRoute:
 
 
 def _try_fused_gate_dispatch(
-    module, buf, rows, logits, launch_rows: int, *, phys_ids=None
+    module, buf, rows, logits, launch_rows: int, bound=None, *, phys_ids=None
 ) -> bool:
     """Fuse only the unmodified Ergo side-route gate on GB300. ``phys_ids``: the
     [256] owner-slot table of an EP replica layout, written instead of logical ids."""
@@ -729,7 +729,7 @@ def _try_fused_gate_dispatch(
         and buf.mma_type == "fp8xfp4"
         and buf.num_topk == 8
         and buf.hidden == 8192
-        and buf.group.size() == 8
+        and (buf.group.size() == 8 or bound is not None)
         and rows.dtype == torch.bfloat16
         and rows.is_contiguous()
         and logits.dtype == torch.float32
@@ -755,6 +755,8 @@ def _try_fused_gate_dispatch(
     # Keep the normal TopK path for remapping, routing overrides, and any
     # configuration where the stock postprocess masks IDs but leaves weights.
     count, placement = router.routing_inputs()
+    if bound is not None:
+        count = bound
     if placement is not None or (
         count is not None
         and not _sigmoid_gate_masks_padded_rows("sigmoid", logits, 8, 0, count)
@@ -975,7 +977,7 @@ def _route_into_buffer(
     logits = module.compute_router_logits(rows)
     if (
         launch_rows is not None
-        and num_token_non_padded is None
+        and (num_token_non_padded is None or _DP is not None)
         and 1 <= launch_rows <= 8
         and envs.SGLANG_OPT_ERGO_MEGA_MOE_FUSED_GATE.get()
         and _try_fused_gate_dispatch(
@@ -984,6 +986,7 @@ def _route_into_buffer(
             rows,
             logits,
             launch_rows,
+            num_token_non_padded,
             phys_ids=module.replica_prim_phys if replicas else None,
         )
     ):
