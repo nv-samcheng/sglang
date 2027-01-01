@@ -48,11 +48,20 @@ QKV_MIN, QKV_MAX = _env("_QKV_MIN_ROWS"), _env("_QKV_MAX_ROWS")
 SWA_MIN, SWA_MAX = _env("_SWA_MIN_BS"), _env("_SWA_MAX_BS")
 WO_MIN, WO_MAX = _env("_WO_MIN_ROWS"), _env("_WO_MAX_ROWS")
 SH_MIN, SH_MAX = _env("_SHARED_MIN_ROWS"), _env("_SHARED_MAX_ROWS")
+if (
+    envs.SGLANG_OPT_ERGO_TP_EXPERTS_SCHED.get()
+    and not envs.SGLANG_OPT_ERGO_ATTN_CHAIN_SHARED_MIN_ROWS.is_set()
+):
+    # The TP-expert schedule was tuned beside the wide shared split at 1-8 rows.
+    SH_MIN = 1
 # Kernel knobs for experiments: {"qkv": {...}, "swa": {...}, "wo": {...}, "shared": {...}}.
 # A stage's value may also be a list of [max_rows, {...}]; the first fitting entry applies.
 KNOBS = json.loads(_env("_KNOBS") or "{}")
 # Few CTAs leave SMs to the routing front and the routed experts running beside them.
 SHARED_DEFAULT = {"up_split": 4, "dn_split": 1}
+# Up to 8 rows the shared expert is on the critical path, so it takes the full split (64 and 128 CTAs).
+SHARED_WIDE = {"up_split": 8, "dn_split": 2}
+SHARED_WIDE_ROWS = 8
 
 _mods = None
 _compiled = set()
@@ -247,6 +256,10 @@ def _knobs(stage, m, default=None):
     return {**default, **kw} if kw else default
 
 
+def _shared_knobs(m):
+    return _knobs("shared", m, SHARED_WIDE if m <= SHARED_WIDE_ROWS else SHARED_DEFAULT)
+
+
 def _gemm(x, w, kw, pre="", early=None, relu2=False):
     """Knobs (after `pre`): on, early, split (K splits), stages (pipeline depth)."""
     if not kw.get(pre + "on", True):
@@ -273,7 +286,7 @@ def _linear(stage, x, w):
     else:
         if not (_beside and SH_MIN <= m <= SH_MAX):
             return None
-        y = _gemm(x, w, _knobs("shared", m, SHARED_DEFAULT), "dn_", False)
+        y = _gemm(x, w, _shared_knobs(m), "dn_", False)
     if y is not None:
         _hit("achain_" + stage)
     return y
@@ -284,7 +297,7 @@ def up_relu2(up, x):
     m = x.shape[0]
     if not (_beside and getattr(up, "achain_up", False) and SH_MIN <= m <= SH_MAX):
         return None
-    y = _gemm(x, up.weight, _knobs("shared", m, SHARED_DEFAULT), "up_", True, True)
+    y = _gemm(x, up.weight, _shared_knobs(m), "up_", True, True)
     if y is not None:
         _hit("achain_up")
     return y
