@@ -319,6 +319,23 @@ class TestTRTLLMHAFullAttnKVSplit(CustomTestCase):
             self.assertEqual(decode.get_device_sm_count(None), self.SMS)
         return seen
 
+    def test_ergo_uses_local_budget_without_changing_flashinfer(self):
+        backend = self._backend()
+        backend._ergo_split = True
+        decode = SimpleNamespace(get_device_sm_count=lambda device: self.SMS)
+        original = decode.get_device_sm_count
+        for options in ({}, {"splits": self.SPLITS, "min_bs": 1}):
+            with self._flashinfer(decode):
+                with backend._full_attn_kv_split_scope(
+                    window_left=-1, batch_size=32, kv_cache=self._kv_cache(), **options
+                ) as budget:
+                    self.assertIs(decode.get_device_sm_count, original)
+                    self.assertEqual(budget, self.SPLITS * self.KV_HEADS * 32)
+                with backend._full_attn_kv_split_scope(
+                    window_left=511, batch_size=32, kv_cache=self._kv_cache(), **options
+                ) as budget:
+                    self.assertIsNone(budget)
+
     def test_verify_launches_inside_the_scope_sized_by_requests(self):
         """A fixed-q-len verify launches q_len_per_req query rows per request and
         FlashInfer counts requests, so the launch must run inside the scope and

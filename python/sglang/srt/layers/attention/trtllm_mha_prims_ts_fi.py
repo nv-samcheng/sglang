@@ -38,7 +38,7 @@ def module(role: str) -> ModuleType:
     """The module implementing ``role`` (see _MODULES)."""
     if not available():
         raise ImportError(
-            "Ergo decode requires sgl-nvidia-mega 0.1.0.dev0+ergo.1 and FlashInfer 0.7.7"
+            "Ergo decode requires sgl-nvidia-mega 0.1.0.dev0+ergo.2 and FlashInfer 0.7.7"
         )
     return importlib.import_module(_MODULES[role])
 

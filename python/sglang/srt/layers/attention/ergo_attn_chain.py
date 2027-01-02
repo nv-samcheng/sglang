@@ -10,10 +10,9 @@ The value is "1" (qkv, swa, wo, shared), "all" or a comma list of stages:
 Each stage covers a row range; any call it does not cover runs the stock path.
 """
 
-import copy
-import functools
 import json
 import logging
+from contextvars import ContextVar
 
 import torch
 
@@ -38,12 +37,8 @@ def _env(name):
     return getattr(envs, "SGLANG_OPT_ERGO_ATTN_CHAIN" + name).get()
 
 
-# Module globals are read at every forward, so a capture-time override can switch them.
 STAGES = _parse(_env(""))
-_cross = None
-# The A/B harness installs the hooks with no stage on and switches STAGES per captured graph.
-EXPERIMENT = _cross is not None and _cross.ENABLED
-ENABLED = bool(STAGES) or EXPERIMENT
+ENABLED = bool(STAGES)
 QKV_MIN, QKV_MAX = _env("_QKV_MIN_ROWS"), _env("_QKV_MAX_ROWS")
 SWA_MIN, SWA_MAX = _env("_SWA_MIN_BS"), _env("_SWA_MAX_BS")
 WO_MIN, WO_MAX = _env("_WO_MIN_ROWS"), _env("_WO_MAX_ROWS")
@@ -66,12 +61,9 @@ SHARED_WIDE_ROWS = 8
 _mods = None
 _compiled = set()
 _logged = set()
-_active = False  # inside a target-verify forward of the Ergo model
-_beside = False  # inside a TP-sharded expert block of that forward
-
-def _hit(tag):
-    if _cross is not None:
-        _cross.hit(tag)
+# Nested forwards must restore the caller's dispatch state even on errors.
+active = ContextVar("ergo_target_verify", default=False)
+beside = ContextVar("ergo_tp_shared", default=False)
 
 
 def _load():
@@ -132,71 +124,8 @@ def _bf16_linear(lin, shape):
     )
 
 
-def _wanted(stage):
-    return EXPERIMENT or stage in STAGES
-
-
-def attach(ns):
-    """Wrap the entry points of the sglang.srt.models.ergo namespace `ns`."""
-    lm, model, attention = ns["ErgoForCausalLM"], ns["ErgoModel"], ns["ErgoAttention"]
-    precompile, model_fwd, attn_fwd, up_fwd = (
-        lm.precompile_kernels_after_loading, model.forward, attention.forward, ns["_up_relu2"],
-    )  # fmt: skip
-
-    @functools.wraps(precompile)
-    def precompile_kernels_after_loading(self, *a, **kw):
-        out = precompile(self, *a, **kw)
-        install(self.model.layers)
-        return out
-
-    @functools.wraps(model_fwd)
-    def model_forward(self, input_ids, positions, forward_batch, *a, **kw):
-        global _active
-        _active = bool(STAGES) and forward_batch.forward_mode.is_target_verify()
-        try:
-            return model_fwd(self, input_ids, positions, forward_batch, *a, **kw)
-        finally:
-            _active = False
-
-    @functools.wraps(attn_fwd)
-    def attn_forward(self, hidden_states, positions, forward_batch, sp=None, skip_all_reduce=False, *a, **kw):
-        if _active and sp is None and not a and not kw and ns["_FUSE_QK_NORM_ROPE_KV"]:
-            q = qkv(self, hidden_states, positions, forward_batch)
-            if q is not None:
-                out = self.attn(q, None, None, forward_batch, save_kv_cache=False)
-                return self.wo(out, skip_all_reduce=skip_all_reduce)[0]
-        return attn_fwd(self, hidden_states, positions, forward_batch, sp, skip_all_reduce, *a, **kw)
-
-    @functools.wraps(up_fwd)
-    def up_forward(up_proj, x, *a, **kw):
-        if _active:
-            out = up_relu2(up_proj, x)
-            if out is not None:
-                return out
-        return up_fwd(up_proj, x, *a, **kw)
-
-    lm.precompile_kernels_after_loading = precompile_kernels_after_loading
-    model.forward = model_forward
-    attention.forward = attn_forward
-    tpx = ns.get("_tpx")
-    if _wanted("shared") and tpx is not None and hasattr(tpx, "forward"):
-        tpx_fwd = tpx.forward
-
-        @functools.wraps(tpx_fwd)
-        def tpx_forward(*a, **kw):
-            global _beside
-            _beside = _active and "shared" in STAGES
-            try:
-                return tpx_fwd(*a, **kw)
-            finally:
-                _beside = False
-
-        tpx.forward = tpx_forward
-        ns["_up_relu2"] = up_forward
-
-
 def install(layers):
-    """After loading: mark the layers this module serves and wrap their GEMMs."""
+    """After loading: mark eligible projections for native Ergo dispatch."""
     if torch.cuda.get_device_capability() != (10, 3):
         raise ValueError("SGLANG_OPT_ERGO_ATTN_CHAIN needs SM103")
     n = 0
@@ -208,17 +137,17 @@ def install(layers):
         if not attn.achain:
             continue
         n += 1
-        if _wanted("wo") and _bf16_linear(attn.wo, (8192, 1024)):
-            _wrap(attn.wo, "wo")
+        if "wo" in STAGES and _bf16_linear(attn.wo, (8192, 1024)):
+            attn.wo.chain_stage = "wo"
         up, dn = getattr(ff, "shared_up_proj", None), getattr(ff, "shared_down_proj", None)
         if (
-            _wanted("shared")
+            "shared" in STAGES
             and up is not None
             and _bf16_linear(up, (1024, 8192))
             and _bf16_linear(dn, (8192, 1024))
         ):
             up.achain_up = True
-            _wrap(dn, "shared")
+            dn.chain_stage = "shared"
     if not n:
         raise ValueError("SGLANG_OPT_ERGO_ATTN_CHAIN needs TP8 attention with BF16 projections")
     _load()
@@ -226,25 +155,6 @@ def install(layers):
         "Ergo attention chain on %d layers: stages=%s qkv rows %d..%d, swa bs %d..%d, wo rows %d..%d, shared rows %d..%d",
         n, sorted(STAGES), QKV_MIN, QKV_MAX, SWA_MIN, SWA_MAX, WO_MIN, WO_MAX, SH_MIN, SH_MAX,
     )  # fmt: skip
-
-
-def _wrap(lin, stage):
-    base = lin.quant_method
-    if getattr(base, "achain", False):
-        return
-    meth = copy.copy(base)
-    stock = base.apply
-
-    def apply(layer, x, bias=None):
-        if _active and bias is None and stage in STAGES:
-            y = _linear(stage, x, layer.weight)
-            if y is not None:
-                return y
-        return stock(layer, x, bias)
-
-    meth.apply = apply
-    meth.achain = True
-    lin.quant_method = meth
 
 
 def _knobs(stage, m, default=None):
@@ -277,29 +187,27 @@ def _gemm(x, w, kw, pre="", early=None, relu2=False):
     return mod.gemm(x, w.data, x.new_empty((x.shape[0], n)), cfg=cfg, early=early, max_stages=depth, relu2=relu2)
 
 
-def _linear(stage, x, w):
+def linear(stage, x, w):
+    if stage not in STAGES or not active.get():
+        return None
     m = x.shape[0]
     if stage == "wo":
         if not WO_MIN <= m <= WO_MAX:
             return None
         y = _gemm(x, w, _knobs("wo", m))
     else:
-        if not (_beside and SH_MIN <= m <= SH_MAX):
+        if not (beside.get() and SH_MIN <= m <= SH_MAX):
             return None
         y = _gemm(x, w, _shared_knobs(m), "dn_", False)
-    if y is not None:
-        _hit("achain_" + stage)
     return y
 
 
 def up_relu2(up, x):
     """relu2(up(x)) for the shared expert, or None."""
     m = x.shape[0]
-    if not (_beside and getattr(up, "achain_up", False) and SH_MIN <= m <= SH_MAX):
+    if not (beside.get() and getattr(up, "achain_up", False) and SH_MIN <= m <= SH_MAX):
         return None
     y = _gemm(x, up.weight, _shared_knobs(m), "up_", True, True)
-    if y is not None:
-        _hit("achain_up")
     return y
 
 
@@ -317,7 +225,7 @@ def _inv_scales(attn, target):
 def qkv(attn, x, positions, fb):
     """BF16 Q with K/V stored in the layer's cache, or None."""
     m = x.shape[0]
-    if not (_active and "qkv" in STAGES and QKV_MIN <= m <= QKV_MAX and getattr(attn, "achain", False)):
+    if not (active.get() and "qkv" in STAGES and QKV_MIN <= m <= QKV_MAX and getattr(attn, "achain", False)):
         return None
     w = attn.wqkv.weight
     if x.dtype != torch.bfloat16 or not _plain(x):
@@ -350,7 +258,6 @@ def qkv(attn, x, positions, fb):
     if not _ready("qkv", mod.compile_qkv, cfg, 8192, fp8, cs is not None, rnd, early):
         return None
     _log(("qkv", m), "Ergo attention chain: qkv rows=%d cfg=%s", m, cfg)
-    _hit("achain_qkv")
     return mod.fused_qkv(x, w.data, attn.q_norm.weight.data, attn.k_norm.weight.data, positions, cs, loc,
                          kc, vc, x.new_empty((m, 1024)), attn.q_norm.eps, ik, iv,
                          cfg=cfg, rnd=rnd, early=early)  # fmt: skip
@@ -358,7 +265,7 @@ def qkv(attn, x, positions, fb):
 
 def swa(backend, q, k_raw, v_raw, page_table, layer, scale, out_scale):
     """[tokens, 1024] BF16 sliding-window verify attention, or None."""
-    if not (_active and "swa" in STAGES) or layer.sliding_window_size != 511 or backend.is_draft_runner:
+    if not (active.get() and "swa" in STAGES) or layer.sliding_window_size != 511 or backend.is_draft_runner:
         return None
     md = backend.forward_metadata
     lens = md.cache_seqlens_int32
@@ -387,6 +294,5 @@ def swa(backend, q, k_raw, v_raw, page_table, layer, scale, out_scale):
     if not _ready("swa", mod.compile_swa, 512, 64, ql, warps, cluster, trig):
         return None
     _log(("swa", bs), "Ergo attention chain: swa bs=%d q_len=%d", bs, ql)
-    _hit("achain_swa")
     return mod.swa(q2, kc, vc, page_table[:bs], lens, torch.empty_like(q2), float(scale),
                    warps=warps, cluster=cluster, trig=trig)  # fmt: skip

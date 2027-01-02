@@ -58,7 +58,7 @@ class PrefillPeerEmbed:
         w = embed.weight.data
         self.shard, self.hidden = w.shape
         self.vocab = int(embed.org_vocab_size)
-        other = embed.__dict__.get("forward")
+        other = embed.__dict__.get("ergo_peer")
         peers = getattr(other, "peers", None)
         table = getattr(other, "table", None)
         if (

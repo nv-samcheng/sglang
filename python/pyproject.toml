@@ -133,7 +133,7 @@ torchvision = [{ index = "pytorch-cu134", marker = "sys_platform == 'linux'" }]
 [project.optional-dependencies]
 ergo = [
   "sgl-deep-gemm==0.2.9+ergo.1",
-  "sgl-nvidia-mega==0.1.0.dev0+ergo.1",
+  "sgl-nvidia-mega==0.1.0.dev0+ergo.2",
   "python-hostlist==2.3.0",
   "mooncake-transfer-engine-cuda13==0.3.14",
 ]

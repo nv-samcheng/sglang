@@ -56,16 +56,14 @@ class PeerEmbedding:
         )
         return out.view(*ids.shape, self.hidden)
 
-    def __call__(self, ids):
-        if (
+    def covers(self, ids):
+        return (
             self.enabled
             and 0 < ids.numel() <= self.max_tokens
             and ids.is_cuda
             and ids.is_contiguous()
             and ids.dtype in (torch.int32, torch.int64)
-        ):
-            return self.lookup(ids)
-        return self.stock(ids)
+        )
 
 
 def _supported(embed, group) -> bool:
@@ -129,6 +127,6 @@ def install_peer_embedding(embed, max_tokens: int, hot_id: int = -1):
             )
             return None
         embed.weight.data = peer.table
-    embed.forward = peer
+    embed.ergo_peer = peer
     logger.info("Ergo peer embedding on for lookups of <= %d tokens", max_tokens)
     return peer

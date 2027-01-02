@@ -1736,6 +1736,10 @@ class RowParallelLinear(LinearBase):
                 # Fallback for parameters that don't accept additional args
                 param.load_row_parallel_weight(loaded_weight)
 
+    def _row_gemm(self, input_parallel, bias):
+        """Compute the local partial inside the caller's symmetric memory scope."""
+        return self.quant_method.apply(self, input_parallel, bias=bias)
+
     def forward(
         self,
         input_,
@@ -1786,9 +1790,7 @@ class RowParallelLinear(LinearBase):
         gemm_bias = None if defer_bias else bias_
         with symm_ctx:
             if output_tensor is None:
-                output_parallel = self.quant_method.apply(
-                    self, input_parallel, bias=gemm_bias
-                )
+                output_parallel = self._row_gemm(input_parallel, gemm_bias)
             else:
                 apply_into = getattr(self.quant_method, "apply_into", None)
                 if apply_into is None:

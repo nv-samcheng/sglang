@@ -1,5 +1,6 @@
 """Host-side checks for the native Ergo launch contract, runnable without a GPU."""
 
+import ast
 import os
 import re
 import sys
@@ -119,6 +120,17 @@ class TestPreset(unittest.TestCase):
             ergo._fabric(
                 "decode", {"SLURM_JOB_NODELIST": "gb[01-07]", "SLURMD_NODENAME": "gb01"}
             )
+
+    def test_native_dispatch(self):
+        methods = {
+            "apply", "forward", "_embed", "_seq_shard", "gather_outputs",
+            "post_load_weights", "precompile_kernels_after_loading",
+            "_try_bf16q_fp8kv_ctx_fa4", "_sp_peer_linear",
+        }
+        for path in (ROOT / "srt").rglob("ergo*.py"):
+            for node in ast.walk(ast.parse(path.read_text())):
+                if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
+                    self.assertNotIn(node.attr, methods, f"{path}:{node.lineno}")
 
     def test_consumers(self):
         # Exclude the preset itself and declarations. Check dynamic selectors separately.

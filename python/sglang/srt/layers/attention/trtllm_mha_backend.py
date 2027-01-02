@@ -690,6 +690,14 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             in (getattr(getattr(config, "hf_config", None), "architectures", None) or ())
             and get_platform().device_sm == 103
         )
+        # The draft has its own config/architecture but uses the same runner arguments.
+        args = getattr(model_runner, "server_args", None)
+        self._ergo_split = self._ergo_native_fmha or (
+            self.is_draft_runner
+            and getattr(args, "speculative_draft_model_revision", None)
+            == "dd6ea892381880c614a3b6167efb37ebd6dc781f"
+            and get_platform().device_sm == 103
+        )
         self._init_q_precision_policy()
         self.decode_seq_len_splits = envs.SGLANG_TRTLLM_MHA_DECODE_SEQ_LEN_SPLITS.get()
         if self.decode_seq_len_splits < 1:
@@ -850,14 +858,15 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 "InferenceX Ergo precision policy allows only a BF16 attention query."
             )
 
-    def _paged_decode(self, **kwargs):
-        if (
+    def _paged_decode(self, *, split_sm_count=None, **kwargs):
+        if split_sm_count is not None or (
             getattr(self, "_ergo_native_fmha", False)
             and kwargs.get("bf16q_fp8kv_transform_mode") == "k_only"
         ):
             from sgl_nvidia_mega.ergo.fmha import decode
 
-            return decode(**kwargs)
+            kwargs.setdefault("bf16q_fp8kv_transform_mode", None)
+            return decode(split_sm_count=split_sm_count, **kwargs)
         return flashinfer.decode.trtllm_batch_decode_with_kv_cache(**kwargs)
 
     def _bf16q_fp8kv_kwargs(self, query: torch.Tensor, kv_cache) -> dict:
@@ -1392,6 +1401,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 )
                 if sm_count is None:
                     return contextlib.nullcontext()
+                if getattr(self, "_ergo_split", False):
+                    return contextlib.nullcontext(sm_count)
                 return _trtllm_decode_sm_count(sm_count)
         if splits is None:
             splits = self._full_attn_kv_splits
@@ -1411,6 +1422,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         )
         if sm_count is None:
             return contextlib.nullcontext()
+        if getattr(self, "_ergo_split", False):
+            return contextlib.nullcontext(sm_count)
         return _trtllm_decode_sm_count(sm_count)
 
     def _fmha_v2_paged_inputs(
@@ -2780,7 +2793,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 window_left=window_left,
                 batch_size=group_query.shape[0] // q_len_per_req,  # as FlashInfer
                 kv_cache=kv_cache,
-            ):
+            ) as split_sm_count:
+                if split_sm_count is not None:
+                    kwargs["split_sm_count"] = split_sm_count
                 return self._paged_decode(
                     query=group_query,
                     kv_cache=kv_cache,
@@ -3464,8 +3479,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     kv_cache=kv_cache,
                     splits=self._encoder_verify_kv_splits,
                     min_bs=1,
-                ):
+                ) as split_sm_count:
                     o = self._paged_decode(
+                        split_sm_count=split_sm_count,
                         query=encoder_q,
                         kv_cache=kv_cache,
                         workspace_buffer=self.workspace_buffer,
@@ -3753,6 +3769,15 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                             bmm2_scale,
                             out,
                         )
+                        if o is None and getattr(self, "_ergo_fa4_wide", False):
+                            from sglang.srt.models.ergo_prefill_opt import wide_fa4
+
+                            o = wide_fa4(
+                                self, q, kv_cache, page_table, forward_batch,
+                                bmm1_scale, bmm2_scale, out,
+                            )
+                        if hasattr(self, "_ergo_fa4_served"):
+                            self._ergo_fa4_served = o is not None
                     if o is None:
                         o = _trtllm_context_attn(
                             q,

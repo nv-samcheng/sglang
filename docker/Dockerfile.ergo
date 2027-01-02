@@ -30,13 +30,13 @@ COPY --from=mega /sgl_nvidia_mega mega/sgl_nvidia_mega
 RUN python -m pip wheel --no-build-isolation --no-deps ./mega -w /wheels
 COPY python python
 COPY README.md LICENSE python/
-RUN cd rust && SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG=1.0.0.dev0+ergo.1 \
+RUN cd rust && SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG=1.0.0.dev0+ergo.2 \
     python -m pip wheel --no-build-isolation --no-deps ../python -w /wheels
 RUN uv pip install --no-deps --index-url https://docs.sglang.ai/whl/cu134/ 'sglang-kernel==0.4.12' && \
     uv pip install --no-deps --index-url https://flashinfer.ai/whl 'flashinfer-cubin==0.7.7' && \
     uv pip install --extra-index-url https://download.pytorch.org/whl/cu134 --index-strategy unsafe-best-match \
     --extra-index-url https://docs.sglang.ai/whl/cu134/ \
-    /wheels/*.whl 'sglang[ergo]==1.0.0.dev0+ergo.1' 'torch==2.15.0+cu134' && uv pip check
+    /wheels/*.whl 'sglang[ergo]==1.0.0.dev0+ergo.2' 'torch==2.15.0+cu134' && uv pip check
 COPY --from=mega /test_ergo_install.py /build/test_ergo_install.py
 RUN FLASHINFER_CUDA_ARCH_LIST=10.3a python -I /build/test_ergo_install.py
 # Independent, immutable client interpreter. The benchmark never installs the server.

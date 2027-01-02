@@ -3,9 +3,7 @@ TP8, captured decode and verify steps of up to SGLANG_OPT_ERGO_WIDE_TP_EXPERTS_M
 routed experts on a second copy of the weights (sgl_nvidia_mega.ergo.wtx). Each group keeps its own experts,
 TP8-sharded inside the group. MegaMoE keeps eager forwards and larger steps."""
 
-import functools
 import logging
-import sys
 import time
 
 import torch
@@ -256,70 +254,3 @@ def forward(ff, x, res, fb):
     return ff.wtx.forward(
         x.contiguous(), res, ff.compute_router_logits, ff.router_bias.data, ff.wtx_shared, count, MODE, CTAS, TILE,
     )  # fmt: skip
-
-
-def _beside_chain(ff, x, res, fb):
-    """`forward` in a tree that also carries the TP8 experts, whose `forward` ergo_attn_chain wrapped."""
-    ch = sys.modules.get("sglang.srt.layers.attention.ergo_attn_chain")
-    if ch is None or not getattr(ch, "_active", False) or "shared" not in getattr(ch, "STAGES", ()):
-        return forward(ff, x, res, fb)
-    ch._beside = True
-    try:
-        return forward(ff, x, res, fb)
-    finally:
-        ch._beside = False
-
-
-def _direct(ff, x, res, fb):
-    return forward(ff, x, res, fb)  # late lookup: wrappers of `forward` apply
-
-
-_call = _direct
-
-
-def attach(ns):
-    """Wrap the entry points of the sglang.srt.models.ergo namespace `ns`."""
-    lm, block, moe = ns["ErgoForCausalLM"], ns["ErgoBlock"], ns["ErgoMoEFeedForward"]
-    post, pre, fwd = lm.post_load_weights, lm.precompile_kernels_after_loading, block.forward
-
-    def shared(ff, x):
-        """This rank's shared-expert partial."""
-        h = ns["_up_relu2"](ff.shared_up_proj, x, ns["_UP_RELU2_EARLY_TRIGGER"])
-        return ff.shared_down_proj(h, skip_all_reduce=True)[0]
-
-    @functools.wraps(post)
-    def post_load_weights(self, *a, **kw):
-        build_weights([m for m in self.modules() if isinstance(m, moe)])
-        return post(self, *a, **kw)
-
-    @functools.wraps(pre)
-    def precompile_kernels_after_loading(self, *a, **kw):
-        out = pre(self, *a, **kw)
-        init(list(self.model.layers), self.model.norm, shared)
-        return out
-
-    @functools.wraps(fwd)
-    def block_forward(self, res, x, next_norm, pos, fb, sp=None, ar_comm=None, ar_two_shot=False, ar_split=None,
-                      **kw):
-        ff = self.feed_forward
-        if sp is not None or kw or getattr(ff, "wtx", None) is None or not covers(x.shape[0], fb):
-            return fwd(self, res, x, next_norm, pos, fb, sp, ar_comm, ar_two_shot, ar_split, **kw)
-        bd = (self.post_attention_norm, self.post_attention_residual, self.ffn_norm)
-        if ar_comm is not None:
-            partial = self.attention(x, pos, fb, skip_all_reduce=True)
-            res, ffn_in = ns["_ar_norm_boundary"](ar_comm, partial, res, *bd, ar_two_shot)
-        else:
-            res, ffn_in = ns["_blend"](self.attention(x, pos, fb, sp), res, *bd)
-        return _call(ff, ffn_in, res, fb)
-
-    global _call
-    if "_tpx" not in ns:
-        # ergo_attn_chain wraps `_tpx.forward` to run its shared-expert stage beside the routed experts.
-        ns["_tpx"] = sys.modules[__name__]
-        _call = _direct
-    else:
-        _call = _beside_chain
-
-    lm.post_load_weights = post_load_weights
-    lm.precompile_kernels_after_loading = precompile_kernels_after_loading
-    block.forward = block_forward

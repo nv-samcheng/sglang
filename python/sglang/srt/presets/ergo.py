@@ -131,7 +131,7 @@ def select(argv, gpu_probe=_gb300):
 
 def check_install():
     for dist, package, expected in (
-        ("sgl-nvidia-mega", "sgl_nvidia_mega", "0.1.0.dev0+ergo.1"),
+        ("sgl-nvidia-mega", "sgl_nvidia_mega", "0.1.0.dev0+ergo.2"),
         ("sgl-deep-gemm", "deep_gemm", "0.2.9+ergo.1"),
         ("flashinfer-python", "flashinfer", "0.7.7"),
     ):
@@ -145,7 +145,7 @@ def check_install():
             or not source.samefile(spec.origin)
         ):
             raise RuntimeError(
-                f"Requires unshadowed {dist}=={expected} in the server image"
+                f"Requires unshadowed {dist}=={expected} in the server environment"
             )
 
 

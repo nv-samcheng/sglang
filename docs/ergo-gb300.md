@@ -1,13 +1,20 @@
 # Amazon Ergo on GB300
 
 Use the three sibling checkouts specified in the matching InferenceX release.
+For a source installation follow the [receiver guide](https://github.com/nv-samcheng/InferenceX/blob/agentx/ergo-fp4-gb300-source-handoff-0102/inferencex-e2e/docs/ergo-gb300.md).
+The SGLang wheel version is `1.0.0.dev0+ergo.2`. The matching mega package
+`0.1.0.dev0+ergo.2` takes the KV split budget as a per-call argument. The
+target keeps K-only FP8 attention and the draft uses the upstream BF16
+kernel. Neither path changes the installed FlashInfer functions. The
+optional serving build below does not provision native evaluation tools.
+
 The kernel checkout for this image is nv-samcheng/sgl-nvidia-mega at
-`52cbf7e9a9247c3466576ef78ed48f4daa56aaec`. Run this from the parent directory
+`649d6a7dc30f1a6ecdb099b2e80e86ba31065710`. Run this from the parent directory
 on a native Arm64 builder with BuildKit and access to the public package indexes,
 GitHub and the NVIDIA CUDA image.
 
 ```sh
-docker buildx build --platform linux/arm64 --build-context mega=./sgl-nvidia-mega --build-context inferencex=./InferenceX -f sglang/docker/Dockerfile.ergo -t ergo-sglang:gb300-ttft16-v1 --load ./sglang
+docker buildx build --platform linux/arm64 --build-context mega=./sgl-nvidia-mega --build-context inferencex=./InferenceX -f sglang/docker/Dockerfile.ergo -t ergo-sglang:gb300-ttft16-v2 --load ./sglang
 ```
 
 The image builds the router and Python extensions from this checkout, both

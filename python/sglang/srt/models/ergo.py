@@ -39,11 +39,13 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 from sglang.srt.environ import envs
 from sglang.srt.layers import linear as _lin
 from sglang.srt.layers import vocab_parallel_embedding as _vpe
+from sglang.srt.layers.attention import ergo_attn_chain as _achain
 from sglang.srt.layers.communication import ergo_seq_parallel as _sp
 from sglang.srt.layers.communication import ergo_sp_verify as _spv
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe import ergo_tp_experts as _tpx
+from sglang.srt.layers.moe import ergo_wide_tp_experts as _wtx
 from sglang.srt.layers.moe.ergo_mega_moe import (
     ErgoMegaMoeSideRoute,
     check_ergo_mega_moe_parallelism,
@@ -402,6 +404,17 @@ def _ar_norm_row_bytes(layers, hidden_size: int) -> int:
     return 2 * hidden_size
 
 
+class _ErgoRowLinear(_lin.RowParallelLinear):
+    chain_stage = None
+
+    def _row_gemm(self, input_parallel, bias):
+        if self.chain_stage is not None and bias is None:
+            out = _achain.linear(self.chain_stage, input_parallel, self.weight)
+            if out is not None:
+                return out
+        return super()._row_gemm(input_parallel, bias)
+
+
 class ErgoModel(nn.Module):
     def __init__(self, c: ErgoConfig, qcfg=None, prefix: str = "") -> None:
         super().__init__()
@@ -472,6 +485,15 @@ class ErgoModel(nn.Module):
 
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
+        if not _achain.ENABLED:
+            return self._forward_rows(input_ids, positions, forward_batch, input_embeds)
+        token = _achain.active.set(forward_batch.forward_mode.is_target_verify())
+        try:
+            return self._forward_rows(input_ids, positions, forward_batch, input_embeds)
+        finally:
+            _achain.active.reset(token)
+
+    def _forward_rows(self, input_ids, positions, forward_batch, input_embeds):
         n = input_ids.shape[0] if input_embeds is None else input_embeds.shape[0]
         if input_embeds is None and _spv.requested():
             # SGLANG_OPT_ERGO_SP_VERIFY_MIN_TOKENS: row-sharded decode / target verify.
@@ -537,7 +559,12 @@ class ErgoModel(nn.Module):
             return hidden, _DeferredAux(aux, self.compute_dtype)
         if sp is not None:
             # Every token's outputs: the LM head and the draft read all of them.
-            hidden, packed = sp.gather_outputs(hidden, aux)
+            if getattr(self, "_prefill_opt", None) is not None:
+                from sglang.srt.models.ergo_prefill_opt import gather_outputs
+
+                hidden, packed = gather_outputs(self, forward_batch, sp, hidden, aux)
+            else:
+                hidden, packed = sp.gather_outputs(hidden, aux)
             if packed is not None and is_in_breakable_cuda_graph():
                 # One output buffer serves every captured bucket, so keep the
                 # replicated path's per-layer list.
@@ -583,11 +610,23 @@ class ErgoModel(nn.Module):
         """This pass's rows under a sequence-parallel extend, else None."""
         if not self.seq_parallel:
             return None
-        return _sp.prefill_seq_shard(forward_batch, num_tokens, self.config.hidden_size)
+        sp = _sp.prefill_seq_shard(forward_batch, num_tokens, self.config.hidden_size)
+        st = getattr(self, "_prefill_opt", None)
+        if sp is not None and st is not None and st.last_ok:
+            from sglang.srt.models.ergo_prefill_opt import plan
+
+            sp.ergo_tail = plan(self, forward_batch, sp)
+        return sp
 
     def _embed(self, input_ids, input_embeds, sp) -> torch.Tensor:
         """The fp32 residual stream's first rows: this rank's rows under `sp`,
         else every token."""
+        if sp is not None and getattr(self, "_prefill_opt", None) is not None:
+            from sglang.srt.models.ergo_prefill_opt import embed
+
+            rows = embed(self, input_ids, input_embeds, sp)
+            if rows is not None:
+                return rows
         x = self.tok_embeddings(input_ids) if input_embeds is None else input_embeds
         return x.float() if sp is None else sp.shard(x.float())
 
@@ -669,6 +708,10 @@ class ErgoForCausalLM(nn.Module):
         _precompile_dense_gemm_kernels(self)
         if _tpx.ENABLED:
             _tpx.init(list(m.layers), m.norm, _tpx_shared)
+        if _wtx.ENABLED:
+            _wtx.init(list(m.layers), m.norm, _tpx_shared)
+        if _achain.ENABLED:
+            _achain.install(m.layers)
 
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
@@ -750,6 +793,8 @@ class ErgoForCausalLM(nn.Module):
         self.post_load_weights()
 
     def post_load_weights(self) -> None:
+        if _wtx.ENABLED:
+            _wtx.build_weights([m for m in self.modules() if isinstance(m, ErgoMoEFeedForward)])
         pe_layers = []
         for module in self.modules():
             if isinstance(module, ErgoResidual):
@@ -790,6 +835,9 @@ class ErgoForCausalLM(nn.Module):
 
 
 class ErgoBlock(nn.Module):
+    ergo_prefill_norms = False
+    ergo_prefill_last = False
+
     def __init__(self, c: ErgoConfig, lid: int, qcfg, prefix: str) -> None:
         super().__init__()
         h, eps = c.hidden_size, c.rms_norm_eps
@@ -824,13 +872,31 @@ class ErgoBlock(nn.Module):
         `ar_split` (SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE; never with `sp`), a
         MegaMoE layer's shared all-reduce is split around MegaMoE and fused with
         the MoE boundary norms."""
+        if sp is not None:
+            tail = getattr(sp, "ergo_tail", None)
+            if self.ergo_prefill_last and tail is not None:
+                tail.pending = (self, res, x, next_norm, pos, fb)
+                return res, x
+            if self.ergo_prefill_norms:
+                from sglang.srt.models import ergo_prefill_opt
+
+                if ergo_prefill_opt.ON["norm"]:
+                    return ergo_prefill_opt.block(self, res, x, next_norm, pos, fb, sp)
         an, ar = self.post_attention_norm, self.post_attention_residual
         fn, fr = self.post_ffn_norm, self.post_ffn_residual
         moe = isinstance(self.feed_forward, ErgoMoEFeedForward)
+        wide = (
+            _wtx.ENABLED
+            and sp is None
+            and getattr(self.feed_forward, "wtx", None) is not None
+            and _wtx.covers(x.shape[0], fb)
+        )
         if ar_comm is not None:
             partial = self.attention(x, pos, fb, skip_all_reduce=True)
             bd = (an, ar, self.ffn_norm)
             res, ffn_in = _ar_norm_boundary(ar_comm, partial, res, *bd, ar_two_shot)
+            if wide:
+                return _wtx.forward(self.feed_forward, ffn_in, res, fb)
             if moe and _tpx.ENABLED and _tpx.covers(ffn_in, fb):
                 return _tpx.forward(self.feed_forward, ffn_in, res)
             parts = self.feed_forward.forward_partials(ffn_in, fb) if moe else None
@@ -839,6 +905,8 @@ class ErgoBlock(nn.Module):
         else:
             attn = self.attention(x, pos, fb, sp)
             res, ffn_in = _blend(attn, res, an, ar, self.ffn_norm)
+        if wide:
+            return _wtx.forward(self.feed_forward, ffn_in, res, fb)
         if sp is None and moe and _tpx.ENABLED and _tpx.covers(ffn_in, fb):
             return _tpx.forward(self.feed_forward, ffn_in, res)
         if ar_split is not None and moe:
@@ -960,8 +1028,13 @@ _VERIFY_QK_ROPE_KV_MIN_ROWS = max(
 _VERIFY_QK_ROPE_KV_ROWS = max(1, envs.SGLANG_OPT_ERGO_VERIFY_QK_ROPE_KV_ROWS.get())
 
 
-def _sp_peer_linear(x, weight):
+def _sp_peer_linear(x, weight, exchange):
     """FP32 accumulation and output. Round once at the BF16 boundary."""
+    direct = getattr(exchange, "direct", None)
+    if direct is not None:
+        out = direct(x, weight)
+        if out is not None:
+            return out
     return torch.mm(x, weight.t(), out_dtype=torch.float32).to(torch.bfloat16)
 
 
@@ -975,7 +1048,7 @@ class ErgoAttention(nn.Module):
         wp, op = add_prefix("wqkv", prefix), add_prefix("wo", prefix)
         self.wqkv = _lin.QKVParallelLinear(h, hd, nh, nkv, prefix=wp, **kw)
         wo_kw = {"prefix": op, "use_dp_attention_reduce": True, **kw}
-        self.wo = _lin.RowParallelLinear(nh * hd, h, **wo_kw)
+        self.wo = _ErgoRowLinear(nh * hd, h, **wo_kw)
         self.q_norm, self.k_norm = ErgoRMSNorm(hd, eps), ErgoRMSNorm(hd, eps)
         r_kw = {"rotary_dim": hd, "max_position": c.max_position_embeddings}
         r_kw |= {"base": c.rope_theta, "is_neox_style": False}
@@ -1036,6 +1109,11 @@ class ErgoAttention(nn.Module):
         # Idle DP ranks run empty batches, which RoPE cannot reshape.
         if hidden_states.shape[0] == 0:
             return hidden_states
+        if _achain.ENABLED and sp is None and _FUSE_QK_NORM_ROPE_KV:
+            q = _achain.qkv(self, hidden_states, positions, forward_batch)
+            if q is not None:
+                out = self.attn(q, None, None, forward_batch, save_kv_cache=False)
+                return self.wo(out, skip_all_reduce=skip_all_reduce)[0]
         if sp is None and _QKV_GEMM_EPILOGUE and _FUSE_QK_NORM_ROPE_KV:
             q = self._qkv_norm_rope_store_kv(hidden_states, positions, forward_batch)
             if q is not None:
@@ -1088,7 +1166,7 @@ class ErgoAttention(nn.Module):
         group straight into its destination rank's contiguous QKV tensor."""
         if sp is not None:
             if self._use_sp_peer(sp, hidden_states):
-                full = _sp_peer_linear(hidden_states, self.wqkv_full)
+                full = _sp_peer_linear(hidden_states, self.wqkv_full, self.sp_peer)
                 qkv = self.sp_peer.qkv(full, sp.num_tokens)
                 if not self.sp_peer.logged_qkv:
                     self.sp_peer.logged_qkv = True
@@ -1112,7 +1190,7 @@ class ErgoAttention(nn.Module):
         if sp is not None:
             if self._use_sp_peer(sp, attn_out):
                 x = self.sp_peer.wo(attn_out.contiguous(), sp.num_tokens)
-                result = _sp_peer_linear(x, self.wo_full)
+                result = _sp_peer_linear(x, self.wo_full, self.sp_peer)
                 if not self.sp_peer.logged_wo:
                     self.sp_peer.logged_wo = True
                     logger.info(
@@ -1515,7 +1593,7 @@ class ErgoMoEFeedForward(nn.Module):
             h, si, prefix=pf("shared_up_proj"), **s_kw
         )
         d_kw = {"prefix": pf("shared_down_proj"), "use_dp_attention_reduce": sh_tp}
-        self.shared_down_proj = _lin.RowParallelLinear(si, h, **d_kw, **s_kw)
+        self.shared_down_proj = _ErgoRowLinear(si, h, **d_kw, **s_kw)
         self.shared_expert_output_norm = ErgoNormScale((h,))
         # SGLANG_ERGO_SP_REPLICATED_SHARED: full copies of the TP-sharded shared
         # expert for sequence-parallel extends, allocated here so the KV cache is
@@ -2174,12 +2252,6 @@ def _rms_norm_rows_(rows: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Te
     return rows if rows.shape[0] == 0 else fused_rmsnorm(rows, w, eps, inplace=True)
 
 
-from sglang.srt.layers.moe import ergo_wide_tp_experts as _wtx  # noqa: E402
-
-if _wtx.ENABLED:  # SGLANG_OPT_ERGO_WIDE_TP_EXPERTS: wrap weight loading and the MoE half of each block.
-    _wtx.attach(globals())
-
-
 def _checkpoint_weight_names(model: nn.Module) -> set[str]:
     sfx = _SHARED_EXPERT_WEIGHT_SUFFIXES
     names = {
@@ -2824,10 +2896,17 @@ def _up_relu2(
 
 def _tpx_shared(ff, x):
     """This rank's shared-expert partial."""
-    sh, _ = ff.shared_down_proj(
-        _up_relu2(ff.shared_up_proj, x, _UP_RELU2_EARLY_TRIGGER), skip_all_reduce=True
-    )
-    return sh
+    enabled = "shared" in _achain.STAGES and _achain.active.get()
+    if enabled:
+        token = _achain.beside.set(True)
+    try:
+        act = _achain.up_relu2(ff.shared_up_proj, x) if enabled else None
+        if act is None:
+            act = _up_relu2(ff.shared_up_proj, x, _UP_RELU2_EARLY_TRIGGER)
+        return ff.shared_down_proj(act, skip_all_reduce=True)[0]
+    finally:
+        if enabled:
+            _achain.beside.reset(token)
 
 
 def _up_relu2_shapes(model: nn.Module) -> tuple[set, set]:
@@ -2959,11 +3038,5 @@ def _precompile_dense_gemm_kernels(model: ErgoForCausalLM) -> None:
                 "GEMM path is off (--bf16-gemm-backend is not cutedsl): no effect"
             )
 
-
-from sglang.srt.layers.attention import ergo_attn_chain as _achain  # noqa: E402
-
-if _achain.ENABLED:
-    # SGLANG_OPT_ERGO_ATTN_CHAIN: wrap the verify attention path of this module.
-    _achain.attach(globals())
 
 EntryClass = ErgoForCausalLM
