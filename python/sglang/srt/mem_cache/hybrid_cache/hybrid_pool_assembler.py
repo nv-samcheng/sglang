@@ -2127,6 +2127,7 @@ def build_full_draft_pools(
     *,
     draft_kv_pool: Any,
     tree_cache: Any,
+    window_pages: int = 0,
 ) -> tuple[list[SidecarPoolSpec], list[PoolEntry]]:
     """Build draft KV and its sidecars, whose indices follow target full KV."""
     from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
@@ -2156,6 +2157,47 @@ def build_full_draft_pools(
             f"{type(draft_kv_pool).__name__} draft does not describe its KV sub-pool"
         )
     buffer_info = config.pool_infos[PoolName.KV].buffer_info
+
+    if window_pages > 0:
+        # Window-scoped draft KV: a smaller host pool with its own indices,
+        # which kv_retention assigns and attaches to each transfer.
+        from sglang.srt.mem_cache.kv_retention import check_draft_pool
+
+        check_draft_pool(pool)
+        if config.sidecars or get_parallel().dcp_enabled:
+            raise ValueError(
+                "SGLANG_OPT_HICACHE_DRAFT_WINDOW_RATIO needs a plain MHA draft pool."
+            )
+        retention = tree_cache.kv_retention
+        capacity = retention.draft_capacity(host_pool_group.logical_size, window_pages)
+        draft_host_pool = _build_mha_mla_host_pool(
+            pool=pool,
+            buffer_info=buffer_info,
+            host_to_device_ratio=capacity / pool.size,
+            page_size=controller.page_size,
+            layout=get_memory().hicache_mem_layout,
+            allocator_type=_get_allocator_type(),
+            pool_label="draft",
+            host_token_capacity=capacity,
+        )
+        controller.register_host_pool_entry(
+            build_pool_entry(
+                name=PoolName.DRAFT,
+                host_pool=draft_host_pool,
+                device_pool=pool,
+                layer_mapping=draft_layer_mapping,
+                transfer_layer_id_max=draft_host_pool.layer_num,
+            )
+        )
+        retention.attach_draft(
+            pool,
+            PoolName.DRAFT,
+            pool.size,
+            host_pool_group.logical_size,
+            draft_host_pool.logical_size,
+            window_pages,
+        )
+        return [], []
 
     if (
         isinstance(pool, MLATokenToKVPool)
@@ -2333,6 +2375,7 @@ def build_hicache_draft_sidecars(
     *,
     draft_device_pools: tuple[Any, ...],
     tree_cache: Any,
+    window_pages: int = 0,
 ) -> tuple[list[SidecarPoolSpec], list[PoolEntry]]:
     """Compose the full and SWA draft-sidecar paths."""
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
@@ -2341,6 +2384,21 @@ def build_hicache_draft_sidecars(
     assert len(draft_device_pools) == 1
     draft_kv_pool = draft_device_pools[0]
     router = draft_kv_pool.layer_router
+    if window_pages > 0:
+        if (
+            isinstance(draft_kv_pool, DeepSeekV4TokenToKVPool)
+            or draft_kv_pool.follows_target_swa_ids
+            or router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is not None
+        ):
+            raise ValueError(
+                "SGLANG_OPT_HICACHE_DRAFT_WINDOW_RATIO needs a draft pool on the "
+                "target's FULL indices."
+            )
+        return build_full_draft_pools(
+            draft_kv_pool=draft_kv_pool,
+            tree_cache=tree_cache,
+            window_pages=window_pages,
+        )
     if (
         isinstance(draft_kv_pool, DeepSeekV4TokenToKVPool)
         or draft_kv_pool.follows_target_swa_ids
@@ -2635,6 +2693,13 @@ class _SwaStrategy(StackStrategy):
         return kvcache.layer_router.sub_pool(
             IdSpaceKind.SLIDING_WINDOW
         ) is not None and components == {ComponentType.FULL, ComponentType.SWA}
+
+    def build_direct_linker_pool_group(self, *, kvcache, params, page_size):
+        from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
+            _build_swa_device_pool_group,
+        )
+
+        return _build_swa_device_pool_group(kvcache, params, page_size)
 
     def build(
         self,

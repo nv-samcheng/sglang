@@ -7,8 +7,11 @@ import logging
 import re
 from typing import Iterable
 
+import msgspec
 import torch
 import torch.nn.functional as F
+from torch import nn
+
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.activation.activation import relu2
 from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
@@ -37,8 +40,12 @@ from sglang.srt.environ import envs
 from sglang.srt.layers import linear as _lin
 from sglang.srt.layers import vocab_parallel_embedding as _vpe
 from sglang.srt.layers.communication import ergo_seq_parallel as _sp
+from sglang.srt.layers.communication import ergo_sp_exact as _spx
+from sglang.srt.layers.communication import ergo_sp_owner as _spo
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.moe import ergo_exact_split_experts as _xsx
+from sglang.srt.layers.moe import ergo_exact_split_experts8 as _xsx8
 from sglang.srt.layers.moe.ergo_mega_moe import (
     ErgoMegaMoeSideRoute,
     check_ergo_mega_moe_parallelism,
@@ -73,14 +80,20 @@ from sglang.srt.layers.quantization.unquant import (
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
 )
-from sglang.srt.runtime_context import get_parallel
-from torch import nn
+from sglang.srt.models import ergo_prefill_opt as _prefill
+from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
+
+if envs.SGLANG_OPT_ERGO_XSP_MIN_TOKENS.get() > 0:
+    from sglang.srt.layers.communication import ergo_xsp as _xsp
+else:
+    _xsp = None
 
 logger = logging.getLogger(__name__)
 
@@ -96,8 +109,22 @@ if envs.SGLANG_OPT_ERGO_ROUTER_GEMV.get() and not _ROUTER_GEMV:
     )
 _ROUTER_GEMV_SLICES_PER_CTA = envs.SGLANG_OPT_ERGO_ROUTER_GEMV_FLAT_SLICES_PER_CTA.get()
 _ROUTER_GEMV_STAGE_W = envs.SGLANG_OPT_ERGO_ROUTER_GEMV_FLAT_STAGE_W.get()
+_ROUTER_GEMV_TOKEN_MAJOR = (
+    envs.SGLANG_OPT_ERGO_ROUTER_GEMV_TOKEN_MAJOR.get()
+    and _ROUTER_GEMV_STAGE_W
+    and _ROUTER_GEMV_SLICES_PER_CTA == 2
+)
+# SGLANG_OPT_ERGO_SIDE_GLUE: the aux hidden casts beside the LM head.
+_SIDE_GLUE = envs.SGLANG_OPT_ERGO_SIDE_GLUE.get()
+_AUX_STREAMS: dict = {}
+# Row count -> whether every layer of an eager forward wrote a fresh residual.
+_AUX_FRESH: dict = {}
 # SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM: the persistent experts layers' router beside the shared expert.
 _ROUTER_SIDE_STREAM = envs.SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM.get()
+# Debug: on each layer's first sequence-parallel extend, also run the TP-sharded
+# shared expert and log its difference from the full-copy result.
+_SP_REPLICATED_SHARED_CHECK = envs.SGLANG_ERGO_SP_REPLICATED_SHARED_CHECK.get()
+_SP_ATTN_PEER_MIN_TOKENS = envs.SGLANG_ERGO_SP_ATTN_PEER_MIN_TOKENS.get()
 # SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM_EP (+ _TOPK): all-reduce EP router beside the shared expert.
 _ROUTER_SIDE_STREAM_EP = envs.SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM_EP.get()
 _ROUTER_SIDE_STREAM_EP_TOPK = (
@@ -115,6 +142,22 @@ _FUSED_MOE_FINALIZE_COL_SPLITS = (
     if _FUSED_MOE_FINALIZE
     else 0
 )
+_VECTOR_NORMS = envs.SGLANG_OPT_ERGO_VERIFY_VECTOR_NORMS.get()
+if _VECTOR_NORMS not in (0, 1, 2, 3):
+    raise ValueError("Invalid SGLANG_OPT_ERGO_VERIFY_VECTOR_NORMS mask")
+
+
+def _vector_norms(fb, sp):
+    if (
+        _VECTOR_NORMS
+        and sp is None
+        and fb.forward_mode.is_target_verify()
+        and get_parallel().tp_size == 8
+    ):
+        return _VECTOR_NORMS
+    return 0
+
+
 # The MoE output norm and the post-FFN norm-blend-norm in one launch on each
 # rank's rows of a sequence-parallel extend (bit-identical).
 _PREFILL_FUSE_FFN_OUT_NORMS = envs.SGLANG_OPT_ERGO_PREFILL_FUSE_FFN_OUT_NORMS.get()
@@ -142,6 +185,21 @@ _PE_PUSH_BOUNDARY = envs.SGLANG_OPT_ERGO_PE_PUSH_BOUNDARY.get()
 # With it: the routed partial's weighted sum in the push MoE boundary's prologue
 # (SGLANG_OPT_ERGO_PE_RAW_TAIL).
 _PE_RAW_TAIL = _PE_PUSH_BOUNDARY and envs.SGLANG_OPT_ERGO_PE_RAW_TAIL.get()
+# SGLANG_OPT_ERGO_PE8_FRONT: routing and X quantization of the eight-row producer
+# on the router's side stream.
+_PE8_FRONT = None
+if _PE_RAW_TAIL and envs.SGLANG_OPT_ERGO_PE8_FRONT.get():
+    from sglang.srt.layers.moe import ergo_pe8_front as _PE8_FRONT
+# SGLANG_OPT_ERGO_PE8_EARLY_SHARED / _AR_NORM_SMALL_ATTN.
+_EARLY = None
+if (
+    envs.SGLANG_OPT_ERGO_PE8_EARLY_SHARED.get()
+    or envs.SGLANG_OPT_ERGO_AR_NORM_SMALL_ATTN.get()
+):
+    from sglang.srt.layers.moe import ergo_pe8_early as _EARLY
+# MegaMoE owns prefill and larger batches. The SM103 short-row path has
+# two packed windows, MegaMoE scale rules, and FP32 routed partials.
+_PE8_MEGA = envs.SGLANG_OPT_ERGO_PE8_MEGA.get()
 # MegaMoE layers: the shared expert's all-reduce split around MegaMoE, a push-only
 # kernel beside it and the reduce + MoE boundary norms after it, in decode and target
 # verify of at most _SHARED_AR_SPLIT_MAX_ROWS rows
@@ -154,6 +212,21 @@ _SHARED_AR_SPLIT_PUSH_CTAS = 2
 _SHARED_AR_SPLIT_PUSH_THREADS = 1024
 _SHARED_AR_SPLIT_PUSH_DELAY_US = 20
 _SHARED_AR_SPLIT_STREAMS: dict = {}
+# SGLANG_OPT_ERGO_DP_FAST_PATHS: under attention DP the fused boundaries run inside
+# each attention-TP group.
+_DP_FAST_PATHS = envs.SGLANG_OPT_ERGO_DP_FAST_PATHS.get()
+if _DP_FAST_PATHS and "_vector_norms" in globals():
+    # SGLANG_OPT_ERGO_VERIFY_VECTOR_NORMS under attention DP: the same norms inside each TP8 group.
+
+    def _vector_norms(fb, sp):  # noqa: F811
+        if (
+            _VECTOR_NORMS  # noqa: F821
+            and sp is None
+            and fb.forward_mode.is_target_verify()
+            and get_parallel().attn_tp_size == 8
+        ):
+            return _VECTOR_NORMS  # noqa: F821
+        return 0
 
 
 def _ar_norm_cluster(hidden_size: int) -> int:
@@ -164,19 +237,28 @@ def _ar_norm_cluster(hidden_size: int) -> int:
     return get_cluster_size(hidden_size)
 
 
+def _ar_norm_group():
+    """``(size, group)`` the fused boundaries reduce over: the TP group, or under
+    attention DP with SGLANG_OPT_ERGO_DP_FAST_PATHS the attention-TP group, over
+    which wo and the shared expert reduce. ``(0, None)`` where they cannot run."""
+    p = get_parallel()
+    if is_dp_attention_enabled():
+        if not _DP_FAST_PATHS or p.attn_cp_size != 1:
+            return 0, None
+        return p.attn_tp_size, p.attn_tp_group
+    if p.attn_tp_size != p.tp_size:
+        return 0, None
+    return p.tp_size, p.tp_group
+
+
 def _request_ar_norm_workspace(hidden_size: int):
     """The fused TP boundaries' lease on the TP group's symmetric workspace (the
     custom all-reduce's push slot), or None when they cannot run. Also the
     split-phase shared all-reduce's (SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE)."""
     if not (_AR_NORM_FUSION or _SHARED_AR_SPLIT) or not torch.cuda.is_available():
         return None
-    p = get_parallel()
-    if (
-        p.tp_size not in (2, 4, 8)
-        or is_dp_attention_enabled()
-        or p.attn_tp_size != p.tp_size
-        or not current_arch().is_sm_at_least(9)
-    ):
+    size, group = _ar_norm_group()
+    if size not in (2, 4, 8) or not current_arch().is_sm_at_least(9):
         return None
     try:
         cluster = _ar_norm_cluster(hidden_size)
@@ -189,7 +271,7 @@ def _request_ar_norm_workspace(hidden_size: int):
     req = sw.WorkspaceRequest(
         owner="ergo_all_reduce_norm", push_slot_bytes=sw.V2_PUSH_SLOT
     )
-    lease = sw.request_group_workspace(p.tp_group, req)
+    lease = sw.request_group_workspace(group, req)
     if lease is None:
         logger.warning(
             "SGLANG_OPT_ERGO_AR_NORM_FUSION: the TP group cannot host a symmetric "
@@ -302,6 +384,36 @@ def _log_shared_split(lease, hidden_size: int) -> bool:
     return True
 
 
+def _ar_norm_row_bytes(layers, hidden_size: int) -> int:
+    """Largest push row across the target's fused all-reduce boundaries."""
+    # All-reduce EP can pack shared and routed partials in a single 2H row.
+    # Under MegaMoE, forward_partials returns None on every MoE layer. The WO
+    # boundary and the separate split shared push each use just one H row.
+    packed = 4 * hidden_size
+    if not (
+        _AR_NORM_FUSION
+        and envs.SGLANG_OPT_ERGO_AR_NORM_MEGA_ROWS.get()
+        and hidden_size == 8192
+        and _ar_norm_group()[0] in (6, 8)
+        and get_moe_a2a_backend().is_megamoe()
+    ):
+        return packed
+    moe = [
+        layer.feed_forward
+        for layer in layers
+        if isinstance(layer.feed_forward, ErgoMoEFeedForward)
+    ]
+    if not moe or any(ff.allreduce_ep or not ff.use_mega_moe for ff in moe):
+        return packed
+    logger.info(
+        "SGLANG_OPT_ERGO_AR_NORM_MEGA_ROWS enabled for %d MegaMoE layers, "
+        "%d bytes per attention row",
+        len(moe),
+        2 * hidden_size,
+    )
+    return 2 * hidden_size
+
+
 class ErgoModel(nn.Module):
     def __init__(self, c: ErgoConfig, qcfg=None, prefix: str = "") -> None:
         super().__init__()
@@ -322,14 +434,62 @@ class ErgoModel(nn.Module):
         if self.seq_parallel:
             # A collective: every rank makes the multimem buffers here, before
             # the KV cache is sized and CUDA graphs are captured.
-            _sp.get_multimem_plane(c.hidden_size)
+            plane = _sp.get_multimem_plane(c.hidden_size)
+            prefill_graphs = get_exec().graph.cuda_graph_config.prefill
+            if prefill_graphs.backend == Backend.BREAKABLE:
+                _sp.check_prefill_graph_buckets(prefill_graphs.bs)
+            if (
+                _SP_ATTN_PEER_MIN_TOKENS > 0
+                and plane is not None
+                and plane.world_size == 8
+                and plane.max_rows >= _SP_ATTN_PEER_MIN_TOKENS
+                and c.hidden_size == 8192
+                and c.num_attention_heads == 64
+                and c.num_key_value_heads == 8
+                and c.head_dim == 128
+                and self.compute_dtype == torch.bfloat16
+            ):
+                if (
+                    envs.SGLANG_OPT_ERGO_SP_PREFILL_GRAPH.get()
+                    and prefill_graphs.backend == Backend.BREAKABLE
+                    and prefill_graphs.bs
+                    and _sp.min_tokens()
+                    < _SP_ATTN_PEER_MIN_TOKENS
+                    <= max(prefill_graphs.bs)
+                    and _SP_ATTN_PEER_MIN_TOKENS - 1 not in prefill_graphs.bs
+                ):
+                    raise ValueError(
+                        "Ergo SP attention peer exchange needs a prefill graph "
+                        f"bucket at {_SP_ATTN_PEER_MIN_TOKENS - 1} to preserve "
+                        "the live-token threshold across replay."
+                    )
+                from sglang.srt.layers.communication.ergo_sp_exchange import (
+                    ErgoSPExchange,
+                )
+
+                group = get_parallel().attn_tp_group
+                exchange = ErgoSPExchange(group.cpu_group, group.device, plane.max_rows)
+                for layer in self.layers:
+                    layer.attention.enable_sp_peer(exchange)
+                if group.rank_in_group == 0:
+                    logger.info(
+                        "Ergo TP8 prefill attention peer exchange enabled, min tokens=%d max padded tokens=%d",
+                        _SP_ATTN_PEER_MIN_TOKENS,
+                        plane.max_rows,
+                    )
         # Set after loading (SGLANG_OPT_ERGO_AR_NORM_FUSION / _SHARED_AR_SPLIT_PHASE).
+        self.direct_wo = None
         self.ar_norm_lease = None
+        self.ar_norm_row_bytes = _ar_norm_row_bytes(self.layers, c.hidden_size)
         self.shared_split_ok = False
 
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
         n = input_ids.shape[0] if input_embeds is None else input_embeds.shape[0]
+        if _xsp is not None and input_embeds is None:
+            cfg = _xsp.config(self, forward_batch, n)
+            if cfg is not None:
+                return _xsp.forward(self, input_ids, positions, forward_batch, cfg)
         sp = self._seq_shard(forward_batch, n)
         res = self._embed(input_ids, input_embeds, sp)
         hidden = self.layers[0].attention_norm(res).to(self.compute_dtype)
@@ -338,21 +498,69 @@ class ErgoModel(nn.Module):
         # boundary's algorithm, once per forward (not in sequence-parallel extends)
         ar_comm = self._ar_norm_comm(forward_batch, n) if sp is None else None
         ar = {"ar_comm": ar_comm, "ar_two_shot": 0 < _AR_NORM_TWO_SHOT_ATTN <= n}
+        if self.direct_wo is not None:
+            ar["direct_wo"] = self.direct_wo.prepare(
+                forward_batch, ar_comm, ar["ar_two_shot"], n
+            )
         # SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE: the split shared all-reduce's
         # communicator, once per forward
         ar["ar_split"] = (
             self._shared_split_comm(forward_batch, n) if sp is None else None
         )
         aux = []
+        # Where every boundary writes a fresh residual, the casts can wait until
+        # after the layers and leave each boundary -> QKV PDL edge intact. The
+        # first eager forward of a row count checks that no residual is reused.
+        glue = (
+            _SIDE_GLUE
+            and ar["ar_comm"] is not None
+            and forward_batch.forward_mode.is_target_verify()
+            and forward_batch.capture_hidden_mode is not None
+            and forward_batch.capture_hidden_mode.is_full()
+            and len(self.aux_capture_layer_ids) > 1
+            and hidden.is_cuda
+        )
+        fresh = _AUX_FRESH.get(n) if glue else False
+        defer = fresh is True
+        seen = None
+        if fresh is None and not torch.cuda.is_current_stream_capturing():
+            seen = {res.data_ptr(): res}
+        held = set()
         for lid, layer in enumerate(self.layers):
             res, hidden = layer(
                 res, hidden, next_norms[lid], positions, forward_batch, sp, **ar
             )
+            if seen is not None:
+                ptr = res.data_ptr()
+                if ptr in seen:
+                    _AUX_FRESH[n] = False
+                    seen = None
+                else:
+                    seen[ptr] = res
+            if defer:
+                ptr = res.data_ptr()
+                if ptr in held:
+                    raise RuntimeError(
+                        "SGLANG_OPT_ERGO_SIDE_GLUE: a layer overwrote a held residual"
+                    )
             if lid in self.aux_capture_layer_ids:
-                aux.append(res.to(self.compute_dtype))
+                aux.append(res if defer else res.to(self.compute_dtype))
+                if defer:
+                    held.add(ptr)
+        if seen is not None:
+            _AUX_FRESH[n] = True
+        if defer and aux:
+            return hidden, _DeferredAux(aux, self.compute_dtype)
         if sp is not None:
             # Every token's outputs: the LM head and the draft read all of them.
-            return sp.gather_outputs(hidden, aux)
+            hidden, packed = _prefill.gather_outputs(
+                self, forward_batch, sp, hidden, aux
+            )
+            if packed is not None and is_in_breakable_cuda_graph():
+                # One output buffer serves every captured bucket, so keep the
+                # replicated path's per-layer list.
+                return hidden, list(packed.split(self.config.hidden_size, dim=-1))
+            return hidden, packed
         return hidden, aux or None
 
     def _ar_norm_comm(self, fb, num_tokens: int):
@@ -365,9 +573,22 @@ class ErgoModel(nn.Module):
             return None
         if not (fb.forward_mode.is_decode() or fb.forward_mode.is_target_verify()):
             return None
-        # The MoE boundary stages shared and routed rows: 2 * hidden bf16 a token.
-        if num_tokens * 4 * self.config.hidden_size > lease.request.push_slot_bytes:
+        # PE8 pushes a BF16 shared partial and an FP32 routed partial.
+        width = self.ar_norm_row_bytes
+        if _PE8_MEGA and num_tokens <= 8:
+            width = 6 * self.config.hidden_size
+        if num_tokens * width > lease.request.push_slot_bytes:
             return None
+        if _EARLY is not None and not _EARLY.TRIED:
+            # Collective, on the first eager forward: the workspace is final here.
+            if not torch.cuda.is_current_stream_capturing():
+                with torch.inference_mode(False):
+                    _EARLY.setup(
+                        self,
+                        get_parallel().tp_group.cpu_group,
+                        _ar_norm_cluster(self.config.hidden_size),
+                        _AR_NORM_TRIGGER,
+                    )
         return lease.get_communicator()
 
     def _shared_split_comm(self, fb, num_tokens: int):
@@ -390,13 +611,39 @@ class ErgoModel(nn.Module):
         """This pass's rows under a sequence-parallel extend, else None."""
         if not self.seq_parallel:
             return None
-        return _sp.prefill_seq_shard(forward_batch, num_tokens, self.config.hidden_size)
+        sp = _sp.prefill_seq_shard(forward_batch, num_tokens, self.config.hidden_size)
+        if sp is not None and _prefill.LAST_ROWS:
+            sp.ergo_tail = _prefill.plan(self, forward_batch, sp)
+        return sp
 
     def _embed(self, input_ids, input_embeds, sp) -> torch.Tensor:
         """The fp32 residual stream's first rows: this rank's rows under `sp`,
         else every token."""
+        if sp is not None and _prefill.PEER_EMBED:
+            rows = _prefill.embed(self, input_ids, input_embeds, sp)
+            if rows is not None:
+                return rows
         x = self.tok_embeddings(input_ids) if input_embeds is None else input_embeds
         return x.float() if sp is None else sp.shard(x.float())
+
+
+class _DeferredAux:
+    """FP32 residuals whose cast and pack run on a side stream beside the LM head."""
+
+    def __init__(self, rows: list, dtype: torch.dtype) -> None:
+        self.rows, self.dtype = rows, dtype
+
+    def start(self):
+        n, width = self.rows[0].shape
+        # Allocated on the current stream, which reads it after the join.
+        packed = self.rows[0].new_empty((n, width * len(self.rows)), dtype=self.dtype)
+        side = _AUX_STREAMS.get(packed.device)
+        if side is None:
+            side = _AUX_STREAMS[packed.device] = torch.cuda.Stream(device=packed.device)
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            torch.cat([r.to(self.dtype) for r in self.rows], dim=-1, out=packed)
+        return packed, side
 
 
 class ErgoForCausalLM(nn.Module):
@@ -410,21 +657,115 @@ class ErgoForCausalLM(nn.Module):
         self.vr_gemm_table = _register_vr_gemm_table()
         self.vr_qkv_wide_table = _register_vr_qkv_wide_table()
         self.gb_wide_rows = _register_gb_wide_rows()
+        if envs.SGLANG_OPT_ERGO_EP8_REPLICAS_DECODE.get():
+            from sglang.srt.layers.moe import ergo_ep8_decode
+
+            self.replica_refresh = ergo_ep8_decode.build(
+                [m for m in self.model.modules() if isinstance(m, ErgoMoEFeedForward)]
+            )
+            # ModelRunner.forward calls on_forward_end outside every CUDA graph.
+            self.expert_placement = self.replica_refresh
+        else:
+            self.replica_refresh = _ergo_replica_refresh(self.model)
 
     def precompile_kernels_after_loading(self) -> None:
         m, hidden = self.model, self.config.hidden_size
         if (_AR_NORM_FUSION or _SHARED_AR_SPLIT) and m.ar_norm_lease is None:
             m.ar_norm_lease = _request_ar_norm_workspace(hidden)
+        if _PE8_MEGA:
+            if envs.SGLANG_OPT_ERGO_AR_NORM_MEGA_ROWS.get():
+                raise ValueError("Disable the wide MegaMoE row override with PE8")
+            if (
+                m.ar_norm_lease is None
+                or m.ar_norm_lease.world_size != 8
+                or m.ar_norm_lease.request.push_slot_bytes < 8 * 6 * hidden
+            ):
+                raise ValueError(
+                    "Ergo PE8 Mega requires a TP8 symmetric push workspace"
+                )
+            layers = sum(
+                isinstance(ff, ErgoMoEFeedForward) and ff.persistent_experts is not None
+                for ff in m.modules()
+            )
+            logger.info(
+                "Ergo PE8 Mega SM103 raw PDL W2 on %d layers, FP32 reduction for decode/verify rows 1..8, MegaMoE fallback",
+                layers,
+            )
         if _SHARED_AR_SPLIT:
             m.shared_split_ok = _log_shared_split(m.ar_norm_lease, hidden)
+        if _PE8_FRONT is not None:
+            _PE8_FRONT.self_check(
+                [
+                    ff
+                    for ff in m.modules()
+                    if isinstance(ff, ErgoMoEFeedForward)
+                    and ff.persistent_experts is not None
+                ],
+                get_parallel().attn_tp_group.cpu_group,
+                envs.SGLANG_ERGO_PE8_FRONT_CHECK_CASES.get(),
+            )
+        if envs.SGLANG_OPT_ERGO_LM_HEAD_WARP_SPLITK.get():
+            from sglang.srt.layers.ergo_lm_head import attach_ergo_lm_head
+
+            attach_ergo_lm_head(self.output)
         if envs.SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM.get():
             _log_mega_moe_route_side()
+        if envs.SGLANG_OPT_ERGO_EP8_REPLICAS_DECODE.get():
+            self.replica_refresh.attach()
         _precompile_dense_gemm_kernels(self)
+        min_rows = envs.SGLANG_OPT_ERGO_WO_OWNER_MIN_ROWS.get()
+        if min_rows and m.direct_wo is None:
+            from sglang.kernels.ops.communication.ergo_direct_wo import DirectWO
+
+            if not (_AR_NORM_FUSION and hidden == 8192 and _AR_NORM_MAX_TOKENS >= 64):
+                raise ValueError(
+                    "Direct WO requires H8192 and the fused boundary through M64"
+                )
+            if not 0 < _AR_NORM_TWO_SHOT_ATTN <= min_rows:
+                raise ValueError("Direct WO requires two-shot for each enabled shape")
+            m.direct_wo = DirectWO(
+                m,
+                min_rows,
+                get_parallel().tp_rank,
+                _AR_NORM_TWO_SHOT_TRIGGER,
+                _ar_norm_cluster(hidden),
+            )
+        # Owner-side down can reuse the full up weights built by exact SP.
+        _spx.setup(self)
+        _spo.setup(self)
+        if _xsx.ENABLED:
+            _xsx.init(list(m.layers))
+        if _xsx8.ENABLED:
+            _xsx8.init(list(m.layers))
+        if _xsp is not None:
+            _xsp.setup(self.model)
+
+    def forward(self, input_ids, positions, forward_batch, input_embeds=None):
+        return self.forward_with_prefill_body(
+            self.model, input_ids, positions, forward_batch, input_embeds
+        )
 
     @torch.no_grad()
-    def forward(self, input_ids, positions, forward_batch, input_embeds=None):
-        h, aux = self.model(input_ids, positions, forward_batch, input_embeds)
+    def forward_with_prefill_body(
+        self, body, input_ids, positions, forward_batch, input_embeds=None
+    ):
+        """Keep the same replica and logits boundaries for eager and replayed layers."""
+        refresh, voting = self.replica_refresh, False
+        if refresh is not None:
+            x = input_ids if input_embeds is None else input_embeds
+            voting = refresh.begin(forward_batch, x.shape[0], x.device)
+        h, aux = body(input_ids, positions, forward_batch, input_embeds)
+        if voting:
+            refresh.finish(get_parallel().moe_ep_group.device_group)
         lp = self.logits_processor
+        if isinstance(aux, _DeferredAux):
+            packed, side = aux.start()
+            try:
+                return lp(
+                    input_ids, h, self.output, forward_batch, aux_hidden_states=packed
+                )
+            finally:
+                torch.cuda.current_stream().wait_stream(side)
         return lp(input_ids, h, self.output, forward_batch, aux_hidden_states=aux)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
@@ -459,8 +800,11 @@ class ErgoForCausalLM(nn.Module):
                 loaded.add(name)
         if not self._weights_loaded:
             for name, cov in local_ex.items():
-                mod_e = self.get_submodule(name.rpartition(".")[0]).experts
-                if len(cov) != (n_loc := mod_e.num_local_experts):
+                module = self.get_submodule(name.rpartition(".")[0])
+                n_loc = module.experts.num_local_experts
+                if module.replica_dynamic:
+                    n_loc -= module.replica_plan.num_replicas
+                if len(cov) != n_loc:
                     msg = f"Ergo {name}: {len(cov)}/{n_loc} (ep={p.moe_ep_rank})"
                     raise ValueError(msg)
                 loaded.add(name)
@@ -471,13 +815,25 @@ class ErgoForCausalLM(nn.Module):
         self.post_load_weights()
 
     def post_load_weights(self) -> None:
+        # Both split layouts need the checkpoint codes before expert repacking.
+        if _xsx8.ENABLED or _xsx.ENABLED:
+            ffns = [m for m in self.modules() if isinstance(m, ErgoMoEFeedForward)]
+            if _xsx8.ENABLED:
+                _xsx8.build_weights(ffns)
+            if _xsx.ENABLED:
+                _xsx.build_weights(ffns)
         pe_layers = []
         for module in self.modules():
             if isinstance(module, ErgoResidual):
                 module.refresh_coefficients()
+            elif isinstance(module, ErgoAttention) and module.sp_peer is not None:
+                module.build_sp_peer_weights()
             elif isinstance(module, ErgoMoEFeedForward):
+                module.finalize_replicas()
                 if module.persistent_experts is not None:
                     pe_layers.append(module)
+                if module.sp_replicated_shared:
+                    module.build_sp_replicated_shared()
         for module in pe_layers:
             module.persistent_experts.finalize(
                 output_norm_scale=module.expert_output_norm.scale.data
@@ -516,6 +872,8 @@ class ErgoBlock(nn.Module):
             self.feed_forward = ErgoMoEFeedForward(c, lid, qcfg, pfx)
         self.post_ffn_norm = ErgoRMSNorm(h, eps)
         self.post_ffn_residual = ErgoResidual(h)
+        self.prefill_last_rows = False
+        self.prefill_strict_norms = False
 
     def forward(
         self,
@@ -528,6 +886,7 @@ class ErgoBlock(nn.Module):
         ar_comm=None,
         ar_two_shot=False,
         ar_split=None,
+        direct_wo=None,
     ):
         """With `sp` (a sequence-parallel extend), res, x and both outputs hold
         this rank's rows only. With `ar_comm` (SGLANG_OPT_ERGO_AR_NORM_FUSION;
@@ -536,19 +895,33 @@ class ErgoBlock(nn.Module):
         `ar_split` (SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE; never with `sp`), a
         MegaMoE layer's shared all-reduce is split around MegaMoE and fused with
         the MoE boundary norms."""
+        if sp is not None:
+            if self.prefill_last_rows and (tail := getattr(sp, "ergo_tail", None)):
+                # Finish on the stream that gathers the model outputs.
+                tail.pending = (self, res, x, next_norm, pos, fb)
+                return res, x
+            if self.prefill_strict_norms and _prefill.ON["norm"]:
+                return _prefill.block(self, res, x, next_norm, pos, fb, sp)
         an, ar = self.post_attention_norm, self.post_attention_residual
         fn, fr = self.post_ffn_norm, self.post_ffn_residual
         moe = isinstance(self.feed_forward, ErgoMoEFeedForward)
+        vector = _vector_norms(fb, sp)
         if ar_comm is not None:
-            partial = self.attention(x, pos, fb, skip_all_reduce=True)
             bd = (an, ar, self.ffn_norm)
-            res, ffn_in = _ar_norm_boundary(ar_comm, partial, res, *bd, ar_two_shot)
+            if direct_wo is None:
+                partial = self.attention(x, pos, fb, skip_all_reduce=True)
+                res, ffn_in = _ar_norm_boundary(ar_comm, partial, res, *bd, ar_two_shot)
+            else:
+                act = self.attention(x, pos, fb, skip_all_reduce=True, before_wo=True)
+                res, ffn_in = direct_wo.run(ar_comm, self.attention.wo, act, res, *bd)
             parts = self.feed_forward.forward_partials(ffn_in, fb) if moe else None
             if parts is not None:
                 return self._ar_norm_moe_boundary(ar_comm, *parts, res, next_norm)
         else:
             attn = self.attention(x, pos, fb, sp)
-            res, ffn_in = _blend(attn, res, an, ar, self.ffn_norm)
+            res, ffn_in = _blend(
+                attn, res, an, ar, self.ffn_norm, vector=bool(vector & 1)
+            )
         if ar_split is not None and moe:
             routed = self.feed_forward.forward_mega_moe_split(ffn_in, fb, ar_split)
             if routed is not None:
@@ -558,7 +931,9 @@ class ErgoBlock(nn.Module):
             return self._seq_parallel_moe_blend(ffn_in, res, next_norm, sp)
         if sp is None and moe and _FUSE_FFN_OUT_NORMS and ffn_in.shape[0]:
             sh, routed = self.feed_forward.forward_parts(ffn_in, fb)
-            return self._moe_blend(sh, routed, ffn_in.dtype, res, next_norm)
+            return self._moe_blend(
+                sh, routed, ffn_in.dtype, res, next_norm, vector=bool(vector & 2)
+            )
         return _blend(self.feed_forward(ffn_in, fb, sp), res, fn, fr, next_norm)
 
     def _seq_parallel_moe_blend(self, ffn_in, res, next_norm, sp):
@@ -568,7 +943,7 @@ class ErgoBlock(nn.Module):
         sh, routed = self.feed_forward.seq_parallel_parts(ffn_in, sp)
         return self._moe_blend(sh, routed, ffn_in.dtype, res, next_norm)
 
-    def _moe_blend(self, sh, routed, dtype, res, next_norm):
+    def _moe_blend(self, sh, routed, dtype, res, next_norm, *, vector=False):
         """The MoE output from its parts (the shared expert's output before its
         norm and the routed sum) blended into `res`, as one launch where the
         parts allow (SGLANG_OPT_ERGO_[PREFILL_]FUSE_FFN_OUT_NORMS)."""
@@ -584,6 +959,7 @@ class ErgoBlock(nn.Module):
                 residual_coefficient=fr.residual_coefficient,
                 next_norm_weight=next_norm.weight,
                 eps=fn.eps,
+                vector=vector,
             )
         out = ff.moe_output(sh, routed, dtype)
         return _blend(out, res, fn, fr, next_norm)
@@ -597,11 +973,25 @@ class ErgoBlock(nn.Module):
 
         fn, fr, ff = self.post_ffn_norm, self.post_ffn_residual, self.feed_forward
         raw = isinstance(routed, dict)
-        op = (
-            push.ergo_pe_raw_moe_out_all_reduce_norm_residual_norm
-            if raw
-            else push.ergo_moe_out_all_reduce_norm_residual_norm
-        )
+        if raw and _EARLY is not None and routed.get("early"):
+            return _EARLY.moe_boundary(
+                comm,
+                shared,
+                routed,
+                res.contiguous(),
+                ff.shared_expert_output_norm.scale,
+                fn.weight,
+                fr.branch_coefficient,
+                fr.residual_coefficient,
+                next_norm.weight,
+                fn.eps,
+            )
+        if raw and _PE8_MEGA:
+            op = push.ergo_pe8_raw_moe_out_all_reduce_norm_residual_norm
+        elif raw:
+            op = push.ergo_pe_raw_moe_out_all_reduce_norm_residual_norm
+        else:
+            op = push.ergo_moe_out_all_reduce_norm_residual_norm
         return op(
             comm,
             shared.contiguous(),
@@ -665,6 +1055,17 @@ _VERIFY_QK_ROPE_KV_MIN_ROWS = max(
     0, envs.SGLANG_OPT_ERGO_VERIFY_QK_ROPE_KV_MIN_ROWS.get()
 )
 _VERIFY_QK_ROPE_KV_ROWS = max(1, envs.SGLANG_OPT_ERGO_VERIFY_QK_ROPE_KV_ROWS.get())
+_SWA_VERIFY_PRELOAD = envs.SGLANG_OPT_ERGO_SWA_VERIFY_PRELOAD.get()
+
+
+def _sp_peer_linear(exchange, x, weight):
+    """FP32 accumulation, rounded once to BF16 in the epilogue or after GEMM."""
+    direct = getattr(exchange, "direct", None)
+    if direct is not None:
+        out = direct(x, weight)
+        if out is not None:
+            return out
+    return torch.mm(x, weight.t(), out_dtype=torch.float32).to(torch.bfloat16)
 
 
 class ErgoAttention(nn.Module):
@@ -676,6 +1077,7 @@ class ErgoAttention(nn.Module):
         kw = {"bias": False, "parallel_group": "attn_tp"}
         wp, op = add_prefix("wqkv", prefix), add_prefix("wo", prefix)
         self.wqkv = _lin.QKVParallelLinear(h, hd, nh, nkv, prefix=wp, **kw)
+        self._vector_qkv = None
         wo_kw = {"prefix": op, "use_dp_attention_reduce": True, **kw}
         self.wo = _lin.RowParallelLinear(nh * hd, h, **wo_kw)
         self.q_norm, self.k_norm = ErgoRMSNorm(hd, eps), ErgoRMSNorm(hd, eps)
@@ -689,12 +1091,62 @@ class ErgoAttention(nn.Module):
         a_kw |= {"sliding_window_size": win if is_local else -1}
         a_kw["prefix"] = add_prefix("attn", prefix)
         self.attn = RadixAttention(q.num_heads, hd, hd**-0.5 * g_scale, **a_kw)
+        self.sp_peer = None
+        self.sp_exact = self.sp_owner = False
+
+    def enable_sp_peer(self, exchange):
+        """Allocate before sizing the KV pool. Decode keeps its TP weights."""
+        self.sp_peer = exchange
+        self.register_buffer(
+            "wqkv_full",
+            torch.empty(10240, 8192, dtype=torch.bfloat16),
+            persistent=False,
+        )
+        self.register_buffer(
+            "wo_full", torch.empty(8192, 8192, dtype=torch.bfloat16), persistent=False
+        )
+
+    @torch.no_grad()
+    def build_sp_peer_weights(self):
+        """Build [TP rank, local QKV] output rows and rank-major Wo columns."""
+        grp = get_parallel().attn_tp_group
+        q, o = self.wqkv.weight, self.wo.weight
+        if (
+            q.shape != (1280, 8192)
+            or o.shape != (8192, 1024)
+            or q.dtype != torch.bfloat16
+            or o.dtype != torch.bfloat16
+            or self.wqkv.bias is not None
+            or self.wo.bias is not None
+        ):
+            raise ValueError(
+                "Ergo TP8 peer exchange needs unquantized BF16 projections"
+            )
+        self.wqkv_full.copy_(grp.all_gather(q.contiguous(), dim=0))
+        self.wo_full.copy_(grp.all_gather(o.contiguous(), dim=1))
+
+    def _use_sp_peer(self, sp, x):
+        return (
+            self.sp_peer is not None
+            and sp.multimem is not None
+            and sp.num_tokens >= _SP_ATTN_PEER_MIN_TOKENS
+            and x.dtype == torch.bfloat16
+        )
 
     def forward(
-        self, hidden_states, positions, forward_batch, sp=None, skip_all_reduce=False
+        self,
+        hidden_states,
+        positions,
+        forward_batch,
+        sp=None,
+        skip_all_reduce=False,
+        before_wo=False,
     ):
         """With `skip_all_reduce` (SGLANG_OPT_ERGO_AR_NORM_FUSION; not with `sp`),
-        this rank's partial of `wo`, for a caller that all-reduces it."""
+        this rank's partial of `wo`, for a caller that all-reduces it.
+        With before_wo, return the input to wo for direct publication."""
+        if before_wo and (sp is not None or not skip_all_reduce):
+            raise ValueError("Direct WO requires TP attention with external reduction")
         # Idle DP ranks run empty batches, which RoPE cannot reshape.
         if hidden_states.shape[0] == 0:
             return hidden_states
@@ -702,8 +1154,12 @@ class ErgoAttention(nn.Module):
             q = self._qkv_norm_rope_store_kv(hidden_states, positions, forward_batch)
             if q is not None:
                 out = self.attn(q, None, None, forward_batch, save_kv_cache=False)
-                return self.wo(out, skip_all_reduce=skip_all_reduce)[0]
-        qkv = self._project_qkv(hidden_states, sp)
+                return (
+                    out
+                    if before_wo
+                    else self.wo(out, skip_all_reduce=skip_all_reduce)[0]
+                )
+        qkv = self._project_qkv(hidden_states, sp, forward_batch)
         qs, kvs = self.wqkv.q_proj_shard_size, self.wqkv.kv_proj_shard_size
         if (
             _PREFILL_QK_ROPE_KV
@@ -717,12 +1173,12 @@ class ErgoAttention(nn.Module):
             q = self._prefill_norm_rope_store_kv(qkv, positions, forward_batch)
             if q is not None:
                 out = self.attn(q, None, None, forward_batch, save_kv_cache=False)
-                return self._project_out(out, sp, skip_all_reduce)
+                return out if before_wo else self._project_out(out, sp, skip_all_reduce)
         if _FUSE_QK_NORM_ROPE_KV:
             q = self._norm_rope_store_kv(qkv, positions, forward_batch)
             if q is not None:
                 out = self.attn(q, None, None, forward_batch, save_kv_cache=False)
-                return self._project_out(out, sp, skip_all_reduce)
+                return out if before_wo else self._project_out(out, sp, skip_all_reduce)
         if _FUSE_QK_NORM:
             qn, kn = self.q_norm, self.k_norm
             q, k = fused_qk_rmsnorm_from_qkv(
@@ -741,21 +1197,75 @@ class ErgoAttention(nn.Module):
         if self.rotary_emb is not None:
             q, k = self.rotary_emb(positions, q, k)
         out = self.attn(q, k, v, forward_batch)
-        return self._project_out(out, sp, skip_all_reduce)
+        return out if before_wo else self._project_out(out, sp, skip_all_reduce)
 
-    def _project_qkv(self, hidden_states, sp) -> torch.Tensor:
+    def _project_qkv(self, hidden_states, sp, forward_batch=None) -> torch.Tensor:
         """wqkv of every token of the pass. Under a sequence-parallel extend
         `hidden_states` is this rank's rows: the heads in between see every
-        token, so the rows are gathered first."""
+        token. The peer path projects local rows first, then writes each head
+        group straight into its destination rank's contiguous QKV tensor."""
         if sp is not None:
+            if self.sp_exact:
+                qkv = _spx.try_project_qkv(self, hidden_states, sp)
+                if qkv is not None:
+                    return qkv
+            if self._use_sp_peer(sp, hidden_states):
+                full = _sp_peer_linear(self.sp_peer, hidden_states, self.wqkv_full)
+                qkv = self.sp_peer.qkv(full, sp.num_tokens)
+                if not self.sp_peer.logged_qkv:
+                    self.sp_peer.logged_qkv = True
+                    logger.info(
+                        "Ergo SP peer Wqkv TP%d BF16->FP32->BF16 rows=%d tokens=%d full=%s local=%s",
+                        self.sp_peer.rank,
+                        sp.rows,
+                        sp.num_tokens,
+                        tuple(full.shape),
+                        tuple(qkv.shape),
+                    )
+                return qkv
             hidden_states = sp.gather(hidden_states)[: sp.num_tokens]
+        elif forward_batch is not None and self._vector_qkv is not None:
+            m = hidden_states.shape[0]
+            if (
+                m in self._vector_qkv
+                and forward_batch.forward_mode.is_target_verify()
+                and forward_batch.ragged_verify_layout is None
+                and m == 8 * forward_batch.batch_size
+                and not get_forward().sp_active
+                and hidden_states.shape == (m, 8192)
+                and hidden_states.dtype == torch.bfloat16
+                and hidden_states.is_contiguous()
+                and hidden_states.data_ptr() % 32 == 0
+            ):
+                return _run_vector_qkv(
+                    hidden_states, self.wqkv.weight, self._vector_qkv[m]
+                )
         return self.wqkv(hidden_states)[0]
 
     def _project_out(self, attn_out, sp, skip_all_reduce=False) -> torch.Tensor:
         """wo summed over TP; under a sequence-parallel extend, this rank's
-        rows of that sum (reduce-scattered instead of all-reduced). With
+        rows of that sum. The peer path returns heads to their row owners for
+        a single full-K BF16 projection with FP32 accumulation. With
         `skip_all_reduce` (never with `sp`), this rank's partial."""
         if sp is not None:
+            if self.sp_owner:
+                out = _spo.try_project_out(self, attn_out, sp)
+                if out is not None:
+                    return out
+            if self._use_sp_peer(sp, attn_out):
+                x = self.sp_peer.wo(attn_out.contiguous(), sp.num_tokens)
+                result = _sp_peer_linear(self.sp_peer, x, self.wo_full)
+                if not self.sp_peer.logged_wo:
+                    self.sp_peer.logged_wo = True
+                    logger.info(
+                        "Ergo SP peer Wo TP%d BF16->FP32->BF16 rows=%d tokens=%d full=%s local=%s",
+                        self.sp_peer.rank,
+                        sp.rows,
+                        sp.num_tokens,
+                        tuple(x.shape),
+                        tuple(result.shape),
+                    )
+                return result
             return sp.row_parallel(self.wo, attn_out)
         return self.wo(attn_out, skip_all_reduce=skip_all_reduce)[0]
 
@@ -793,6 +1303,36 @@ class ErgoAttention(nn.Module):
             return None
         rope, qn = self.rotary_emb, self.q_norm
         qs, kvs = self.wqkv.q_proj_shard_size, self.wqkv.kv_proj_shard_size
+        if (
+            _SWA_VERIFY_PRELOAD
+            and rope is not None
+            and forward_batch.forward_mode.is_target_verify()
+            and forward_batch.ragged_verify_layout is None
+            and qkv.shape[0] == 8 * forward_batch.batch_size
+            and self.attn.sliding_window_size == 511
+            and self.head_dim == kvs == 128
+            and qs == 1024
+        ):
+            from sglang.kernels.ops.layernorm.ergo_swa_qk import try_swa_verify_qk
+
+            result = try_swa_verify_qk(
+                qkv,
+                qn.weight,
+                self.k_norm.weight,
+                qn.eps,
+                k_cache=target.k_cache,
+                v_cache=target.v_cache,
+                cache_loc=target.cache_loc,
+                positions=positions,
+                cos_sin_cache=rope.cos_sin_cache,
+            )
+            if result is not None:
+                if self.attn.layer_id == 0 and torch.cuda.is_current_stream_capturing():
+                    logger.info(
+                        "Ergo SWA QK preload captured rows=%d heads=8 kv=1",
+                        qkv.shape[0],
+                    )
+                return result
         if (
             _VERIFY_QK_ROPE_KV_MIN_ROWS
             and qkv.shape[0] >= _VERIFY_QK_ROPE_KV_MIN_ROWS
@@ -920,9 +1460,7 @@ class ErgoAttention(nn.Module):
             or vc.stride(1) != 1
         ):
             return None
-        from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk import (
-            WarpSplitKTactic,
-        )
+        from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk import WarpSplitKTactic
         from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk_qkv import (
             qkv_epilogue_compile_key,
             qkv_epilogue_compiled,
@@ -932,8 +1470,9 @@ class ErgoAttention(nn.Module):
         tactic, rope, qn = WarpSplitKTactic(*tactic), self.rotary_emb, self.q_norm
         n_q, n_kv = self.wqkv.num_heads, self.wqkv.num_kv_heads
         capturing = get_is_capture_mode() or torch.cuda.is_current_stream_capturing()
-        if capturing and not qkv_epilogue_compiled(
-            qkv_epilogue_compile_key(
+        key = None
+        if capturing or _QKV_LEADER is not None:
+            key = qkv_epilogue_compile_key(
                 hidden_states.device.index,
                 *weight.shape,
                 tactic,
@@ -947,12 +1486,14 @@ class ErgoAttention(nn.Module):
                 early_trigger=_QKV_GEMM_EARLY_TRIGGER,
                 store_fp8_kv=kc.dtype == torch.float8_e4m3fn,
             )
-        ):
+        if capturing and not qkv_epilogue_compiled(key):
             # Not precompiled: no JIT compile under graph capture. Never expected
             # (_precompile_qkv_epilogue covers every pool dtype the layer can get).
             sliding = self.attn.sliding_window_size >= 0
             _warn_qkv_epilogue_not_precompiled(sliding, kc.dtype, m)
             return None
+        if _QKV_LEADER is not None:
+            run_qkv_norm_rope_kv = _QKV_LEADER.runner(key, run_qkv_norm_rope_kv)
         return run_qkv_norm_rope_kv(
             hidden_states,
             weight.T,
@@ -1014,6 +1555,7 @@ class ErgoMoEFeedForward(nn.Module):
             raise ValueError("Ergo MoE requires --ep-size equal to --tp-size")
         h, ne, self.rms_norm_eps = c.hidden_size, c.num_experts, c.rms_norm_eps
         self.attn_tp_size, self.attn_tp_rank = p.attn_tp_size, p.attn_tp_rank
+        self.sp_exact = self.sp_owner = False
         # --moe-a2a-backend none with EP: all-reduce EP over the attention TP group.
         self.allreduce_ep = p.moe_ep_size > 1 and get_moe_a2a_backend().is_none()
         if self.allreduce_ep and self.attn_tp_size != p.moe_ep_size:
@@ -1027,6 +1569,19 @@ class ErgoMoEFeedForward(nn.Module):
         n_loc = ne // p.moe_ep_size
         self.first_local_expert_id = p.moe_ep_rank * n_loc
         self.end_local_expert_id = self.first_local_expert_id + n_loc
+        # MegaMoE sends a route to rank (physical id // experts per rank), so replica
+        # slots only widen the physical id space; the router stays over `ne` experts.
+        self.replica_plan = _ergo_replica_plan(
+            num_experts=ne,
+            ep_size=p.moe_ep_size,
+            ep_rank=p.moe_ep_rank,
+            use_mega_moe=self.use_mega_moe,
+        )
+        n_replicas = 0 if self.replica_plan is None else self.replica_plan.num_replicas
+        # SGLANG_OPT_ERGO_EP8_REPLICAS: slots refilled at runtime; votes are an int32
+        # [256] histogram attached only during a voting prefill pass.
+        self.replica_dynamic = envs.SGLANG_OPT_ERGO_EP8_REPLICAS.get() > 0
+        self.replica_votes = None
         # flashinfer_mxfp4 keeps the dispatcher's global expert ids (its kernel
         # takes the local offset); the route finalizer indexes local experts.
         self.global_topk_ids = (
@@ -1047,19 +1602,61 @@ class ErgoMoEFeedForward(nn.Module):
         if q_on_load:
             ex_qcfg.is_checkpoint_fp8_serialized = True
         pf = lambda n: add_prefix(n, prefix)
-        ex = {"num_experts": ne, "top_k": c.num_experts_per_tok, "hidden_size": h}
+        n_phys = ne + p.moe_ep_size * n_replicas
+        ex = {"num_experts": n_phys, "top_k": c.num_experts_per_tok, "hidden_size": h}
         ex |= {"intermediate_size": c.moe_intermediate_size, "layer_id": lid}
         ex |= {"quant_config": ex_qcfg, "prefix": pf("experts")}
         ex |= {"activation": "relu2", "is_gated": False, "inplace": False}
         self.experts = FusedMoE(**ex, no_combine=True, no_combine_rows=True)
         self.expert_output_norm = ErgoNormScale((ne, h))
+        if self.replica_plan is not None:
+            rp = self.replica_plan
+            # [256] int32 tables read by the balanced gate kernel; not checkpoint state.
+            for name, values in (
+                ("replica_prim_phys", rp.prim_phys),
+                ("replica_alt_phys", rp.alt_phys),
+                ("replica_pairs", rp.pair_members),
+            ):
+                self.register_buffer(
+                    name, torch.tensor(values, dtype=torch.int32), persistent=False
+                )
+            # The per-expert gain of every local physical slot, set after loading.
+            self.register_buffer(
+                "replica_norm_scale",
+                torch.zeros((rp.num_local, h), dtype=torch.float32),
+                persistent=False,
+            )
+            # Balanced gate scratch (gate_dispatch_balanced.WORKSPACE_WORDS int32),
+            # zero between launches: the kernel resets its arrival counter.
+            self.register_buffer(
+                "replica_gate_ws",
+                torch.zeros(3841, dtype=torch.int32),
+                persistent=False,
+            )
         self.routed_scaling_factor = c.moe_routed_scaling_factor
         # Decode / verify steps of <= 8 rows on the persistent experts kernel
         # (SGLANG_OPT_ERGO_PERSISTENT_EXPERTS); its own window of expert copies.
         self.persistent_experts = None
         qm = self.experts.quant_method
+        if _PE8_MEGA and not (
+            self.use_mega_moe
+            and dg
+            and p.enable_shared_experts_attn_tp
+            and self.attn_tp_size == p.moe_ep_size == 8
+            and _AR_NORM_FUSION
+            and _AR_NORM_MAX_TOKENS >= 8
+            and _PE_RAW_TAIL
+            and envs.SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_PDL.get() == 1
+            and envs.SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_WINDOWS.get() == 2
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() == (10, 3)
+        ):
+            raise ValueError(
+                "Ergo PE8 Mega needs SM103, TP8/EP8 DeepGEMM MegaMoE, TP shared experts, "
+                "PDL, W2, AR_NORM_FUSION, PE_PUSH_BOUNDARY and PE_RAW_TAIL"
+            )
         if (
-            self.allreduce_ep
+            (self.allreduce_ep or _PE8_MEGA)
             and isinstance(qm, Mxfp4MoEMethod)
             and not isinstance(qm, Mxfp4OnlineMoEMethod)
             and ergo_persistent_experts_supported(
@@ -1074,6 +1671,10 @@ class ErgoMoEFeedForward(nn.Module):
                 rank=p.moe_ep_rank,
                 windows=envs.SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_WINDOWS.get(),
             )
+        if _PE8_MEGA and self.persistent_experts is None:
+            raise ValueError(
+                "Ergo PE8 Mega requires fast persistent experts and offline MXFP4"
+            )
         sh_tp = p.enable_shared_experts_attn_tp and self.attn_tp_size > 1
         self.shard_shared_expert = sh_tp
         si = c.shared_intermediate_size
@@ -1084,6 +1685,41 @@ class ErgoMoEFeedForward(nn.Module):
         d_kw = {"prefix": pf("shared_down_proj"), "use_dp_attention_reduce": sh_tp}
         self.shared_down_proj = _lin.RowParallelLinear(si, h, **d_kw, **s_kw)
         self.shared_expert_output_norm = ErgoNormScale((h,))
+        # SGLANG_ERGO_SP_REPLICATED_SHARED: full copies of the TP-sharded shared
+        # expert for sequence-parallel extends, allocated here so the KV cache is
+        # sized without them and filled by `build_sp_replicated_shared` after loading.
+        self.sp_replicated_shared = (
+            sh_tp
+            and envs.SGLANG_ERGO_SP_REPLICATED_SHARED.get()
+            and _sp.seq_parallel_requested()
+        )
+        if self.sp_replicated_shared:
+            self.register_buffer(
+                "shared_up_full",
+                torch.empty(si, h, dtype=torch.bfloat16),
+                persistent=False,
+            )
+            self.register_buffer(
+                "shared_down_full",
+                torch.empty(h, si, dtype=torch.bfloat16),
+                persistent=False,
+            )
+
+    @torch.no_grad()
+    def build_sp_replicated_shared(self) -> None:
+        """Fill the full shared-expert copies from every attention TP rank's shards
+        (a collective over the group: every rank calls it in the same order)."""
+        grp = get_parallel().attn_tp_group
+        up = self.shared_up_proj.weight.data
+        down = self.shared_down_proj.weight.data
+        if up.dtype != torch.bfloat16 or down.dtype != torch.bfloat16:
+            raise ValueError(
+                "SGLANG_ERGO_SP_REPLICATED_SHARED needs BF16 shared expert"
+            )
+        # Column-parallel up: rank r holds output rows [r*si/W, (r+1)*si/W).
+        self.shared_up_full.copy_(grp.all_gather(up.contiguous(), dim=0))
+        # Row-parallel down: rank r holds input columns [r*si/W, (r+1)*si/W).
+        self.shared_down_full.copy_(grp.all_gather(down.contiguous(), dim=1))
 
     def forward(self, x: torch.Tensor, fb, sp=None) -> torch.Tensor:
         if sp is not None:
@@ -1170,7 +1806,7 @@ class ErgoMoEFeedForward(nn.Module):
         mode = fb.forward_mode
         persistent = self._use_persistent_experts(x, fb)
         if not (
-            self.allreduce_ep
+            (self.allreduce_ep or (_PE8_MEGA and persistent))
             and self.shard_shared_expert
             and x.shape[0] > 0
             and x.dtype == torch.bfloat16
@@ -1188,6 +1824,9 @@ class ErgoMoEFeedForward(nn.Module):
         sh, _ = self.shared_down_proj(sh, skip_all_reduce=True)
         # The pack kernel casts the routed rows to the shared rows' dtype too.
         return sh, self._run_routed_experts(x, side=side).to(sh.dtype)
+
+    def _shared_up(self, x):
+        return _up_relu2(self.shared_up_proj, x, _UP_RELU2_EARLY_TRIGGER)
 
     def forward_mega_moe_split(self, x: torch.Tensor, fb, comm):
         """The producer half of the split-phase shared all-reduce
@@ -1208,6 +1847,17 @@ class ErgoMoEFeedForward(nn.Module):
         slots for the next round only after the next attention all-reduce, which needs
         this rank's consumer to have restored the empty markers. The push polls
         nothing, so MegaMoE's grid barrier never waits for it."""
+        if _xsx8.ENABLED and self.shard_shared_expert and x.dtype == torch.bfloat16:
+            cfg = _xsx8.plan(self, x, fb)
+            if cfg is not None:
+                return _xsx8.forward_split(
+                    self,
+                    x,
+                    comm,
+                    _xsx8.schedule(cfg, x.shape[0] // 8),
+                    _shared_split_stream(x.device),
+                    _SHARED_AR_SPLIT_PUSH_THREADS,
+                )
         mode = fb.forward_mode
         if not (
             self.use_mega_moe
@@ -1226,12 +1876,16 @@ class ErgoMoEFeedForward(nn.Module):
             return None
         from sglang.kernels.ops.communication.fused_all_reduce import push
 
+        if _xsx.ENABLED:
+            routed = _xsx.overlapped(self, x, fb, comm, _shared_split_stream)
+            if routed is not None:
+                return routed
         side_route = None
         if envs.SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM.get():
             # The routing front runs beside the shared expert (None: it stays in
             # forward_ergo_mega_moe).
-            side_route = ErgoMegaMoeSideRoute.start(self, x)
-        sh = _up_relu2(self.shared_up_proj, x, _UP_RELU2_EARLY_TRIGGER)
+            side_route = ErgoMegaMoeSideRoute.start(self, x, fb)
+        sh = self._shared_up(x)
         sh, _ = self.shared_down_proj(sh, skip_all_reduce=True)
         if sh.dtype != torch.bfloat16 or sh.shape != x.shape:
             raise RuntimeError(
@@ -1255,7 +1909,7 @@ class ErgoMoEFeedForward(nn.Module):
         if side_route is not None:
             routed = side_route.launch(self)
         else:
-            routed = forward_ergo_mega_moe(self, x)
+            routed = forward_ergo_mega_moe(self, x, fb)
         main.wait_stream(side)
         return routed
 
@@ -1289,12 +1943,47 @@ class ErgoMoEFeedForward(nn.Module):
         # rank's shared and routed partials for the caller's push MoE boundary.
         # With SGLANG_OPT_ERGO_PE_RAW_TAIL the routed "partial" is a dict of the
         # experts' raw outputs, summed in the push boundary's prologue.
+        front = _PE8_FRONT.select(x) if _PE8_FRONT is not None else None
+        if front is not None:
+            x = x.contiguous()
+
+            def route(xx, logits):
+                _PE8_FRONT.front(
+                    front, xx, logits, self.router_bias, self.routed_scaling_factor
+                )
+
+            side = (
+                _SideRouterLogits(x, self.gate_kernel, topk=route)
+                if _ROUTER_SIDE_STREAM
+                else None
+            )
+            sh = _up_relu2(self.shared_up_proj, x, _UP_RELU2_EARLY_TRIGGER)
+            sh, _ = self.shared_down_proj(sh, skip_all_reduce=True)
+            if side is None:
+                logits = self.compute_router_logits(x)
+                route(x, logits)
+            else:
+                logits = side.get()
+            if _EARLY is not None and _EARLY.moe_on(front):
+                sh = sh.contiguous()
+                return sh, _EARLY.experts(self, x, logits, sh)
+            return sh, _PE8_FRONT.forward(
+                front,
+                self.persistent_experts,
+                x,
+                logits,
+                self.router_bias,
+                self.routed_scaling_factor,
+                self.rms_norm_eps,
+            )
         side = None
         if _ROUTER_SIDE_STREAM and x.is_cuda:
             side = _SideRouterLogits(x, self.gate_kernel)
         sh = _up_relu2(self.shared_up_proj, x, _UP_RELU2_EARLY_TRIGGER)
         sh, _ = self.shared_down_proj(sh, skip_all_reduce=True)
         raw = _PE_RAW_TAIL and persistent_experts_raw_tail()
+        if _PE8_MEGA and not raw:
+            raise RuntimeError("Ergo PE8 Mega requires FP32 raw-tail push")
         fwd = (
             forward_ergo_persistent_experts_raw
             if raw
@@ -1311,6 +2000,12 @@ class ErgoMoEFeedForward(nn.Module):
         return sh, routed
 
     def _mega_moe_forward(self, x: torch.Tensor, fb):
+        if _xsx8.ENABLED:
+            cfg = _xsx8.plan(self, x, fb)
+            if cfg is not None:
+                return _xsx8.forward_plain(
+                    self, x, _xsx8.schedule(cfg, x.shape[0] // 8, split=False)
+                )
         # MegaMoE returns every rank's routed rows already gathered, so the
         # shared expert reduces on its own.
         mode = fb.forward_mode
@@ -1319,15 +2014,73 @@ class ErgoMoEFeedForward(nn.Module):
             mode.is_decode_or_idle() or mode.is_target_verify()
         ):
             # The routing front runs beside the shared expert.
-            side = ErgoMegaMoeSideRoute.start(self, x)
-        sh, _ = self.shared_down_proj(
-            _up_relu2(self.shared_up_proj, x, _UP_RELU2_EARLY_TRIGGER)
-        )
-        routed = forward_ergo_mega_moe(self, x) if side is None else side.launch(self)
+            side = ErgoMegaMoeSideRoute.start(self, x, fb)
+        sh, _ = self.shared_down_proj(self._shared_up(x))
+        if side is None:
+            routed = forward_ergo_mega_moe(self, x, fb)
+        else:
+            routed = side.launch(self)
         return sh, routed
 
-    def compute_router_logits(self, x: torch.Tensor) -> torch.Tensor:
-        return _router_logits(x, self.gate_kernel)
+    def compute_router_logits(
+        self, x: torch.Tensor, *, force_token_major: bool = False
+    ) -> torch.Tensor:
+        return _router_logits(x, self.gate_kernel, force_token_major=force_token_major)
+
+    def router_logits_row_invariant(self, num_rows: int) -> bool:
+        """Whether every row's logits have the same bits for any batch of at most
+        `num_rows` rows (the JIT GEMV); cuBLAS tactics may change with M."""
+        h = self.gate_kernel.shape[1]
+        return _ROUTER_GEMV and router_gemv_covered(
+            num_rows, h, self.gate_kernel.shape[0]
+        )
+
+    def router_token_major_covers(self, num_rows: int) -> bool:
+        """Whether `num_rows` rows take the token-major router GEMV, whose cost barely
+        grows with the row count (row-invariant like every JIT GEMV call)."""
+        return (
+            _ROUTER_GEMV_TOKEN_MAJOR
+            and self.router_logits_row_invariant(num_rows)
+            and self.gate_kernel.shape == (256, 8192)
+            and current_arch().is_sm(10, 3)
+        )
+
+    def mega_moe_norm_weight(self) -> torch.Tensor:
+        """[local physical experts, hidden] fp32 per-expert gains for MegaMoE."""
+        if self.replica_plan is not None:
+            return self.replica_norm_scale
+        lo, hi = self.first_local_expert_id, self.end_local_expert_id
+        return self.expert_output_norm.scale[lo:hi]
+
+    def finalize_replicas(self) -> None:
+        if self.replica_plan is None:
+            return
+        idx = torch.tensor(
+            self.replica_plan.local_logical,
+            dtype=torch.long,
+            device=self.expert_output_norm.scale.device,
+        )
+        self.replica_norm_scale.copy_(self.expert_output_norm.scale.data[idx])
+        if self.replica_dynamic:
+            # Unused until the first refresh (no route can reach them): zero weights,
+            # unit UE8M0 scales and zero gain instead of uninitialized memory.
+            own = self.replica_plan.num_local - self.replica_plan.num_replicas
+            for name, param in _expert_stack_params(self).items():
+                if param.element_size() != 1:
+                    raise ValueError(
+                        "EP8 dynamic replicas need byte-packed MXFP4 experts"
+                    )
+                param.data[own:].view(torch.uint8).fill_(
+                    127 if name.endswith("_scale") else 0
+                )
+            self.replica_norm_scale[own:].zero_()
+
+    def replica_payloads(self) -> tuple[torch.Tensor, ...]:
+        """Expert-major tensors refilled together per physical slot. After loading,
+        the MXFP4 MegaMoE weights and UE8M0 scales share storage with these parameters
+        (quantization/mxfp4.py repoints them at the transformed tensors)."""
+        params = _expert_stack_params(self)
+        return (*(param.data for param in params.values()), self.replica_norm_scale)
 
     def mega_moe_buffer(self):
         """The MegaMoE symmetric buffer; `allocate_mega_moe_buffers` creates it
@@ -1348,6 +2101,42 @@ class ErgoMoEFeedForward(nn.Module):
     def seq_parallel_parts(self, x: torch.Tensor, sp):
         """The shared expert's output before its norm and the routed experts'
         sum on this rank's rows of a sequence-parallel extend, both [rows, h]."""
+        if self.sp_owner:
+            parts = _spo.try_parts(self, x, sp)
+            if parts is not None:
+                return parts
+        if self.sp_exact:
+            parts = _spx.try_parts(self, x, sp)
+            if parts is not None:
+                return parts
+        return self._seq_parallel_parts_stock(x, sp)
+
+    def _seq_parallel_parts_stock(self, x: torch.Tensor, sp):
+        if self.sp_replicated_shared:
+            # Full shared-expert copies on this rank's rows: no all-gather or
+            # reduce-scatter (zero padding rows stay zero through relu2).
+            sh = F.linear(x, self.shared_up_full)
+            sh = F.linear(relu2(sh, fast_math=False), self.shared_down_full)
+            if _SP_REPLICATED_SHARED_CHECK and not getattr(
+                self, "_sp_rep_checked", False
+            ):
+                self._sp_rep_checked = True
+                ref = sp.row_parallel(
+                    self.shared_down_proj,
+                    relu2(self.shared_up_proj(sp.gather(x))[0], fast_math=False),
+                )
+                diff = (sh.float() - ref.float()).abs().max().item()
+                scale = ref.float().abs().max().item()
+                logger.info(
+                    "SGLANG_ERGO_SP_REPLICATED_SHARED check: rows=%d max|diff|=%.3e "
+                    "max|ref|=%.3e rel=%.3e",
+                    sh.shape[0],
+                    diff,
+                    scale,
+                    diff / max(scale, 1e-30),
+                )
+            all_rows = sp.gather(x) if self.allreduce_ep else None
+            return sh, self._seq_parallel_routed(x, all_rows, sp)
         # The TP-sharded shared expert and all-reduce EP's experts see every token.
         all_rows = (
             sp.gather(x) if self.shard_shared_expert or self.allreduce_ep else None
@@ -1369,7 +2158,9 @@ class ErgoMoEFeedForward(nn.Module):
             # SGLANG_ERGO_MEGA_MOE_SEQ_PARALLEL: this rank's rows in, this rank's
             # rows out (the slice the replicated path routes), with no broadcast
             # of the result.
-            return forward_ergo_mega_moe_rows(self, x, sp.num_real_rows)
+            return forward_ergo_mega_moe_rows(
+                self, x, sp.num_real_rows, live_rows=sp.live_rows
+            )
         if self.allreduce_ep:
             # Every rank runs its own experts on every token; the partial sums
             # are reduce-scattered onto the rows instead of all-reduced.
@@ -1510,12 +2301,16 @@ class ErgoResidual(nn.Module):
 _SHARED_EXPERT_WEIGHT_SUFFIXES = (".shared_up_proj.weight", ".shared_down_proj.weight")
 
 
-def _blend(br, res, bn: ErgoRMSNorm, blend: ErgoResidual, nn_: ErgoRMSNorm):
+def _blend(
+    br, res, bn: ErgoRMSNorm, blend: ErgoResidual, nn_: ErgoRMSNorm, *, vector=False
+):
     if br.shape[0] == 0:
         res = blend(bn(br), res)
         return res, nn_(res).to(br.dtype)
     bc, rc = blend.branch_coefficient, blend.residual_coefficient
-    return ergo_norm_residual_norm(br, res, bn.weight, bc, rc, nn_.weight, eps=bn.eps)
+    return ergo_norm_residual_norm(
+        br, res, bn.weight, bc, rc, nn_.weight, eps=bn.eps, vector=vector
+    )
 
 
 def _ar_norm_boundary(comm, partial, res, bn, blend, nn_, two_shot: bool):
@@ -1523,6 +2318,17 @@ def _ar_norm_boundary(comm, partial, res, bn, blend, nn_, two_shot: bool):
     with `two_shot`; SGLANG_OPT_ERGO_AR_NORM_FUSION)."""
     from sglang.kernels.ops.communication.fused_all_reduce import push
 
+    if _EARLY is not None and not two_shot and _EARLY.attn_on(partial):
+        return _EARLY.attn_boundary(
+            comm,
+            partial.contiguous(),
+            res.contiguous(),
+            bn.weight,
+            blend.branch_coefficient,
+            blend.residual_coefficient,
+            nn_.weight,
+            bn.eps,
+        )
     return push.all_reduce_ergo_norm_residual_norm(
         comm,
         partial.contiguous(),
@@ -1581,7 +2387,9 @@ class _SideRouterLogits:
         return self.get(), self._topk_output
 
 
-def _router_logits(x: torch.Tensor, gate_kernel: torch.Tensor) -> torch.Tensor:
+def _router_logits(
+    x: torch.Tensor, gate_kernel: torch.Tensor, *, force_token_major: bool = False
+) -> torch.Tensor:
     # fp32 logits of the bf16 rows and the bf16 gate: bf16 x bf16 products are exact
     # in fp32, so both paths match the trainer's fp32 routing (and an fp32 GEMM) up to
     # the order of the fp32 sums. Decode-size batches take the JIT GEMV
@@ -1592,6 +2400,15 @@ def _router_logits(x: torch.Tensor, gate_kernel: torch.Tensor) -> torch.Tensor:
         and x.dtype == gate_kernel.dtype == torch.bfloat16
         and router_gemv_covered(*x.shape, gate_kernel.shape[0])
     ):
+        if (
+            (_ROUTER_GEMV_TOKEN_MAJOR or force_token_major)
+            and x.shape[1] == 8192
+            and gate_kernel.shape == (256, 8192)
+            and current_arch().is_sm(10, 3)
+        ):
+            from sgl_nvidia_mega.ergo.router_gemv import token_major_router
+
+            return token_major_router(x.contiguous(), gate_kernel)
         return router_gemv(
             x.contiguous(),
             gate_kernel,
@@ -1617,6 +2434,89 @@ def _checkpoint_weight_names(model: nn.Module) -> set[str]:
         if isinstance(mod, ErgoMoEFeedForward):
             names |= {f"{name}.{leaf}" for leaf in _expert_stack_params(mod)}
     return names
+
+
+class _ErgoReplicaPlan(msgspec.Struct, frozen=True):
+    """Owner slots at initialization, before replica refresh. Physical id of rank r's
+    local slot s is r * num_local + s; slots [0, own) hold the rank's own experts."""
+
+    num_replicas: int
+    num_local: int
+    prim_phys: tuple[int, ...]  # [num_experts] owner slot
+    alt_phys: tuple[int, ...]  # [num_experts] replica slot, -1 if none
+    pair_members: tuple[
+        int, ...
+    ]  # [64 * 4] replicated experts per (owner, replica) pair
+    local_logical: tuple[int, ...]  # [num_local] logical expert of this rank's slots
+
+
+def _ergo_replica_refresh(model: nn.Module):
+    """SGLANG_OPT_ERGO_EP8_REPLICAS: the live refresh of every MoE layer's replica slots."""
+    if (slots := envs.SGLANG_OPT_ERGO_EP8_REPLICAS.get()) <= 0:
+        return None
+    from sglang.srt.layers.moe.ergo_ep8 import ReplicaRefresh
+
+    layers = [m for m in model.modules() if isinstance(m, ErgoMoEFeedForward)]
+    plan = layers[0].replica_plan
+    step_mode = envs.SGLANG_OPT_ERGO_EP8_REPLICAS_STEP_VOTES.get()
+    if step_mode and not envs.SGLANG_OPT_ERGO_EP8_REPLICAS_XOR.get():
+        raise ValueError("EP8 small-step votes require the XOR gate")
+    return ReplicaRefresh(
+        layers,
+        step_mode=step_mode,
+        num_ranks=get_parallel().moe_ep_size,
+        own=plan.num_local - plan.num_replicas,
+        slots=slots,
+        interval=envs.SGLANG_OPT_ERGO_EP8_REPLICAS_REFRESH_TOKENS.get(),
+        layers_per_pass=envs.SGLANG_OPT_ERGO_EP8_REPLICAS_LAYERS_PER_PASS.get(),
+        verify=envs.SGLANG_OPT_ERGO_EP8_REPLICAS_VERIFY.get(),
+        min_rows=envs.SGLANG_OPT_ERGO_EP8_REPLICAS_VOTE_ROWS.get(),
+    )
+
+
+def _ergo_dynamic_replica_plan(
+    *, num_experts: int, ep_size: int, ep_rank: int, use_mega_moe: bool, n_rep: int
+) -> _ErgoReplicaPlan:
+    """SGLANG_OPT_ERGO_EP8_REPLICAS: empty slots, no replica until the first live refresh."""
+    own = num_experts // ep_size
+    if not (
+        use_mega_moe
+        and ep_size == 8
+        and num_experts == 256
+        and n_rep == 8
+        and 0 <= ep_rank < 8
+    ):
+        raise ValueError(
+            "SGLANG_OPT_ERGO_EP8_REPLICAS needs Ergo MegaMoE over EP8 with 256 experts, "
+            f"8 slots, got EP{ep_size}, "
+            f"{num_experts} experts, {n_rep} slots, megamoe={use_mega_moe}"
+        )
+    n_local = own + n_rep
+    return _ErgoReplicaPlan(
+        num_replicas=n_rep,
+        num_local=n_local,
+        prim_phys=tuple((e // own) * n_local + e % own for e in range(num_experts)),
+        alt_phys=(-1,) * num_experts,
+        pair_members=(-1,) * (64 * 4),
+        local_logical=tuple(range(ep_rank * own, (ep_rank + 1) * own)) + (0,) * n_rep,
+    )
+
+
+def _ergo_replica_plan(
+    *, num_experts: int, ep_size: int, ep_rank: int, use_mega_moe: bool
+) -> _ErgoReplicaPlan | None:
+    slots = envs.SGLANG_OPT_ERGO_EP8_REPLICAS.get()
+    if slots == 0:
+        return None
+    if _PE8_MEGA:
+        raise ValueError("EP8 replica slots and PE8 require different expert layouts")
+    return _ergo_dynamic_replica_plan(
+        num_experts=num_experts,
+        ep_size=ep_size,
+        ep_rank=ep_rank,
+        use_mega_moe=use_mega_moe,
+        n_rep=slots,
+    )
 
 
 def _expert_stack_params(mod: ErgoMoEFeedForward) -> dict[str, nn.Parameter]:
@@ -1765,6 +2665,9 @@ _QKV_GEMM_EPILOGUE = envs.SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE.get()
 # its main loop ends instead of at exit; the dependent (attention) still waits for
 # the QKV grid before reading Q / K / V (same bits).
 _QKV_GEMM_EARLY_TRIGGER = envs.SGLANG_OPT_ERGO_QKV_GEMM_EARLY_TRIGGER.get()
+_QKV_LEADER = None
+if envs.SGLANG_OPT_ERGO_QKV_LEADER_LOADS.get():
+    from sglang.kernels.ops.gemm import ergo_qkv_leader as _QKV_LEADER
 # TP8: 8 q heads + 1 k + 1 v head of 128, hidden 8192.
 _QKV_EPILOGUE_TACTICS_SM107 = {
     (1280, 8192): ((8, 8, (16, 8, 256, 16, 2)), (16, 16, (16, 8, 256, 16, 2))),
@@ -1889,9 +2792,7 @@ def _precompile_qkv_epilogue(model: nn.Module) -> int:
     table = _qkv_epilogue_table()
     if not table:
         return 0
-    from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk import (
-        WarpSplitKTactic,
-    )
+    from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk import WarpSplitKTactic
     from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk_qkv import (
         HEAD_DIM,
         precompile_qkv_epilogue,
@@ -1925,6 +2826,8 @@ def _precompile_qkv_epilogue(model: nn.Module) -> int:
                 )
     for key in keys:
         precompile_qkv_epilogue(key)
+        if _QKV_LEADER is not None:
+            _QKV_LEADER.prepare(key)
     return len(keys)
 
 
@@ -2010,6 +2913,61 @@ def _register_gb_wide_rows() -> dict:
     return table
 
 
+def _run_vector_qkv(x, weight, tactic):
+    from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_epilogue import (
+        run_splitk_dense,
+    )
+
+    out = x.new_empty((x.shape[0], weight.shape[0]))
+    return run_splitk_dense(x, weight.T, None, out, True, tactic, max_m=64)
+
+
+def _precompile_vector_qkv(model):
+    """Keep the stock wide dispatch for the draft, prefill and other linears."""
+    if not (
+        envs.SGLANG_OPT_ERGO_GB_QKV_VECTOR_MAILBOX.get()
+        and get_parallel().attn_tp_size == 8
+    ):
+        return
+    from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_epilogue import (
+        SplitKTactic,
+    )
+
+    layers = [
+        mod
+        for mod in model.modules()
+        if isinstance(mod, ErgoAttention)
+        and type(mod.wqkv) is _lin.QKVParallelLinear
+        and type(mod.wqkv.quant_method) is UnquantizedLinearMethod
+        and not mod.wqkv.gather_output
+        and mod.wqkv.bias is None
+        and mod.wqkv.weight.shape == (1280, 8192)
+        and mod.wqkv.weight.dtype == torch.bfloat16
+        and mod.wqkv.weight.is_contiguous()
+        and mod.wqkv.weight.data_ptr() % 32 == 0
+    ]
+    if not layers:
+        return
+    weight = layers[0].wqkv.weight
+    tactics = {}
+    for m in range(24, 65, 8):
+        # Keep the K partition and reduction order of the registered row.
+        base = model.gb_wide_rows.get((m, 1280, 8192))
+        if base != ((64, 32, 4, 6) if m <= 32 else (64, 32, 2, 9)):
+            continue
+        tactic = SplitKTactic(*base[:3], max(8, base[3]), vector_mailbox=True)
+        _run_vector_qkv(weight.new_zeros((m, 8192)), weight, tactic)
+        tactics[m] = tactic
+    torch.cuda.synchronize()
+    for layer in layers:
+        layer._vector_qkv = tactics
+    logger.info(
+        "Ergo GB300 target Wqkv vector mailbox on %d layers, rows %s",
+        len(layers),
+        sorted(tactics),
+    )
+
+
 # SGLANG_OPT_ERGO_UP_RELU2_EPILOGUE: relu2(shared_up_proj(x)) as one GEMM with the
 # squared ReLU in its epilogue, for decode / verify rows. VR (sm_107), with
 # SGLANG_OPT_ERGO_VR_GEMM_TABLE: at these m the plain shared-expert up GEMM is
@@ -2048,9 +3006,15 @@ _UP_RELU2_TACTICS_SM107 = {
 # whenever the autotuner makes the same pick. L0 (63-layer chain, up + down per
 # layer) saves 1.65 / 1.91 / 1.88 / 1.74 us a layer at m = 1 / 8 / 16 / 32 (shared
 # expert) and 1.53 us at m = 8 (dense block).
+# Use the existing wider tile for two DSpark verification blocks of eight
+# rows. Both tactics use K tiles of 256 and accumulate in FP32.
+_UP_RELU2_TP8_WIDE_START = 16 if envs.SGLANG_OPT_ERGO_UP_RELU2_TP8_M16.get() else 17
 _UP_RELU2_TACTICS_SM103 = {
     # shared-expert up (8192 / TP8)
-    (1024, 8192): ((1, 16, (16, 8, 256, 16, 2)), (17, 32, (16, 16, 256, 13, 2))),
+    (1024, 8192): (
+        (1, _UP_RELU2_TP8_WIDE_START - 1, (16, 8, 256, 16, 2)),
+        (_UP_RELU2_TP8_WIDE_START, 32, (16, 16, 256, 13, 2)),
+    ),
     # dense block up (32768 / TP8)
     (4096, 8192): ((1, 8, (32, 8, 256, 11, 2)),),
 }
@@ -2231,6 +3195,16 @@ def _precompile_dense_gemm_kernels(model: ErgoForCausalLM) -> None:
             "(SGLANG_OPT_ERGO_UP_RELU2_EPILOGUE): %d tactics precompiled",
             num_up_relu2,
         )
+    if (
+        envs.SGLANG_OPT_ERGO_EXPERT_BALANCE.get() > 0
+        or envs.SGLANG_OPT_ERGO_EXPERT_BALANCE_PREFILL.get() > 0
+    ) and getattr(model, "expert_placement", None) is None:
+        from sglang.srt.layers.moe import ergo_expert_balance
+
+        # ModelRunner.forward calls expert_placement.on_forward_end.
+        model.expert_placement = ergo_expert_balance.maybe_build(
+            ff for ff in model.model.modules() if isinstance(ff, ErgoMoEFeedForward)
+        )
     num_qkv_epilogue = _precompile_qkv_epilogue(model)
     if num_qkv_epilogue:
         logger.info(
@@ -2263,6 +3237,7 @@ def _precompile_dense_gemm_kernels(model: ErgoForCausalLM) -> None:
             )
     if model.gb_wide_rows:
         if precompile_splitk_tactics(keys=model.gb_wide_rows):
+            _precompile_vector_qkv(model)
             logger.info(
                 "Ergo GB300 dense split-K rows on (SGLANG_OPT_ERGO_GB_WIDE_ROWS): %s",
                 {

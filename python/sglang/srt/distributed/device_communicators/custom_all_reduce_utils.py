@@ -23,6 +23,7 @@ from typing_extensions import ParamSpec
 from sglang.srt.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
 from sglang.srt.environ import envs as sglang_envs
+from sglang.srt.runtime_context import get_flags
 from sglang.srt.utils import is_cuda, is_hip, is_musa
 from sglang.srt.utils.cuda_vmm_utils import _gpu_fabric_clique
 
@@ -249,6 +250,8 @@ _gpu_p2p_access_cache: Optional[Dict[str, bool]] = None
 
 def gpu_p2p_access_check(src: int, tgt: int) -> bool:
     """Check if GPU src can access GPU tgt."""
+    if get_flags().assume_p2p_access:
+        return True
 
     # if the cache variable is already calculated,
     # read from the cache instead of checking it again

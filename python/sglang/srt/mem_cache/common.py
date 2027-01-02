@@ -272,6 +272,17 @@ def match_kv_cache(
     req.matched_window_host_hit_lengths = dict(match_result.window_host_hit_lengths)
     max_len = req._compute_max_prefix_len(len(token_ids))
     req.num_matched_prefix_tokens = min(req.prefix_len + req.host_hit_length, max_len)
+    if envs.SGLANG_OPT_EXACT_LOAD_BACK_SPAN.get():
+        hidden = (
+            tree_cache.hidden_load_back_span(req, match_result)
+            if req.bidir_prefix_len < 0
+            else 0
+        )
+        req.hidden_load_back_span = hidden
+        if hidden:
+            req.num_matched_prefix_tokens = min(
+                req.prefix_len + req.host_hit_length + hidden, max_len
+            )
     req.swa_branching_seqlen = match_result.swa_branching_seqlen
     # A probe match keeps what it did not report; a new round resets both.
     if match_result.mamba_branching_seqlen is not None:
@@ -293,6 +304,8 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
         # retracted or rebootstrapped request resumes with its decode-computed
         # output KV committed; inserting it would protect slots the finish frees.
         up_to = min(up_to, len(req.origin_input_ids))
+    elif getattr(tree_cache, "kv_retention", None) is not None:
+        up_to = tree_cache.kv_retention.cache_limit(req, up_to)
     if not req.skip_radix_cache_insert:
         tree_cache.checkpoint(req, up_to=up_to)
     # The next extend resumes after this one, published or not.
@@ -470,6 +483,8 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         return
 
     owned_kv_len = req.owned_kv_len()
+    if getattr(tree_cache, "kv_retention", None) is not None:
+        owned_kv_len = tree_cache.kv_retention.cache_limit(req, owned_kv_len)
     checkpoint = checkpoint and not req.skip_radix_cache_insert
     if checkpoint:
         # A tree that takes over component state (mamba) must see the request
@@ -521,6 +536,7 @@ def _release_overallocated_kv_indices(
         spec_algo is None
         and not get_serving().strip_thinking_cache
         and not get_disagg().disaggregation_decode_radix_cache_prompt_only
+        and not getattr(getattr(tree_cache, "kv_retention", None), "prompt_only", False)
     ):
         # A stop landing before the last committed token does the same, via
         # effective_kv_committed_len().

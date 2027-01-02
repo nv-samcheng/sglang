@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Optional
 
@@ -45,6 +45,10 @@ class HiCacheDraftMode(str, Enum):
 class HiCacheDraftPlan:
     mode: HiCacheDraftMode = HiCacheDraftMode.NONE
     device_pools: tuple[object, ...] = ()
+    # Trailing pages a sliding-window-only draft reads, and its pool; set only
+    # under SGLANG_OPT_HICACHE_DRAFT_WINDOW_RATIO.
+    window_pages: int = 0
+    window_pool: Optional[object] = None
 
 
 def _can_pack_hicache_mtp(
@@ -419,6 +423,29 @@ class BaseSpecWorker(ABC):
 
     def init_hicache_draft_plan(self) -> None:
         self._hicache_draft_plan = self._build_hicache_draft_plan()
+        from sglang.srt.environ import envs
+
+        if envs.SGLANG_OPT_HICACHE_DRAFT_WINDOW_RATIO.get() > 0:
+            from sglang.srt.speculative.dflash_utils import dflash_draft_window_pages
+
+            runners = self._draft_model_runners()
+            pages = 0
+            if (
+                runners
+                and self.target_worker.model_runner.spec_algorithm.is_dflash_family()
+            ):
+                pool = runners[0].token_to_kv_pool
+                pages = dflash_draft_window_pages(
+                    runners[0].model_config.hf_config, page_size=pool.page_size
+                )
+            if pages <= 0:
+                raise ValueError(
+                    "SGLANG_OPT_HICACHE_DRAFT_WINDOW_RATIO needs a DFLASH/DSPARK "
+                    "draft whose layers are all sliding-window."
+                )
+            self._hicache_draft_plan = replace(
+                self._hicache_draft_plan, window_pages=pages, window_pool=pool
+            )
 
     def _wait_for_fused_hicache_load(self, batch) -> None:
         if (

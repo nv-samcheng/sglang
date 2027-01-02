@@ -230,7 +230,10 @@ class TestGB300SwaPlans(CustomTestCase):
                 self.assertEqual(fam.min_loop_iters, 1)
                 self.assertEqual(
                     _plans(fam, max_bs, q_len),
-                    [(b, *_measured_gb300_plan(config, b)) for b in range(1, max_bs + 1)],
+                    [
+                        (b, *_measured_gb300_plan(config, b))
+                        for b in range(1, max_bs + 1)
+                    ],
                 )
 
     def test_gb300_configs_on_stock_flashinfer(self):
@@ -299,10 +302,9 @@ class TestGB300FullAttnKvSplits(CustomTestCase):
             trtllm_mha_backend._parse_full_attn_kv_split_table(table, cc)
         )
         kv_cache = torch.empty(1, kv_heads, 64, 1)  # HND: KV heads at dim -3
-        with patch.object(trtllm_mha_backend, "_trtllm_decode_sm_count", lambda n: n):
-            sm_count = backend._full_attn_kv_split_scope(
-                window_left=-1, batch_size=batch, kv_cache=kv_cache
-            )
+        sm_count = backend._full_attn_kv_sm_count(
+            window_left=-1, batch_size=batch, kv_cache=kv_cache
+        )
         base = batch * kv_heads
         if isinstance(sm_count, int):
             return sm_count // base

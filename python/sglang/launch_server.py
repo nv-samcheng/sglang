@@ -25,6 +25,10 @@ def run_server(server_args):
     maybe_start_weight_page_cache_prefetch(server_args)
     server_args.resolve_once()
     cfg = resolving_view(server_args)
+    if os.environ.get("SGLANG_OPT_HICACHE_FABRIC_LEND_GB"):
+        from sglang.srt.mem_cache.pool_host.fabric_host import on_launch
+
+        on_launch(cfg)
 
     if cfg.encoder_only:
         # For encoder disaggregation

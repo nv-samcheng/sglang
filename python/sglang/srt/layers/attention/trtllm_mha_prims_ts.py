@@ -19,18 +19,14 @@ updated in place. All plans of one owner share one zeroed workspace: Prims-TS
 keeps its zero-at-rest control state at the buffer end and every plan and
 launch happens on the owner's forward stream.
 
-plan() has no split-count knob and its automatic choice (SMs / batch splits
-per request) is as slow as trtllm-gen's default on skewed lengths, so the KV
-split count is forced through ``make_decode_config`` while planning. That
-module is private FlashInfer API (0.7.7 layout, trtllm_mha_prims_ts_fi), and
-the whole prims_ts package is marked experimental; any failure disables the
-family (logged once) and the caller falls back to trtllm-gen, or raises under
-SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT.
+FlashInfer's automatic split count (SMs / batch) can be slow on skewed
+lengths. The Mega planner takes an explicit per-plan configuration factory,
+reducer and launch policy; it shares the FlashInfer 0.7.7 run ABI. Failures
+disable the family or raise under SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT.
 """
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import logging
 import time
@@ -39,7 +35,10 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
+
 logger = logging.getLogger(__name__)
+_POSTINIT = envs.SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_POSTINIT.get()
 
 # Prims-TS decode's compute capabilities.
 SUPPORTED_COMPUTE_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
@@ -75,8 +74,7 @@ class PrimsTSFamily:
     # (name, value) pairs: ("use_pdl", True) (SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PDL). They
     # change only how the grid is ordered against its neighbours, not the math.
     launch_fields: tuple = ()
-    # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_EARLY_TRIGGER on a FlashInfer without patch 0004:
-    # plan with trtllm_mha_prims_ts_early's release after the PDL acquire.
+    # Release dependent grids immediately after the PDL acquire.
     early_trigger: bool = False
     # Standalone split-KV reducer: "" keeps FlashInfer's; "wide[:k=v]" plans
     # with trtllm_mha_prims_ts_reducer's (SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_REDUCER).
@@ -274,7 +272,6 @@ def pdl_split_geometry(cfg) -> dict:
     }
 
 
-@contextlib.contextmanager
 def forced_kv_splits(
     splits: int,
     split_kv_mode: str = "",
@@ -282,9 +279,8 @@ def forced_kv_splits(
     min_loop_iters: int = 0,
     launch_fields: tuple = (),
 ):
-    """Make Prims-TS decode planning use ``splits`` KV splits per (request,
-    KV head): wrap the private make_decode_config the planner calls and drop
-    its memoized launch specs on entry and exit. ``split_kv_mode`` is forced with
+    """Return a config factory for ``splits`` KV splits per (request,
+    KV head). ``split_kv_mode`` is forced with
     ``splits``; ``config_fields`` and ``launch_fields`` (FmhaDecodeConfig
     (name, value) pairs) with or without them. ``min_loop_iters`` (> 0) lowers
     the per-split KV loop floor (forced splits only).
@@ -296,16 +292,11 @@ def forced_kv_splits(
     and an automatic mode, and when that launch already uses the standalone
     reducer, pins its Q/MMA geometry on the PDL call: same kernel geometry and
     fanout, PDL added."""
-    if splits <= 0 and not config_fields and not launch_fields:
-        yield
-        return
     from sglang.srt.layers.attention import trtllm_mha_prims_ts_fi as pts_fi
 
-    # The planner imports make_decode_config lazily from kernel.selection and
-    # memoizes resolve_decode_launch_spec (functools.cache).
-    selection = pts_fi.module("selection")
-    launch_spec = pts_fi.module("launch").resolve_decode_launch_spec
-    original = selection.make_decode_config
+    original = pts_fi.module("selection").make_decode_config
+    if splits <= 0 and not config_fields and not launch_fields:
+        return original
     fields = dict(config_fields)
     fields.update(launch_fields)
     auto_mode = not split_kv_mode
@@ -350,21 +341,7 @@ def forced_kv_splits(
             )
         return original(*args, **kwargs)
 
-    launch_spec.cache_clear()
-    selection.make_decode_config = make_decode_config
-    try:
-        yield
-    finally:
-        selection.make_decode_config = original
-        launch_spec.cache_clear()
-
-
-@contextlib.contextmanager
-def _stacked(*contexts):
-    with contextlib.ExitStack() as stack:
-        for context in contexts:
-            stack.enter_context(context)
-        yield
+    return make_decode_config
 
 
 class PrimsTSVerifyAttention:
@@ -389,9 +366,11 @@ class PrimsTSVerifyAttention:
         strict: bool = False,
         padded_rows: bool = False,
     ) -> None:
-        from flashinfer.attention import prims_ts
+        from sglang.srt.layers.attention.trtllm_mha_prims_ts_early import (
+            packaged_decode,
+        )
 
-        self._prims_ts = prims_ts
+        self._prims_ts = packaged_decode()
         self.families: dict[str, PrimsTSFamily] = {f.name: f for f in families}
         # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT: a family that would fall back to
         # trtllm-gen (plan / run failure, an uncovered call, a graph captured
@@ -401,6 +380,7 @@ class PrimsTSVerifyAttention:
         # rows past batch * q_len (the eager MLP-sync padding) runs its real rows;
         # the pad rows of the output are zero.
         self.padded_rows = padded_rows
+        self.packed_draft = None
         self.device = torch.device(device)
         self.page_size = page_size
         self.max_kv_len = max_kv_len
@@ -460,34 +440,32 @@ class PrimsTSVerifyAttention:
             self._logged.add(key)
             logger.info(msg, *args)
 
-    def _forced(self, fam: PrimsTSFamily, batch_size: int, q_len: int = 0):
-        forced = forced_kv_splits(
-            fam.splits_for(batch_size, q_len),
+    def _policy(
+        self, fam: PrimsTSFamily, batch_size: int, q_len: int, *, postinit=False
+    ):
+        splits = fam.splits_for(batch_size, q_len)
+        make_config = forced_kv_splits(
+            splits,
             fam.split_kv_mode,
             fam.fields_for(batch_size, q_len),
             fam.min_loop_iters,
             fam.launch_fields,
         )
-        contexts = [forced]
-        if fam.early_trigger and fam.uses_pdl():
-            from sglang.srt.layers.attention.trtllm_mha_prims_ts_early import (
-                early_release,
-            )
-
-            contexts.append(early_release())
+        reducer, key = None, ()
         if fam.reducer:
             from sglang.srt.layers.attention.trtllm_mha_prims_ts_reducer import (
                 parse_reducer_mode,
                 wide_reducer,
             )
 
-            contexts.append(
-                wide_reducer(
-                    parse_reducer_mode(fam.reducer),
-                    fam.splits_for(batch_size, q_len),
-                )
-            )
-        return forced if len(contexts) == 1 else _stacked(*contexts)
+            reducer, key = wide_reducer(parse_reducer_mode(fam.reducer), splits)
+        return self._prims_ts.DecodePolicy(
+            make_config=make_config,
+            early_release=fam.early_trigger and fam.uses_pdl(),
+            reducer=reducer,
+            reducer_key=key,
+            swa_postinit=postinit,
+        )
 
     def _plan_note(self, wrapper, fam: PrimsTSFamily) -> str:
         """Extra text for a family's first plan line: the planned config's own
@@ -506,7 +484,9 @@ class PrimsTSVerifyAttention:
             return "; planned launch fields ?"
 
     # -------------------------------------------------------------- workspace
-    def _workspace_size(self, fam: PrimsTSFamily, batch_size: int, q_len: int) -> int:
+    def _workspace_size(
+        self, fam: PrimsTSFamily, batch_size: int, q_len: int, policy
+    ) -> int:
         q_dtype, kv_dtype = self._dtypes(fam)
         return int(
             self._prims_ts.get_prims_ts_batch_decode_workspace_size(
@@ -516,6 +496,7 @@ class PrimsTSVerifyAttention:
                 fam.head_dim,
                 self.page_size,
                 self.max_kv_len,
+                decode_policy=policy,
                 seq_len_q=q_len,
                 q_dtype=q_dtype,
                 kv_dtype=kv_dtype,
@@ -532,6 +513,11 @@ class PrimsTSVerifyAttention:
         if self._workspace_bound or max_batch_size < 1 or q_len < 1:
             return
         sizes = [0]
+        packed = self.packed_draft
+        if packed is not None and packed.covers("swa", min(max_batch_size, 64), q_len):
+            sizes.append(
+                packed.configure(self, min(max_batch_size, 64), q_len, size_only=True)
+            )
         for name, fam in list(self.families.items()):
             if not self._family_fits(fam, q_len):
                 continue
@@ -543,8 +529,8 @@ class PrimsTSVerifyAttention:
             for attempt in range(3):
                 try:
                     for bs in batches:
-                        with self._forced(fam, bs, q_len):
-                            sizes.append(self._workspace_size(fam, bs, q_len))
+                        policy = self._policy(fam, bs, q_len)
+                        sizes.append(self._workspace_size(fam, bs, q_len, policy))
                     break
                 except Exception as e:  # noqa: BLE001 - experimental API
                     if attempt < 2 and self._retry_plan(name, e):
@@ -593,7 +579,7 @@ class PrimsTSVerifyAttention:
         for name in list(self.families):
             self._plan(name, batch_size, q_len)
 
-    def _plan(self, name: str, batch_size: int, q_len: int):
+    def _plan(self, name: str, batch_size: int, q_len: int, batches=_POSTINIT):
         key = (name, batch_size, q_len)
         wrapper = self._wrappers.get(key)
         if wrapper is not None:
@@ -615,36 +601,62 @@ class PrimsTSVerifyAttention:
                     q_len,
                 )
             return None
+        packed = self.packed_draft
+        if packed is not None and packed.covers(name, batch_size, q_len):
+            wrapper = packed.configure(self, batch_size, q_len, size_only=False)
+            self._wrappers[key] = wrapper
+            return wrapper
         splits = fam.splits_for(batch_size, q_len)
         q_dtype, kv_dtype = self._dtypes(fam)
         t0 = time.perf_counter()
+        postinit = False
         try:
             wrapper = self._prims_ts.BatchDecodePagedTSWrapper("HND")
-            with self._forced(fam, batch_size, q_len):
-                workspace = self._ensure_workspace(
-                    self._workspace_size(fam, batch_size, q_len)
+            if name == "swa" and q_len == 8 and fam.batch_splits and batches:
+                from sglang.srt.layers.attention import (
+                    trtllm_mha_prims_ts_postinit as swa,
                 )
-                wrapper.plan(
-                    self.device,
-                    batch_size,
-                    fam.num_qo_heads,
-                    fam.num_kv_heads,
-                    fam.head_dim,
-                    self.page_size,
-                    self.max_kv_len,
-                    max_q_len=q_len,
-                    q_dtype=q_dtype,
-                    kv_dtype=kv_dtype,
-                    out_dtype=self.out_dtype,
-                    mask_type=fam.mask_type,
-                    window_left=fam.window_left,
-                    workspace_buffer=workspace,
-                )
+
+                postinit = batch_size in swa.select_batches(batches, q_len)
+                if postinit and not swa.eligible(self, fam, batch_size, q_len):
+                    raise RuntimeError("Unsupported SWA postinit configuration")
+            decode_policy = self._policy(fam, batch_size, q_len, postinit=postinit)
+            workspace = self._ensure_workspace(
+                self._workspace_size(fam, batch_size, q_len, decode_policy)
+            )
+            wrapper.plan(
+                self.device,
+                batch_size,
+                fam.num_qo_heads,
+                fam.num_kv_heads,
+                fam.head_dim,
+                self.page_size,
+                self.max_kv_len,
+                decode_policy=decode_policy,
+                max_q_len=q_len,
+                q_dtype=q_dtype,
+                kv_dtype=kv_dtype,
+                out_dtype=self.out_dtype,
+                mask_type=fam.mask_type,
+                window_left=fam.window_left,
+                workspace_buffer=workspace,
+            )
+            if postinit:
+                swa.check_plan(self, wrapper, batch_size, q_len)
             if workspace is not None:
                 self._workspace_bound = True
         except Exception as e:  # noqa: BLE001 - experimental API
+            if postinit and not self.strict:
+                logger.warning(
+                    "SWA postinit plan(batch=%d, q_len=%d) failed (%r); keeping the "
+                    "default plan.",
+                    batch_size,
+                    q_len,
+                    e,
+                )
+                return self._plan(name, batch_size, q_len, "")
             if self._retry_plan(name, e):
-                return self._plan(name, batch_size, q_len)
+                return self._plan(name, batch_size, q_len, batches)
             self.disable(name, f"plan(batch={batch_size}, q_len={q_len}) failed: {e!r}")
             return None
         self._wrappers[key] = wrapper
@@ -728,6 +740,7 @@ class PrimsTSVerifyAttention:
         window_left: int,
         softmax_scale,
         output_scale,
+        packed_segments=None,
     ) -> Optional[torch.Tensor]:
         """Attention output [batch * q_len, heads, head_dim], or None when
         this call is not served (the caller then runs trtllm-gen)."""
@@ -779,14 +792,28 @@ class PrimsTSVerifyAttention:
         capturing = torch.cuda.is_current_stream_capturing()
         # Validate the first eager launch of each family once (it reads the
         # metadata back to the host): bindings, strides and lengths.
-        validate = not capturing and name not in self._validated
+        validate_key = name
+        options = {}
+        if self.packed_draft is not None:
+            if self.packed_draft.covers(name, batch_size, q_len) != (
+                packed_segments is not None
+            ):
+                raise RuntimeError("Prims-TS packed draft metadata mismatch")
+            if packed_segments is not None:
+                validate_key = "swa_packed"
+                offsets, seq_lens, page_table = packed_segments
+                options["qo_indptr"] = offsets
+        validate = not capturing and validate_key not in self._validated
         full_out = None
         if pad_rows:
             full_out = self._padded_output(
                 name, q, rows, pad_rows, batch_size, q_len, num_qo_heads, head_dim
             )
             q = q[:rows]
-        q = q.reshape(batch_size, q_len, num_qo_heads, head_dim)
+        if packed_segments is None:
+            q = q.reshape(batch_size, q_len, num_qo_heads, head_dim)
+        else:
+            q = q.reshape(rows, num_qo_heads, head_dim)
         if not q.is_contiguous():
             q = q.contiguous()
         out = (
@@ -804,6 +831,7 @@ class PrimsTSVerifyAttention:
                 output_scale=float(output_scale),
                 out=out,
                 validate=validate,
+                **options,
             )
         except Exception as e:  # noqa: BLE001 - experimental API
             if capturing:
@@ -811,7 +839,7 @@ class PrimsTSVerifyAttention:
             self.disable(name, f"run(batch={batch_size}, q_len={q_len}) failed: {e!r}")
             return None
         if validate:
-            self._validated.add(name)
+            self._validated.add(validate_key)
         if full_out is not None:
             return full_out
         return out.view(-1, num_qo_heads, head_dim)

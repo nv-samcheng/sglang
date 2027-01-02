@@ -102,6 +102,54 @@ class ShmHostTensorAllocator(HostTensorAllocator):
         self.fds = []
 
 
+class FabricHostTensorAllocator(HostTensorAllocator):
+    """Places each K/V plane of a host pool in local or remote host DRAM."""
+
+    def __init__(self):
+        super().__init__()
+        self.mappings = []
+        self.planes = None  # (k_planes, v_planes)
+
+    def allocate(self, dims: tuple, dtype: torch.dtype, device: str) -> torch.Tensor:
+        raise NotImplementedError(
+            "SGLANG_OPT_HICACHE_FABRIC_LENDERS supports plain MHA host pools only."
+        )
+
+    def allocate_layers(self, layers: int, plane_dims: tuple, dtype: torch.dtype):
+        """Returns the local backing tensors; planes land in ``self.planes``."""
+        from sglang.srt.mem_cache.pool_host.fabric_host import (
+            FabricMapping,
+            allocate_layers,
+        )
+
+        def alloc_local(dims, dtype):
+            return alloc_with_host_register(
+                dims, dtype, "cpu", True, HostTensorAllocator()
+            )
+
+        ks, vs, backing = allocate_layers(layers, plane_dims, dtype, alloc_local)
+        self.planes = (ks, vs)
+        self.mappings = [b for b in backing if isinstance(b, FabricMapping)]
+        return [b for b in backing if not isinstance(b, FabricMapping)]
+
+    def release(self) -> None:
+        self.planes = None
+        while self.mappings:
+            self.mappings.pop().close()
+
+
+def fabric_remote_bytes(allocator) -> int:
+    """Unmapped remote bytes this rank may still add to its host budget."""
+    if not (
+        allocator is FabricHostTensorAllocator
+        or isinstance(allocator, FabricHostTensorAllocator)
+    ):
+        return 0
+    from sglang.srt.mem_cache.pool_host.fabric_host import get_borrower
+
+    return get_borrower().remote_left
+
+
 def _get_allocator_class_from_storage(
     allocator_type: str,
 ) -> type[HostTensorAllocator]:
@@ -131,6 +179,8 @@ def _get_allocator_class_from_storage(
         return UMBPHostTensorAllocator
     if allocator_type == "shm":
         return ShmHostTensorAllocator
+    if allocator_type == "fabric":
+        return FabricHostTensorAllocator
     if allocator_type == "tensorcast":
         from sglang.srt.mem_cache.storage.tensorcast_store.host_allocator import (
             tensorcast_host_allocator_class_from_runtime,
@@ -180,6 +230,13 @@ def get_allocator_type() -> str:
     """The host-allocator kind the published HiCache configuration asks for."""
 
     backend = get_memory().hicache_storage_backend
+    if envs.SGLANG_OPT_HICACHE_FABRIC_LENDERS.get():
+        if backend:
+            raise ValueError(
+                "SGLANG_OPT_HICACHE_FABRIC_LENDERS cannot be combined with "
+                "--hicache-storage-backend"
+            )
+        return "fabric"
     if backend == "shm":
         return "shm"
     if backend == "dynamic":

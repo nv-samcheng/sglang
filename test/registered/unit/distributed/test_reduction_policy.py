@@ -205,6 +205,42 @@ class TestDecision(_EnvCase):
 class TestUpcastNumerics(_EnvCase):
     """A BF16 ring rounds after every hop; the FP32 copy rounds once."""
 
+    def test_explicit_guards_keep_torch_intact_and_sum_once(self):
+        class DeviceTensor(torch.Tensor):
+            @property
+            def is_cuda(self):
+                return True
+
+        def all_reduce(tensor, **kwargs):
+            tensor.add_(1).sub_(256)
+
+        def reduce_scatter(output, tensors, **kwargs):
+            output.copy_(tensors[0] + tensors[1] + tensors[2])
+
+        dist = types.SimpleNamespace(
+            all_reduce=all_reduce, reduce_scatter=reduce_scatter
+        )
+        sums = types.SimpleNamespace(**dict(rp._guarded_sums(dist)))
+        parts = [
+            torch.tensor([n], dtype=torch.bfloat16).as_subclass(DeviceTensor)
+            for n in (256, 1, -256)
+        ]
+        x = parts[0].clone()
+        sums.all_reduce(x)
+        self.assertEqual(x.item(), 1)
+        sums.reduce_scatter(x, parts)
+        self.assertEqual(x.item(), 1)
+        self.assertIs(dist.all_reduce, all_reduce)
+        self.assertIs(dist.reduce_scatter, reduce_scatter)
+
+        with patch.object(rp, "ERGO_STRICT_RUNTIME", True):
+            original = torch.distributed.all_reduce
+            rp.install_and_log()
+            self.assertIs(torch.distributed.all_reduce, original)
+            self.set_env(SGLANG_REDUCTION_FP32_STRICT="0")
+            with self.assertRaises(rp.ReductionPolicyError):
+                rp.install_and_log()
+
     def test_fp32_accumulation_rounds_once(self):
         g = torch.Generator().manual_seed(0)
         parts = [

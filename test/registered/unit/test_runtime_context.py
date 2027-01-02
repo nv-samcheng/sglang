@@ -36,6 +36,9 @@ from sglang.srt.arg_groups.overrides import (
 from sglang.srt.arg_groups.overrides import (
     resolution_result,
 )
+from sglang.srt.distributed import bootstrap
+from sglang.srt.distributed.device_communicators import custom_all_reduce_utils
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     ParallelContext,
     SpawnRanks,
@@ -2409,37 +2412,56 @@ class TestTheParallelPhase(CustomTestCase):
         attn_tp_group.all_reduce.assert_called_once()
         tp_group.all_reduce.assert_not_called()
 
-    def test_building_twice_is_refused(self):
-        from sglang.srt.distributed import bootstrap
-
+    def _bootstrap_cpu(self, *, enable_p2p_check=False):
         bootstrap.reset_parallel_initialised()
         self.addCleanup(bootstrap.reset_parallel_initialised)
+        reset_context()
+        self.addCleanup(reset_context)
+        args = ServerArgs(
+            model_path="dummy", device="cpu", enable_p2p_check=enable_p2p_check
+        )
+        publish(args, role="test", ranks=SpawnRanks(world_rank=0))
         with (
             patch.object(bootstrap, "_resolve_backend", return_value="gloo"),
             patch.object(bootstrap, "_resolve_dist_init_method", return_value="env://"),
             patch.object(bootstrap, "_set_all_reduce_flags"),
             patch.object(bootstrap, "_init_parallel_groups"),
-            patch.object(bootstrap, "monkey_patch_p2p_access_check"),
             patch.object(bootstrap, "_init_cpu_threads_env"),
             patch.object(bootstrap, "_bind_threads_if_cpu", return_value=None),
             patch.object(bootstrap, "maybe_init_shared_mooncake_transfer_engine"),
         ):
-            reset_context()
-            self.addCleanup(reset_context)
-            publish(
-                ServerArgs(model_path="dummy"),
-                role="test",
-                ranks=SpawnRanks(world_rank=0),
+            bootstrap.init_parallel_runtime(
+                server_args=args, device="cpu", dist_port=12345
             )
-            kwargs = dict(
-                server_args=ServerArgs(model_path="dummy"),
-                device="cpu",
-                dist_port=12345,
+        return args
+
+    def test_building_twice_is_refused(self):
+        args = self._bootstrap_cpu()
+        with self.assertRaises(RuntimeError) as caught:
+            bootstrap.init_parallel_runtime(
+                server_args=args, device="cpu", dist_port=12345
             )
-            bootstrap.init_parallel_runtime(**kwargs)
-            with self.assertRaises(RuntimeError) as caught:
-                bootstrap.init_parallel_runtime(**kwargs)
         self.assertIn("ran twice", str(caught.exception))
+
+    def test_p2p_policy_does_not_leak_to_the_next_launch(self):
+        """A launch assuming peer access must not mask a later failed IPC check."""
+        with (
+            patch.object(
+                custom_all_reduce_utils, "_gpu_p2p_access_cache", {"0->1": False}
+            ),
+            envs.SGLANG_SKIP_P2P_CHECK.override(False),
+        ):
+            self._bootstrap_cpu()
+            self.assertTrue(custom_all_reduce_utils.can_p2p(0, 2))
+            with (
+                envs.SGLANG_SKIP_P2P_CHECK.override(True),
+                patch("torch.cuda.can_device_access_peer", return_value=False),
+            ):
+                self.assertFalse(custom_all_reduce_utils.can_p2p(0, 2))
+            bootstrap.reset_parallel_initialised()
+            self.assertFalse(custom_all_reduce_utils.can_p2p(0, 2))
+            self._bootstrap_cpu(enable_p2p_check=True)
+            self.assertFalse(custom_all_reduce_utils.can_p2p(0, 2))
 
 
 class TestWhoAnswersDuringADraftScope(CustomTestCase):

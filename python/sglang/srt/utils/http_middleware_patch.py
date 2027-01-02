@@ -1,11 +1,4 @@
-"""
-Fix @app.middleware("http") whose BaseHTTPMiddleware call_next replaces
-ASGI ``receive``, breaking request.is_disconnected() and preventing
-non-streaming request abort on client disconnect.
-
-patch_app_http_middleware(app) replaces @app.middleware("http") with a
-version whose call_next passes ``receive`` through untouched.
-"""
+"""HTTP metrics middleware that preserves client disconnect notifications."""
 
 from __future__ import annotations
 
@@ -48,20 +41,3 @@ class _PureASGIDispatch:
             return _SentResponse(status_code)
 
         await self.dispatch(request, call_next)
-
-
-def patch_app_http_middleware(app):
-    """Replace @app.middleware("http") with a fixed-call_next version."""
-    _orig = app.middleware
-
-    def _fixed(middleware_type):
-        if middleware_type == "http":
-
-            def decorator(fn):
-                app.add_middleware(_PureASGIDispatch, dispatch=fn)
-                return fn
-
-            return decorator
-        return _orig(middleware_type)
-
-    app.middleware = _fixed

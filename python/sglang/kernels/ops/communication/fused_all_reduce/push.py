@@ -659,6 +659,10 @@ def ergo_moe_out_all_reduce_norm_residual_norm(
     return residual_out, next_input
 
 
+# SGLANG_OPT_ERGO_PE_RAW_PRELOAD, read on first use.
+_PE_RAW_PRELOAD: Optional[int] = None
+
+
 def ergo_pe_raw_moe_out_all_reduce_norm_residual_norm(
     comm: Communicator,
     shared: torch.Tensor,
@@ -685,14 +689,34 @@ def ergo_pe_raw_moe_out_all_reduce_norm_residual_norm(
     next_input = torch.empty_like(shared)
     if shared.shape[0] == 0:
         return residual_out, next_input
-    _module(
-        "ergo_norm",
-        "ergo_pe_raw_moe_out_all_reduce_norm_residual_norm",
-        comm.world_size,
-        shared.shape[1],
-        cluster_size,
-        trigger_after_push,
-    ).run(
+    global _PE_RAW_PRELOAD
+    if _PE_RAW_PRELOAD is None:
+        from sglang.srt.environ import envs
+
+        _PE_RAW_PRELOAD = envs.SGLANG_OPT_ERGO_PE_RAW_PRELOAD.get()
+        if not 0 <= _PE_RAW_PRELOAD <= 8:
+            raise ValueError("SGLANG_OPT_ERGO_PE_RAW_PRELOAD must be in 0..8")
+    if _PE_RAW_PRELOAD:
+        module = _module(
+            "ergo_norm_pre",
+            "ergo_pe_raw_pre_moe_out_all_reduce_norm_residual_norm",
+            comm.world_size,
+            shared.shape[1],
+            cluster_size,
+            trigger_after_push,
+            _PE_RAW_PRELOAD,
+            1,
+        )
+    else:
+        module = _module(
+            "ergo_norm",
+            "ergo_pe_raw_moe_out_all_reduce_norm_residual_norm",
+            comm.world_size,
+            shared.shape[1],
+            cluster_size,
+            trigger_after_push,
+        )
+    module.run(
         comm,
         shared,
         pe_raw["y"],
@@ -780,6 +804,72 @@ def ergo_megamoe_out_split_norm_residual_norm(
     ).run(
         comm,
         routed,
+        residual,
+        shared_norm_weight,
+        branch_norm_weight,
+        branch_coefficient,
+        residual_coefficient,
+        next_norm_weight,
+        residual_out,
+        next_input,
+        float(eps),
+    )
+    return residual_out, next_input
+
+
+def ergo_pe8_raw_moe_out_all_reduce_norm_residual_norm(
+    comm: Communicator,
+    shared: torch.Tensor,
+    pe_raw: dict[str, Any],
+    residual: torch.Tensor,
+    *,
+    shared_norm_weight: torch.Tensor,
+    branch_norm_weight: torch.Tensor,
+    branch_coefficient: torch.Tensor,
+    residual_coefficient: torch.Tensor,
+    next_norm_weight: torch.Tensor,
+    eps: float,
+    cluster_size: int,
+    trigger_after_push: bool = False,
+    mixed: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """TP8 raw experts with FP32 routed partials and a single BF16 cast after reduction.
+
+    Each contribution is BF16(y * gain) times the FP32 routing weight and inverse
+    RMS. Summing per rank before combining ranks changes the FP32 addition order.
+    The shared branch can reduce at a rotating owner. Both norms are unchanged.
+    The flattened raw outputs use [64, tokens, 8192] and [64, tokens, 64]
+    with tokens in (8, 16). Gain is [64, 8192] and meta holds eight picks
+    per physical token. V2 allocates 49152 push bytes per logical row.
+    """
+    if comm.world_size != 8 or shared.shape[1] != 8192 or cluster_size != 8:
+        raise ValueError("Ergo PE8 requires TP8, H8192 and a cluster of eight CTAs")
+    tokens = pe_raw["y"].numel() // (64 * 8192)
+    if tokens not in (8, 16) or shared.shape[0] > tokens:
+        raise ValueError(
+            "Ergo PE8 requires physical width 8 or 16 covering every shared row"
+        )
+    residual_out = torch.empty_like(residual)
+    next_input = torch.empty_like(shared)
+    if shared.shape[0] == 0:
+        return residual_out, next_input
+    _module(
+        "pe8_norm",
+        "ergo_pe8_raw_moe_out_all_reduce_norm_residual_norm",
+        comm.world_size,
+        shared.shape[1],
+        cluster_size,
+        trigger_after_push,
+        tokens,
+        mixed,
+    ).run(
+        comm,
+        shared,
+        pe_raw["y"],
+        pe_raw["ssq"],
+        pe_raw["gain"],
+        pe_raw["meta"],
+        float(pe_raw["eps"]),
         residual,
         shared_norm_weight,
         branch_norm_weight,

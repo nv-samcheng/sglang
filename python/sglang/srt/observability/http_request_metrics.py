@@ -1,6 +1,7 @@
 from typing import Dict, Optional, Tuple
 
 from sglang.srt.constants import ROUTING_KEY_HEADER
+from sglang.srt.utils.http_middleware_patch import _PureASGIDispatch
 
 
 class RefCountedGauge:
@@ -68,13 +69,7 @@ def init_http_request_metrics():
 
 def add_http_request_metrics_middleware(app):
     """Records nothing until init_http_request_metrics() runs in this process."""
-    # Fix: replace BaseHTTPMiddleware's call_next with a pure ASGI version
-    # that passes `receive` through, so request.is_disconnected() keeps working.
-    from sglang.srt.utils.http_middleware_patch import patch_app_http_middleware
 
-    patch_app_http_middleware(app)
-
-    @app.middleware("http")
     async def track_http_status_code(request, call_next):
         metrics = _http_request_metrics
         if metrics is None:
@@ -105,6 +100,9 @@ def add_http_request_metrics_middleware(app):
             metrics.requests_active.labels(endpoint=path, method=method).dec()
             if routing_key:
                 metrics.routing_keys_active.dec(routing_key)
+
+    # Preserve the ASGI receive channel for disconnect detection during inference.
+    app.add_middleware(_PureASGIDispatch, dispatch=track_http_status_code)
 
 
 # https://github.com/blueswen/fastapi-observability/blob/132a3c576f8b09e5311c68bd553215013bc75685/fastapi_app/utils.py#L98

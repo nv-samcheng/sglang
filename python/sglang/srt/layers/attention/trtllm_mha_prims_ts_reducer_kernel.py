@@ -42,8 +42,13 @@ import cutlass.cute as cute
 from cuda.bindings import driver as cuda_drv
 from cutlass import Float32, Int32, Int64
 from cutlass.experimental import primitives as prims
+from sgl_nvidia_mega.ergo.prims_ts.reduction import (
+    decode_gen_parallel_separate_reduction_kernel as _stock_kernel,
+)
+from sgl_nvidia_mega.ergo.prims_ts.reduction import (
+    launch_separate_reduction as _stock_launch,
+)
 
-from sglang.srt.layers.attention import trtllm_mha_prims_ts_early as _early
 from sglang.srt.layers.attention import trtllm_mha_prims_ts_fi as _fi
 
 # FlashInfer 0.7.7's Prims-TS decode internals (see trtllm_mha_prims_ts_fi).
@@ -76,10 +81,6 @@ unpack_normalized_vec8 = _lse.unpack_normalized_vec8
 _reduction_active_splits_kv = _red.reduction_active_splits_kv
 _separate_workspace_row_offset = _red.separate_workspace_row_offset
 _store_parallel_reduction_output = _red.store_parallel_reduction_output
-
-# FlashInfer's launch, captured at import (before any patching).
-_stock_launch = _red.launch_separate_reduction
-_stock_kernel = _red.decode_gen_parallel_separate_reduction_kernel
 
 
 def wide_supported(cfg: FmhaDecodeConfig) -> bool:
@@ -169,10 +170,7 @@ def wide_parallel_reduction_kernel(
     global_lse = Float32(-Float32.inf)
 
     prims.griddepcontrol(kind=prims.GridDepAction.WAIT)
-    if cutlass.const_expr(
-        not early_trigger
-        and (getattr(cfg, "early_launch_dependents", False) or _early.active())
-    ):
+    if cutlass.const_expr(not early_trigger and cfg.early_launch_dependents):
         # As FlashInfer's reducer with patch 0004 (SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_
         # EARLY_TRIGGER): release the next grid once the attention grid has
         # completed; its own wait still covers this reducer's stores.

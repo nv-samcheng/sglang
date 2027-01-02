@@ -6,7 +6,7 @@
   _init_q_precision_policy refuses native FP4 KV on trtllm-gen under it.
 - The trtllm-gen transform-mode kwargs only for a BF16 Q over FP8 K/V.
 - Per-layer KV dtypes and BMM scales with a BF16 window sub-pool next to an FP8 pool.
-- The k_only V-swizzle fix's kernelParams.h patch text (CPU), its self-test (sm_10x).
+- Detection of a mis-swizzled V row (CPU) and the actual K-only self-test (sm_10x).
 - GPU (skipped without CUDA): gather_dequant_fp8_pages is exact and its table
   addresses the scratch pages.
 
@@ -147,30 +147,19 @@ class TestLayerDtypes(CustomTestCase):
         self.assertEqual(b.layer_kv_dtype(types.SimpleNamespace(layer_id=3)), FP8)
 
 
-class TestKOnlyFixPatch(CustomTestCase):
-    def test_patch_text(self):
+class TestKOnlyLayout(CustomTestCase):
+    def test_rejects_permuted_v_columns(self):
         from sglang.srt.layers.attention import trtllm_gen_konly_fix as fix
 
-        text = (
-            "x\n"
-            + fix._ANCHOR_SWIZZLE
-            + "y "
-            + fix._ANCHOR_RESHAPE
-            + " z\n"
-            + fix._ANCHOR_TMA_V
-            + "\n"
-        )
-        out = fix._patched_kernel_params(text)
-        self.assertIn(
-            "bool const swizzleV{swizzleKv || kernelMeta.mEnablesBf16QFp8KvKOnlyTransform};",
-            out,
-        )
-        self.assertIn("!swizzleKv && !swizzleV &&", out)
-        self.assertIn(
-            "/*swizzled = */ swizzleV, /*unpack4b = */ storeTransformedKvInTmem);", out
-        )
-        self.assertEqual(fix._patched_kernel_params(out), out)
-        self.assertIsNone(fix._patched_kernel_params("no anchors"))
+        def one_hot(*, query, kv_cache, **kwargs):
+            k, v = kv_cache
+            row = k[0, 0, :, 0].float().argmax()
+            out = v[0, 0, row].to(query.dtype).expand_as(query)
+            return out.roll(16, -1) if row == 37 else out
+
+        with mock.patch.object(fix, "trtllm_gen_decode", one_hot):
+            with self.assertRaisesRegex(RuntimeError, "V row 37"):
+                fix._self_test(torch.device("cpu"))
 
 
 @unittest.skipUnless(
@@ -185,7 +174,7 @@ class TestKOnlyFixGpu(CustomTestCase):
             )
         except Exception as e:  # noqa: BLE001
             raise unittest.SkipTest(repr(e))
-        self.assertIn("fmha_gen_sgl_konly1", ensure_konly_fmha(torch.device("cuda", 0)))
+        self.assertIn("fmha_gen_sgl_konly2", ensure_konly_fmha(torch.device("cuda", 0)))
 
 
 @unittest.skipUnless(_FP8_GPU, "needs an FP8 (sm_89+) GPU")

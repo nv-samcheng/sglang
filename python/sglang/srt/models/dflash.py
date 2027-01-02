@@ -49,6 +49,7 @@ from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     sharded_weight_loader,
 )
+from sglang.srt.models import ergo_draft
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.utils import keeps_no_quant_config
 from sglang.srt.runtime_context import get_forward, get_parallel, get_spec
@@ -1078,6 +1079,8 @@ class DFlashDraftModel(nn.Module):
         # SGLANG_OPT_DFLASH_AR_NORM_FUSION: the TP group's push workspace lease, or
         # None when the layers keep their unfused all-reduces.
         self._ar_norm_lease = self._request_ar_norm_lease(hidden_size)
+        self._ergo_draft = None
+        self._ergo_draft_pending = ergo_draft.ENABLED
 
         # Project per-token target context features:
         # concat(K * hidden_size) -> hidden_size, where K is the number of target-layer
@@ -1316,6 +1319,20 @@ class DFlashDraftModel(nn.Module):
         get_embedding: bool = False,
         pp_proxy_tensors=None,
     ) -> LogitsProcessorOutput:
+        if ergo_draft.ENABLED:
+            draft = ergo_draft.for_forward(self, input_ids)
+            if (
+                draft is not None
+                and input_embeds is None
+                and not get_embedding
+                and pp_proxy_tensors is None
+                and forward_batch.forward_mode.is_target_verify()
+            ):
+                hidden = draft.forward(input_ids, positions, forward_batch)
+                if hidden is not None:
+                    return LogitsProcessorOutput(
+                        next_token_logits=None, hidden_states=hidden
+                    )
         if input_embeds is None:
             if self.embed_tokens is not None:
                 input_embeds = self.embed_tokens(input_ids)

@@ -26,29 +26,10 @@ from sglang.srt.utils.common import torch_release
 from sglang.srt.utils.device import is_musa
 
 __all__ = [
-    "monkey_patch_p2p_access_check",
     "broadcast_pyobj",
     "point_to_point_pyobj",
     "init_custom_process_group",
 ]
-
-
-def monkey_patch_p2p_access_check():
-    """
-    Monkey patch the slow p2p access check.
-    NOTE: We assume the p2p access is always allowed, which can be wrong for some setups.
-    """
-
-    import sglang.srt.distributed.device_communicators.custom_all_reduce_utils as tgt
-
-    setattr(tgt, "gpu_p2p_access_check", lambda *arg, **kwargs: True)
-
-    # Suppress the warnings from this delete function when using sglang.benchmark.model_batch
-    from sglang.srt.distributed.device_communicators.custom_all_reduce import (
-        CustomAllreduce,
-    )
-
-    setattr(CustomAllreduce, "__del__", lambda *args, **kwargs: None)
 
 
 # Size codes that stand alone for an empty list or dict: no payload follows and

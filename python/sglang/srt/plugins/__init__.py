@@ -15,7 +15,7 @@ from collections.abc import Callable
 from importlib.metadata import entry_points
 from typing import Any
 
-from sglang.srt.environ import envs
+from sglang.srt.environ import ERGO_STRICT_RUNTIME, envs
 from sglang.srt.plugins.hook_registry import (
     HookRegistry,
     HookSource,
@@ -30,6 +30,13 @@ GENERAL_PLUGINS_GROUP = "sglang.srt.plugins"
 
 # Guard against multiple loads in the same process
 _plugins_loaded = False
+
+
+def _check_strict_runtime() -> None:
+    if envs.SGLANG_PLUGINS.get():
+        raise RuntimeError("Ergo strict runtime disallows SGLANG_PLUGINS")
+    if HookRegistry._hooks or HookRegistry._patched:
+        raise RuntimeError("Ergo strict runtime disallows registered hooks")
 
 
 def load_plugins_by_group(
@@ -48,6 +55,10 @@ def load_plugins_by_group(
     Returns:
         Dictionary mapping plugin name to ``(callable, dist_name)``.
     """
+    if ERGO_STRICT_RUNTIME and group == GENERAL_PLUGINS_GROUP:
+        _check_strict_runtime()
+        return {}
+
     # SGLANG_PLUGINS whitelist (comma-separated plugin names)
     allowed_set: set[str] | None = None
     allowed_str = envs.SGLANG_PLUGINS.get()
@@ -117,6 +128,10 @@ def load_plugins():
     This should be called early in every process (main, engine core, workers).
     """
     global _plugins_loaded
+    if ERGO_STRICT_RUNTIME:
+        # Kernel wheels can advertise unrelated plugins. Never import them or apply hooks.
+        _check_strict_runtime()
+        return
     if _plugins_loaded:
         return
     _plugins_loaded = True

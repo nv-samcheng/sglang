@@ -64,6 +64,7 @@ def _fake_model(lease=True, split_ok=True):
     )
     return SimpleNamespace(
         ar_norm_lease=lease_ if lease else None,
+        ar_norm_row_bytes=4 * 8192,
         shared_split_ok=split_ok,
         config=SimpleNamespace(hidden_size=8192),
     )

@@ -22,6 +22,7 @@ from sglang.srt.environ import envs
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
 )
+from sglang.srt.runtime_context import get_flags
 from sglang.srt.utils import (
     get_bool_env_var,
     is_cuda,
@@ -69,6 +70,8 @@ class CustomAllreduce:
         is bind to a unique device, and all communicators in this group
         are in the same node.
         """
+        # Implicit close consults process groups that may already be gone at exit.
+        self._close_on_del = not get_flags().assume_p2p_access
         self._IS_CAPTURING = False
         self.disabled = True  # This can be modified in-place by context manager in piecewise cuda graph runner
         self.original_disabled = True  # To store the original state
@@ -392,7 +395,8 @@ class CustomAllreduce:
             self._ptr = 0
 
     def __del__(self):
-        self.close()
+        if self._close_on_del:
+            self.close()
 
 
 def dispatch_custom_allreduce(

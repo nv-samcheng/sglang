@@ -10,12 +10,15 @@ Run:  python -m pytest test/registered/unit/plugins/test_load_plugins.py -v
 
 from unittest.mock import MagicMock, patch
 
+from sglang.srt.environ import envs
 from sglang.srt.plugins import (
+    GENERAL_PLUGINS_GROUP,
     _current_plugin_source,
     _get_excluded_dists,
     load_plugins,
     load_plugins_by_group,
 )
+from sglang.srt.plugins.hook_registry import HookRegistry
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -51,6 +54,34 @@ class TestLoadPlugins(CustomTestCase):
 
     def tearDown(self):
         _reset_plugins_loaded()
+
+    @patch("sglang.srt.plugins.ERGO_STRICT_RUNTIME", True)
+    def test_strict_runtime_ignores_installed_general_plugins(self):
+        """An installed kernel wheel's entry point must not block startup or run."""
+        ep = _make_ep("nvidia_megakernel")
+        with (
+            patch("sglang.srt.plugins.entry_points", return_value=[ep]),
+            envs.SGLANG_PLUGINS.override(""),
+        ):
+            load_plugins()
+            self.assertEqual(load_plugins_by_group(GENERAL_PLUGINS_GROUP), {})
+            ep.load.assert_not_called()
+
+    @patch("sglang.srt.plugins.ERGO_STRICT_RUNTIME", True)
+    def test_strict_runtime_rechecks_requests_and_hooks(self):
+        """A repeated load must not silently accept a forbidden plugin or hook."""
+        with envs.SGLANG_PLUGINS.override("extra"):
+            for _ in range(2):
+                with self.assertRaisesRegex(RuntimeError, "SGLANG_PLUGINS"):
+                    load_plugins()
+        with envs.SGLANG_PLUGINS.override(""):
+            load_plugins()
+            with patch.dict(HookRegistry._hooks, {"test.target": []}):
+                with self.assertRaisesRegex(RuntimeError, "registered hooks"):
+                    load_plugins()
+            with patch.object(HookRegistry, "_patched", {"test.target"}):
+                with self.assertRaisesRegex(RuntimeError, "registered hooks"):
+                    load_plugins()
 
     @patch("sglang.srt.plugins.HookRegistry")
     @patch("sglang.srt.plugins.envs")

@@ -70,11 +70,20 @@
 #ifndef ERGO_PE_RAW_TAIL
 #define ERGO_PE_RAW_TAIL 0
 #endif
+#if defined(ERGO_PE_PRUNE_FC2) && !(ERGO_PE_SM103 && ERGO_PE_PDL && ERGO_PE_RAW_TAIL)
+#error "ERGO_PE_PRUNE_FC2 requires the sm_103 raw-tail PDL build"
+#endif
 #if ERGO_PE_RAW_TAIL && !ERGO_PE_LOCAL
 #error "ERGO_PE_RAW_TAIL is an option of the ERGO_PE_LOCAL build"
 #endif
 // Each build has its own names (the host code's inline statics and the kernel symbol are not shared between builds).
-#if ERGO_PE_PDL && ERGO_PE_RAW_TAIL
+#if defined(ERGO_PE_MEGA_SCALE)
+#if !(ERGO_PE_SM103 && ERGO_PE_PDL && ERGO_PE_RAW_TAIL && ERGO_PE_LOCAL)
+#error "ERGO_PE_MEGA_SCALE requires the SM103 local raw-tail PDL build"
+#endif
+#define ergo_persistent ergo_persistent_fast_raw_pdl_mega
+#define ErgoPersistentExperts ErgoPersistentExpertsFastRawPdlMega
+#elif ERGO_PE_PDL && ERGO_PE_RAW_TAIL
 #define ergo_persistent ergo_persistent_fast_raw_pdl
 #define ErgoPersistentExperts ErgoPersistentExpertsFastRawPdl
 #elif ERGO_PE_PDL && ERGO_PE_LOCAL
@@ -556,6 +565,18 @@ __device__ __forceinline__ uint32_t cvtE4m3x2(float lo, float hi)
     return r;
 }
 
+#if defined(ERGO_PE_MEGA_SCALE)
+// Match the two different scale boundaries of the MegaMoE path.
+// Input follows mega_moe_pre_dispatch. The ReLU-squared output follows
+// DeepGEMM get_e4m3_sf_and_sf_inv, including zero groups and FP32 rounding.
+template<bool Input>
+__device__ __forceinline__ int megaMxExp(float amax)
+{
+    float const scaled = Input ? fmaxf(amax, 1e-10f) / 448.0f : __fmul_rn(amax, 1.0f / 448.0f);
+    uint32_t const bits = __float_as_uint(scaled);
+    return static_cast<int>((bits >> 23) & 0xffu) - 127 + static_cast<int>((bits & 0x7fffffu) != 0);
+}
+#else
 // UE8M0 exponent of an MXFP8 group: ceil(log2(max(amax, 2^-120) / 448)), clamped to [-127, 127].
 // 448 = 1.75 x 2^8, so for amax = m 2^E (m in [1, 2)): ceil(log2(amax / 448)) = E - 8 + (m > 1.75); the same
 // integer as the fp32 division and ceil (the quotient is a power of two only when m = 1.75).
@@ -566,6 +587,7 @@ __device__ __forceinline__ int mxExp(float amax)
     return e < -127 ? -127 : (e > 127 ? 127 : e);
 }
 
+#endif
 // 2^-e for e in [-127, 126].
 __device__ __forceinline__ float pow2Neg(int e)
 {
@@ -1152,7 +1174,11 @@ __device__ __forceinline__ void quantBatch(uint8_t* sm, int t0, uint4 const (&v)
         {
             amax = fmaxf(amax, fabsf(f[j]));
         }
+#if defined(ERGO_PE_MEGA_SCALE)
+        int const e = megaMxExp<true>(amax);
+#else
         int const e = mxExp(amax);
+#endif
         float const sc = pow2Neg(e);
         uint32_t wd[8];
 #pragma unroll
@@ -1625,7 +1651,11 @@ __device__ __forceinline__ void fc1Epilogue(Params const& p, float const (&v)[8]
         float const r = fmaxf(v[t], 0.0f);
         float const hv = r * r;
         float const amax = warpMax(hv);
+#if defined(ERGO_PE_MEGA_SCALE)
+        int const e = megaMxExp<false>(amax);
+#else
         int const e = mxExp(amax);
+#endif
         float const s = pow2Neg(e);
         uint32_t const b = cvtE4m3x2(hv * s, 0.0f) & 0xffu;
         uint32_t w = b;
@@ -1685,10 +1715,13 @@ __device__ __forceinline__ void fc2Epilogue(Params const& p, uint8_t* ms, float 
         __stcg(p.ssq + (static_cast<size_t>(slot) * kTok + et) * kFc2Tiles + tile, s);
     }
     namedSync(1, 128);
+    // Raw-tail consumers wait for the grid. Only finalUnit polls yFlag.
+#if !defined(ERGO_PE_PRUNE_FC2)
     if (et == 0)
     {
         publish(p.yFlag + slot * kFc2Tiles + tile, epoch);
     }
+#endif
 }
 
 __device__ __forceinline__ void epilogueLoop(Params const& p, uint8_t* ms, uint32_t barBase, uint32_t tmem, Cut const& c,

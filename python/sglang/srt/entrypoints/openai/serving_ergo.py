@@ -195,17 +195,48 @@ _SPEAKER_LABELS = dict(zip(_SPK_K, _SPK_V))
 # encode_messages tokenizes each message text on its own, so the cached ids of a text
 # are exactly those a fresh encode gives. LRU keyed by (tokenizer path, text), bounded
 # by total cached tokens (SGLANG_ERGO_TOKEN_CACHE_MAX_TOKENS; 0 disables it).
-_TOKEN_CACHE_MIN_CHARS = 512
+_TOKEN_CACHE_MIN_CHARS = max(64, envs.SGLANG_ERGO_TOKEN_CACHE_MIN_CHARS.get())
 _TOKEN_CACHE: OrderedDict[tuple[str, str], list[int]] = OrderedDict()
 _TOKEN_CACHE_TOKENS = 0
 _TOKEN_CACHE_LOCK = threading.Lock()
+# Per-thread state of the two-pass batch encoder (see encode_messages).
+_BATCH = threading.local()
+_BATCH_MIN_CHARS = 16384
+
+
+def _cache_put(key, ids, cap):
+    global _TOKEN_CACHE_TOKENS
+    if len(ids) <= cap and key not in _TOKEN_CACHE:
+        _TOKEN_CACHE[key] = ids
+        _TOKEN_CACHE_TOKENS += len(ids)
+        while _TOKEN_CACHE_TOKENS > cap and _TOKEN_CACHE:
+            _TOKEN_CACHE_TOKENS -= len(_TOKEN_CACHE.popitem(last=False)[1])
 
 
 def _encode_text(tokenizer: Any, text: str) -> list[int]:
     # Callers copy the ids into their own list; the cached list is never mutated.
     global _TOKEN_CACHE_TOKENS
+    ready = getattr(_BATCH, "ready", None)
+    if ready is not None:
+        hit = ready.get(text)
+        if hit is not None:
+            return hit
     cap = envs.SGLANG_ERGO_TOKEN_CACHE_MAX_TOKENS.get()
     path = getattr(tokenizer, "name_or_path", None)
+    collect = getattr(_BATCH, "collect", None)
+    if collect is not None:
+        if text:
+            if cap > 0 and len(text) >= _TOKEN_CACHE_MIN_CHARS and path:
+                key = (path, text)
+                with _TOKEN_CACHE_LOCK:
+                    hit = _TOKEN_CACHE.get(key)
+                    if hit is not None:
+                        _TOKEN_CACHE.move_to_end(key)
+                if hit is not None:
+                    _BATCH.seen[text] = hit
+                    return ()
+            collect[text] = None
+        return ()
     if cap <= 0 or len(text) < _TOKEN_CACHE_MIN_CHARS or not path:
         return tokenizer.encode(text)
     key = (path, text)
@@ -226,6 +257,35 @@ def _encode_text(tokenizer: Any, text: str) -> list[int]:
 
 
 def encode_messages(messages, *, tokenizer: Any, **kw) -> list[int]:
+    if getattr(tokenizer, "batch_threads", 1) <= 1:
+        return _encode_messages(messages, tokenizer=tokenizer, **kw)
+    # The first pass only gathers the fields. Uncached ones are encoded in one
+    # parallel call, and the second pass frames the prompt from those ids.
+    messages = list(messages)
+    _BATCH.collect, _BATCH.seen = {}, {}
+    try:
+        _encode_messages(messages, tokenizer=tokenizer, **kw)
+        todo, ready = list(_BATCH.collect), _BATCH.seen
+    finally:
+        _BATCH.collect = _BATCH.seen = None
+    if todo and sum(map(len, todo)) >= _BATCH_MIN_CHARS:
+        cap = envs.SGLANG_ERGO_TOKEN_CACHE_MAX_TOKENS.get()
+        path = getattr(tokenizer, "name_or_path", None)
+        encoded = tokenizer.encode_many(todo)
+        ready.update(zip(todo, encoded))
+        if cap > 0 and path:
+            with _TOKEN_CACHE_LOCK:
+                for text, ids in zip(todo, encoded):
+                    if len(text) >= _TOKEN_CACHE_MIN_CHARS:
+                        _cache_put((path, text), ids, cap)
+    _BATCH.ready = ready
+    try:
+        return _encode_messages(messages, tokenizer=tokenizer, **kw)
+    finally:
+        _BATCH.ready = None
+
+
+def _encode_messages(messages, *, tokenizer: Any, **kw) -> list[int]:
     tools, thinking = kw.get("tools"), kw.get("thinking", True)
     cont_f, joined_indices = (
         kw.get("continue_final_message", False),

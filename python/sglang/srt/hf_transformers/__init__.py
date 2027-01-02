@@ -21,12 +21,14 @@ loads a config, tokenizer, or processor.
 All public symbols are re-exported here for convenience.
 """
 
+from sglang.srt.environ import ERGO_STRICT_RUNTIME
 from sglang.srt.utils.hf_transformers_patches import (
     apply_all_hf_patches,
     normalize_rope_scaling_compat,
 )
 
-apply_all_hf_patches()
+if not ERGO_STRICT_RUNTIME:
+    apply_all_hf_patches()
 
 from .common import (
     CONTEXT_LENGTH_KEYS,

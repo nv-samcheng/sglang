@@ -1,13 +1,13 @@
 import contextlib
 import os
 import sys
-from multiprocessing import spawn
 
 
 def _launched_by_sglang_entrypoint() -> bool:
     main = sys.modules["__main__"]
-    if main.__spec__ is not None:
-        return main.__spec__.name == "sglang.launch_server"
+    spec = getattr(main, "__spec__", None)
+    if spec is not None:
+        return spec.name == "sglang.launch_server"
     # __file__ is unset in an interactive session.
     return os.path.basename(vars(main).get("__file__") or "") == "sglang"
 
@@ -20,24 +20,24 @@ def skip_main_reimport_in_spawned_workers():
     timeout. Workers import the app by string, so they need nothing from it.
     A user's own launcher script still runs in every worker.
 
-    While active, the patch covers every spawn child of this process, not only
-    uvicorn's workers. That is safe: sglang's launcher main modules define no
-    process targets, so no child needs them.
+    This applies to every spawn child of the supervisor. SGLang's launcher
+    modules define no process targets, so no child needs to import them.
     """
     if not _launched_by_sglang_entrypoint():
         yield
         return
 
-    get_preparation_data = spawn.get_preparation_data
-
-    def get_preparation_data_without_main(name):
-        data = get_preparation_data(name)
-        data.pop("init_main_from_name", None)
-        data.pop("init_main_from_path", None)
-        return data
-
-    spawn.get_preparation_data = get_preparation_data_without_main
+    # spawn looks up the module name first, then falls back to its script path.
+    # Keep both absent from the launch data, including for replacement workers.
+    main = vars(sys.modules["__main__"])
+    keys = ("__spec__", "__file__")
+    saved = {key: main[key] for key in keys if key in main}
     try:
+        main.update(dict.fromkeys(keys))
         yield
     finally:
-        spawn.get_preparation_data = get_preparation_data
+        for key in keys:
+            if key in saved:
+                main[key] = saved[key]
+            else:
+                main.pop(key, None)

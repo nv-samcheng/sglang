@@ -53,6 +53,7 @@ class TestKnobDefaults(CustomTestCase):
         self.assertEqual(envs.SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_PDL.get(), 0)
         self.assertFalse(envs.SGLANG_OPT_ERGO_PE_PUSH_BOUNDARY.get())
         self.assertFalse(envs.SGLANG_OPT_ERGO_PE_RAW_TAIL.get())
+        self.assertFalse(envs.SGLANG_OPT_ERGO_PE_PRUNE_FC2.get())
         self.assertFalse(envs.SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM.get())
 
 
@@ -180,6 +181,20 @@ class TestJitBuilds(CustomTestCase):
                 ),
             ],
         )
+
+    def test_prune_fc2_only_for_sm103_raw_pdl(self):
+        for capability in ((10, 3), (10, 7)):
+            with envs.SGLANG_OPT_ERGO_PE_PRUNE_FC2.override(False):
+                expected = self._calls(capability)
+            if capability == (10, 3):
+                name, flags, wrappers = expected[-1]
+                expected[-1] = (
+                    name + "_prune_fc2",
+                    flags + ["-DERGO_PE_PRUNE_FC2=1"],
+                    wrappers,
+                )
+            with envs.SGLANG_OPT_ERGO_PE_PRUNE_FC2.override(True):
+                self.assertEqual(self._calls(capability), expected)
 
     def test_gb300(self):
         vr, gb = self._calls((10, 7)), self._calls((10, 3))

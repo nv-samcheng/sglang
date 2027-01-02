@@ -21,7 +21,7 @@ import logging
 
 import triton
 
-from sglang.srt.environ import envs
+from sglang.srt.environ import ERGO_STRICT_RUNTIME, envs
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils.device import is_cuda
 
@@ -46,7 +46,8 @@ def next_power_of_2(n: int):
     return 1 << (n - 1).bit_length() if n > 0 else 1
 
 
-setattr(triton, "next_power_of_2", next_power_of_2)
+if not ERGO_STRICT_RUNTIME:
+    setattr(triton, "next_power_of_2", next_power_of_2)
 
 
 class CachedKernel:

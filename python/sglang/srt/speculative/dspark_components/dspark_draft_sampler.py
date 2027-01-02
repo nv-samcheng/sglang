@@ -12,9 +12,11 @@ from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_draft_sampler
 from sglang.srt.kernel_plugins.nvidia.dspark_binding import (
+    DsparkDraftStrategy,
     bind_dspark_draft_strategy,
 )
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.models import ergo_draft
 from sglang.srt.speculative.dspark_components.dspark_block_accept_estimator import (
     block_accept_estimate_enabled,
 )
@@ -40,12 +42,18 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _is_xpu = is_xpu()
+_SIDE_GLUE = envs.SGLANG_OPT_ERGO_SIDE_GLUE.get()
 
 
 class DsparkDraftSampler:
     """The eager path's markov block, run as the draft cuda graph's tail."""
 
     verify_ids = None
+    publisher = None  # ergo_owner_tail.DraftRows
+    # SGLANG_OPT_ERGO_SIDE_GLUE: side stream of the parameter reads, and whether a
+    # fork on it is still open.
+    _params_stream = None
+    _params_pending = False
 
     def __init__(
         self,
@@ -176,6 +184,16 @@ class DsparkDraftSampler:
             )
             assert not capturing
             width = _step_logits_width(self.model, self.sharded_accept)
+            if self.publisher is not None:
+                buf = self.publisher.gather.draft_logits_buffer(
+                    self.max_bs * self.gamma,
+                    width,
+                    self.markov_head.step_logits_dtype(base_logits.dtype),
+                )
+                if buf is None:
+                    raise RuntimeError("Ergo draft exchange buffer unavailable")
+                self.step_logits = buf.view(self.max_bs, self.gamma, width)
+                return self.step_logits
             self.step_logits = torch.empty(
                 (self.max_bs, self.gamma, width),
                 dtype=self.markov_head.step_logits_dtype(base_logits.dtype),
@@ -186,14 +204,34 @@ class DsparkDraftSampler:
     def prepare_step(self, *, bs: int, sampling_info) -> None:
         self._force_greedy.set(sampling_info.facts.all_greedy)
 
-    def __call__(self, hidden_states, input_ids, req_pool_indices):
-        bs = hidden_states.shape[0] // self.query_token_num
+    def _resolve_params(self, req_pool_indices, bs: int) -> None:
+        slots = req_pool_indices[:bs]
+        if ergo_draft.ENABLED and ergo_draft.try_resolve_params(self, slots):
+            return
         resolve_draft_params_by_slot(
             self.sampling_params_table,
-            req_pool_indices[:bs],
+            slots,
             force_greedy=self._force_greedy.flag,
             out=self.params,
         )
+
+    def __call__(self, hidden_states, input_ids, req_pool_indices):
+        bs = hidden_states.shape[0] // self.query_token_num
+        if (
+            _SIDE_GLUE
+            and hidden_states.is_cuda
+            and type(self._draft_strategy) is DsparkDraftStrategy
+        ):
+            # Only the Markov walk reads the parameters: resolve them beside the
+            # LM head and join before the walk.
+            if self._params_stream is None:
+                self._params_stream = torch.cuda.Stream(device=hidden_states.device)
+            self._params_stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(self._params_stream):
+                self._resolve_params(req_pool_indices, bs)
+            self._params_pending = True
+        else:
+            self._resolve_params(req_pool_indices, bs)
         if self.sample_from_anchor:
             model_hidden = hidden_states
             sample_hidden = hidden_states.view(bs, self.gamma, -1)
@@ -247,6 +285,9 @@ class DsparkDraftSampler:
                 model_hidden
             )
         base_logits = base_logits.view(bs, self.gamma, -1)
+        if self._params_pending:
+            torch.cuda.current_stream().wait_stream(self._params_stream)
+            self._params_pending = False
         # bs is the padded graph bucket, a Python int: fixed per captured graph.
         if self._markov_walker is not None and self._markov_walker.supports(bs):
             draft_tokens = self._markov_walker.walk(
@@ -260,19 +301,31 @@ class DsparkDraftSampler:
             # step of the default walk.
             draft_tokens = self._tp_sync.sync(SpecTpSyncSite.DSPARK_DRAFT, draft_tokens)
             return draft_tokens, confidence_features
+        temperatures = self.params.step_temperatures[:bs]
+        logits = None if self.greedy_draft else self._step_logits(base_logits)[:bs]
+        publish_source = (
+            self.publisher.source(base_logits, self.step_logits)
+            if self.publisher is not None
+            else None
+        )
+        if ergo_draft.ENABLED:
+            draft_tokens = ergo_draft.try_walk(
+                self, base_logits, anchor, temperatures, logits, publish_source
+            )
+            if draft_tokens is not None:
+                return draft_tokens, confidence_features
         draft_tokens, _ = draft_markov_block(
             markov_head=self.markov_head,
             base_logits=base_logits,
             anchor_tokens=anchor,
             draft_hidden=sample_hidden,
-            step_temperatures=self.params.step_temperatures[:bs],
+            step_temperatures=temperatures,
             noise=self._noise,
             tp_sync=self._tp_sync,
-            logits_out=None
-            if self.greedy_draft
-            else self._step_logits(base_logits)[:bs],
+            logits_out=logits,
             greedy_draft=self.greedy_draft,
             sharded_accept=self.sharded_accept,
+            publish_source=publish_source,
         )
         self.out[: draft_tokens.numel()].copy_(draft_tokens.reshape(-1))
         return draft_tokens, confidence_features

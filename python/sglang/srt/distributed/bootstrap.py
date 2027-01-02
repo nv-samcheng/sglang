@@ -23,7 +23,7 @@ from sglang.srt.distributed.parallel_state import (
     set_mscclpp,
     set_torch_symm_mem_all_reduce,
 )
-from sglang.srt.environ import envs
+from sglang.srt.environ import ERGO_STRICT_RUNTIME, envs
 from sglang.srt.layers.attn_tp_push_comm import initialize_attn_tp_push_comm
 from sglang.srt.layers.dp_attention import (
     init_dp_gathered_buffer,
@@ -35,6 +35,7 @@ from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_device,
     get_exec,
+    get_flags,
     get_parallel,
     get_serving,
     should_use_elastic_mooncake_ep,
@@ -46,7 +47,6 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_host_cpu_arm64,
     is_npu,
-    monkey_patch_p2p_access_check,
 )
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 from sglang.srt.utils.network import NetworkAddress
@@ -74,6 +74,7 @@ def reset_parallel_initialised() -> None:
     """Reset the initialization guard when model-parallel groups are destroyed."""
     global _PARALLEL_INITIALISED
     _PARALLEL_INITIALISED = False
+    get_flags().assume_p2p_access = False
 
 
 def _bind_threads_if_cpu(*, device: str) -> "Optional[List[int]]":
@@ -127,8 +128,7 @@ def init_parallel_runtime(
         init_npu_backend()
 
     backend = _resolve_backend(device=device)
-    if not get_parallel().enable_p2p_check:
-        monkey_patch_p2p_access_check()
+    get_flags().assume_p2p_access = not get_parallel().enable_p2p_check
 
     dist_init_method = _resolve_dist_init_method(dist_port=dist_port)
     _set_all_reduce_flags()
@@ -390,6 +390,10 @@ def _init_parallel_groups(
 
 def init_layer_runtime(*, model_config: ModelConfig) -> None:
     """Size the DP gathered buffer and resolve layernorm SP from the model."""
+    if ERGO_STRICT_RUNTIME and "ErgoForCausalLM" not in (
+        model_config.hf_config.architectures or ()
+    ):
+        raise ValueError("Ergo strict runtime only supports ErgoForCausalLM")
     init_dp_gathered_buffer(model_config)
     initialize_layernorm_sp(model_config=model_config)
     initialize_attn_tp_push_comm(

@@ -63,7 +63,7 @@ from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
     StorageExistenceCache,
     default_belief_policy,
 )
-from sglang.srt.mem_cache.capacity import owner_rows_ready
+from sglang.srt.mem_cache.capacity import owner_rows_ready, shares_memory
 from sglang.srt.mem_cache.common import RetractionBackup
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
@@ -251,6 +251,8 @@ class UnifiedRadixCache(BasePrefixCache):
     # Whether storage can hold Full KV past its last SWA window, a gap the cache
     # then heals: a buffer-mode Full + SWA cache, resolved in init_hicache.
     _heals_storage_swa_gap: bool = False
+    # Opt-in checkpoint-aware retention (mem_cache/kv_retention.py).
+    kv_retention = None
     # Set by defer_device_frees: device frees collect here instead.
     _deferred_free_sink: Optional[list] = None
     # Joins the per-shard residency of a backend that publishes KV events;
@@ -265,6 +267,8 @@ class UnifiedRadixCache(BasePrefixCache):
     # Set by the scheduler: whether a retraction backup returns before its copies end.
     nonblocking_retraction_backup: bool = False
     linker: Optional[UnifiedCacheLinkerWrapper] = None
+    # SGLANG_OPT_LINKER_OFFLOAD's commit; None keeps the stock reductions.
+    linker_committer = None
 
     def __init__(
         self,
@@ -548,6 +552,13 @@ class UnifiedRadixCache(BasePrefixCache):
         self.linker = UnifiedCacheLinkerWrapper(
             self, cache_linker, pp_offload_store=pp_offload_store
         )
+        self.linker_committer = None
+        if envs.SGLANG_OPT_LINKER_OFFLOAD.get():
+            from sglang.srt.mem_cache.unified_cache.linker_offload import (
+                make_committer,
+            )
+
+            self.linker_committer = make_committer(self, cache_linker)
 
     def reset(self) -> None:
         if self.linker is not None:
@@ -603,6 +614,8 @@ class UnifiedRadixCache(BasePrefixCache):
             self.enable_storage = self.cache_controller.enable_storage
 
         self.tree_core.kv_events.record_all_cleared()
+        if self.kv_retention is not None:
+            self.kv_retention.reset()
 
     def init_hicache(self, server_args: ServerArgs, params: CacheInitParams) -> None:
         """Initialize HiCache infrastructure."""
@@ -752,6 +765,15 @@ class UnifiedRadixCache(BasePrefixCache):
                 extra_metric_labels=self.extra_metric_labels,
             )
 
+        if (
+            envs.SGLANG_OPT_KV_RETAIN_KEEP_BACK.get() > 0
+            or envs.SGLANG_OPT_HICACHE_DRAFT_WINDOW_RATIO.get() > 0
+            or envs.SGLANG_OPT_KV_RETAIN_PROMPT_ONLY.get()
+        ):
+            from sglang.srt.mem_cache.kv_retention import maybe_create
+
+            self.kv_retention = maybe_create(self)
+
     def register_sidecar_pool(
         self, spec: SidecarPoolSpec, entry: Optional[PoolEntry] = None
     ) -> None:
@@ -795,6 +817,14 @@ class UnifiedRadixCache(BasePrefixCache):
         result = self.tree_core.match_prefix(params)
         # Apply the walk's actions (e.g. a pending write-through relocation on
         # a split) before the finalizers, which can evict or raise.
+        self._apply_cache_actions(result.cache_actions)
+        result = self._finalize_match_result(params, result)
+        if self.kv_retention is not None:
+            result = self.kv_retention.filter_match(params, result, self._rematch_tree)
+        return result
+
+    def _rematch_tree(self, params: MatchPrefixParams) -> MatchResult:
+        result = self.tree_core.match_prefix(params)
         self._apply_cache_actions(result.cache_actions)
         return self._finalize_match_result(params, result)
 
@@ -1298,12 +1328,15 @@ class UnifiedRadixCache(BasePrefixCache):
             node_id = result.swa_backup_node_id
             needed = result.swa_backup_num_tokens
             window_host_pool = self.components[component_type]._swa_kv_pool_host
-            if (
-                window_host_pool is not None
-                and window_host_pool.available_size() < needed
+            if self.kv_retention is None or not self.kv_retention.drop_swa(
+                node_id, internal=True
             ):
-                self.evict_host(needed, component_type)
-            self.backup_node_for_write_back(node_id)
+                if (
+                    window_host_pool is not None
+                    and window_host_pool.available_size() < needed
+                ):
+                    self.evict_host(needed, component_type)
+                self.backup_node_for_write_back(node_id)
             result = self.tree_core.finish_swa_state_eviction(node_id)
         self._apply_eviction_result(result)
         if self._tracks_write_through_unbacked_evictions():
@@ -1885,6 +1918,14 @@ class UnifiedRadixCache(BasePrefixCache):
             for comp in self._components_tuple:
                 comp.free_out_of_window_slots(req, frontier, insert_params)
 
+        if (
+            is_finished
+            and self.kv_retention is not None
+            and self.kv_retention.trims_finished(req, up_to)
+        ):
+            for comp in self._components_tuple:
+                comp.free_out_of_window_slots(req, len(radix_key) - 1, insert_params)
+
         if effective_cache_len <= 0:
             for comp in self._components_tuple:
                 comp.cleanup_after_caching_req(
@@ -1909,6 +1950,11 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
         if reuse_existing_mamba:
             insert_params.allow_missing_mamba = True
+        retention_snap = None
+        if self.kv_retention is not None:
+            retention_snap = self.kv_retention.before_insert(
+                req, radix_key, insert_params.prev_prefix_len, page_aligned_len
+            )
         try:
             with self._linker_offload_skip_prefix(req, token_ids):
                 result = self.insert(insert_params)
@@ -1983,6 +2029,19 @@ class UnifiedRadixCache(BasePrefixCache):
         assert (
             new_prefix_len <= len(new_indices) and len(new_indices) == page_aligned_len
         ), f"{new_prefix_len=}, {len(new_indices)=}, {page_aligned_len=}"
+        if self.kv_retention is not None:
+            self.kv_retention.on_insert(
+                req,
+                new_last_node,
+                values,
+                new_indices,
+                req.kv.cache_protected_len,
+                new_prefix_len,
+                page_aligned_len,
+                up_to,
+                result.swa_branch_inserted,
+                retention_snap,
+            )
         self.req_to_token_pool.write(
             (req.kv.req_pool_idx, slice(req.kv.cache_protected_len, len(new_indices))),
             new_indices[req.kv.cache_protected_len :],
@@ -2175,6 +2234,8 @@ class UnifiedRadixCache(BasePrefixCache):
         self._apply_cache_actions(sink)
 
     def _apply_cache_action(self, action: CacheAction | ComponentAction) -> None:
+        if self.kv_retention is not None:
+            self.kv_retention.on_action(action)
         if self._deferred_free_sink is not None and isinstance(
             action, (FreeDeviceKV, FreeDeviceKVFullOnly, FreeComponentDeviceSlot)
         ):
@@ -2227,6 +2288,8 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> None:
         # Free per component host-pool slots, consuming each entry as it frees.
         for ct in list(host_frees):
+            if self.kv_retention is not None and ct == self.kv_retention.full_ct:
+                self.kv_retention.on_free_host(host_frees[ct])
             self.components[ct].free_host_values(host_frees.pop(ct))
 
     def evict_host(
@@ -2651,6 +2714,17 @@ class UnifiedRadixCache(BasePrefixCache):
         written = 0
         for node_id in action.node_ids:
             device_value, comp_xfers = self.tree_core.build_backup_spec(node_id)
+            retention = self.kv_retention
+            if retention is not None and retention.swa_ct in comp_xfers:
+                covered = [
+                    n
+                    for x in comp_xfers[retention.swa_ct]
+                    for n in (x.nodes_to_load or ())
+                ]
+                if retention.drop_swa(node_id, covered):
+                    comp_xfers = {
+                        ct: x for ct, x in comp_xfers.items() if ct != retention.swa_ct
+                    }
             # Overlapping chain actions may revisit nodes with Full KV already
             # backed up. Skip only when no transfer remains.
             if device_value.numel() == 0 and not comp_xfers:
@@ -2661,6 +2735,12 @@ class UnifiedRadixCache(BasePrefixCache):
             )
             if host_indices is None:
                 return None
+            if (
+                retention is not None
+                and retention.ledger is not None
+                and device_value.numel() > 0
+            ):
+                retention.backup(node_id, device_value)
             self.tree_core.commit_backup(node_id, host_indices, comp_xfers)
             lock_params = None
             if not write_back:
@@ -2880,6 +2960,9 @@ class UnifiedRadixCache(BasePrefixCache):
         if device_indices is None:
             self.dec_host_lock_ref(node_id, host_anchor_params)
             return False
+
+        if self.kv_retention is not None and self.kv_retention.ledger is not None:
+            self.kv_retention.load(node_id, kv_xfer.host_indices, device_indices)
 
         # Commit the loaded KV back onto the node + apply its emitted actions.
         self._commit_load_back(node_id, device_indices, kv_xfer, comp_xfers)
@@ -4724,6 +4807,8 @@ class UnifiedRadixCache(BasePrefixCache):
         hicache_write_policy: Optional[str] = None,
     ) -> tuple[bool, str]:
         """Attach (enable) the HiCache storage backend at runtime."""
+        if self.kv_retention is not None:
+            return False, "A storage backend cannot attach under kv_retention."
         if self._storage_attachment is None:
             return (
                 False,
@@ -5107,6 +5192,8 @@ class UnifiedRadixCache(BasePrefixCache):
                     )
                 self.dec_lock_ref(node, lock_params)
                 self.dec_host_lock_ref(node, host_lock_params)
+                if self.kv_retention is not None:
+                    self.kv_retention.load_done(node)
                 # Unpin the loaded nodes; host copies stay as reclaimable duplicates.
                 self.tree_core.finish_load_back(node)
 
@@ -5192,6 +5279,10 @@ class UnifiedRadixCache(BasePrefixCache):
                 and best_match_node_id in self.ongoing_load_back
             ):
                 return None
+            retention = self.kv_retention
+            if retention is not None and not retention.begin_load(best_match_node_id):
+                req.load_back_refusals += 1
+                return None
             if self.load_back(best_match_node_id, mem_quota, req=req):
                 req.load_back_refusals = 0
                 new_indices = self.tree_core.collect_full_device_indices(
@@ -5211,6 +5302,12 @@ class UnifiedRadixCache(BasePrefixCache):
             # checkpoints) would extend from zeros, so admission retries instead;
             # past LOAD_BACK_REFUSAL_LIMIT the request matches from root.
             if self._anchor_lacks_mamba_state(last_best_match_device_node_id):
+                req.load_back_refusals += 1
+                return None
+            if retention is not None and not retention.window_valid(
+                last_best_match_device_node_id
+            ):
+                retention.refuse()
                 req.load_back_refusals += 1
                 return None
 
@@ -5317,6 +5414,9 @@ class UnifiedRadixCache(BasePrefixCache):
             self.storage_metrics_collector.log_storage_metrics(storage_metrics)
 
     def _commit_linker_offloads(self) -> None:
+        if self.linker_committer is not None:
+            self.linker_committer.commit()
+            return
         finish_counts = torch.tensor(
             [self.linker.num_completed_offloads()],
             dtype=torch.int,
@@ -5820,6 +5920,37 @@ class UnifiedRadixCache(BasePrefixCache):
         for i, path in zip(shown, infos):
             paths[i] = tuple((info.node_id, info.full_value_len or 0) for info in path)
         return paths
+
+    def hidden_load_back_span(self, req: Req, result: MatchResult) -> int:
+        # host_hit_length sums only host-backed FULL nodes, so under write_back
+        # it leaves out device-resident FULL rows in front of a host-only window.
+        best, anchor = result.best_match_node, result.last_device_node
+        if (
+            best == anchor
+            or not any(result.window_host_hit_lengths.values())
+            or type(self) is not UnifiedRadixCache
+            or self.cache_controller is None
+            or self.buffer_pipeline is not None
+            or self.supports_mamba()
+            or self.tree_core.is_eagle
+            or self.probes_external_store()
+            or (self.linker is not None and self.linker.has_hit(req.rid))
+            or is_virtual_node(best)
+            or is_virtual_node(anchor)
+            or shares_memory(self.token_to_kv_pool_allocator)
+        ):
+            return 0
+        depths = self.__dict__.get("_path_depths")
+        if depths is None or len(depths) > 65536:
+            depths = self._path_depths = {}
+        end = depths.get(best)
+        if end is None:
+            # A node's end offset never changes; splits keep the deeper half's id.
+            path = self.tree_core.collect_path_info([best])[0]
+            for info in path:
+                depths[info.node_id] = info.path_end
+            end = path[-1].path_end if path else 0
+        return max(0, end - result.device_prefix_len - result.host_hit_length)
 
     def root_node_handle(self, extra_key: Optional[str] = None) -> NodeId:
         """The root's NodeId -- URC match results carry NodeIds."""
