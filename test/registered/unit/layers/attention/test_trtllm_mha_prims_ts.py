@@ -44,43 +44,30 @@ class _FakeSelection:
         self.make_decode_config = make_decode_config
 
 
-class _FakeCache:
-    def __init__(self):
-        self.cleared = 0
-
-    def cache_clear(self):
-        self.cleared += 1
-
-
-def _fake_fi(selection, launch_spec, extra=None):
-    modules = {
-        "selection": selection,
-        "launch": SimpleNamespace(resolve_decode_launch_spec=launch_spec),
-    }
-    modules.update(extra or {})
+def _fake_fi(selection):
+    modules = {"selection": selection}
     return patch.object(pts_fi, "module", side_effect=lambda role: modules[role])
 
 
 class TestForcedKVSplits(CustomTestCase):
-    def test_forces_splits_mode_and_fields_then_restores(self):
-        selection, launch_spec = _FakeSelection(), _FakeCache()
+    def test_forces_splits_mode_and_fields_without_rebinding(self):
+        selection = _FakeSelection()
         original = selection.make_decode_config
-        with _fake_fi(selection, launch_spec):
-            with trtllm_mha_prims_ts.forced_kv_splits(
+        with _fake_fi(selection):
+            make_config = trtllm_mha_prims_ts.forced_kv_splits(
                 32,
                 "gmem_reduction_with_separate_kernel",
                 (("tile_size_q", 16), ("kv_stages", 6)),
                 min_loop_iters=1,
-            ):
-                selection.make_decode_config(128, args="caller")
+            )
             self.assertIs(selection.make_decode_config, original)
+        make_config(128, args="caller")
         (call,) = selection.calls
         self.assertEqual(call["splits_kv"], 32)
         self.assertEqual(call["max_splits_kv"], 32)
         self.assertEqual(call["min_loop_iters_per_split"], 1)
         self.assertEqual(call["split_kv_mode"], "gmem_reduction_with_separate_kernel")
         self.assertEqual(call["args"], ("caller", {"tile_size_q": 16, "kv_stages": 6}))
-        self.assertEqual(launch_spec.cleared, 2)
 
     def test_pdl_split_plan_pins_the_no_pdl_geometry(self):
         # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PDL: the no-PDL resolution's Q/MMA
@@ -99,11 +86,11 @@ class TestForcedKVSplits(CustomTestCase):
             )
 
         selection = SimpleNamespace(make_decode_config=make_decode_config)
-        with _fake_fi(selection, _FakeCache()):
-            with trtllm_mha_prims_ts.forced_kv_splits(
+        with _fake_fi(selection):
+            make_config = trtllm_mha_prims_ts.forced_kv_splits(
                 32, launch_fields=(("use_pdl", True),)
-            ):
-                selection.make_decode_config(128, args=None)
+            )
+        make_config(128, args=None)
         probe, final = calls
         self.assertEqual(probe["args"][1]["use_pdl"], False)
         self.assertNotIn("split_kv_mode", probe)
@@ -114,75 +101,40 @@ class TestForcedKVSplits(CustomTestCase):
         )
 
     def test_nothing_forced_is_a_no_op(self):
-        selection, launch_spec = _FakeSelection(), _FakeCache()
-        with _fake_fi(selection, launch_spec):
-            with trtllm_mha_prims_ts.forced_kv_splits(0):
-                selection.make_decode_config(128)
+        selection = _FakeSelection()
+        with _fake_fi(selection):
+            trtllm_mha_prims_ts.forced_kv_splits(0)(128)
         self.assertEqual(selection.calls, [{}])
-        self.assertEqual(launch_spec.cleared, 0)
 
 
 class TestEarlyRelease(CustomTestCase):
-    """SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_EARLY_TRIGGER on stock FlashInfer: a
-    launch_dependents after every griddepcontrol wait while planning, a separate
-    compile-cache key, and everything restored afterwards."""
-
-    def test_wait_releases_dependents_and_cache_key_changes(self):
-        import enum
-        import functools
-
-        from sglang.srt.layers.attention import trtllm_mha_prims_ts_early as early
-
-        class GridDepAction(enum.Enum):
-            WAIT = 0
-            LAUNCH_DEPENDENTS = 1
-
-        emitted = []
-        prims = SimpleNamespace(
-            GridDepAction=GridDepAction,
-            griddepcontrol=lambda kind: emitted.append(kind),
+    def test_interleaved_plans_keep_their_own_geometry_and_release(self):
+        selection = _FakeSelection()
+        att = trtllm_mha_prims_ts.PrimsTSVerifyAttention.__new__(
+            trtllm_mha_prims_ts.PrimsTSVerifyAttention
         )
-        kernel = SimpleNamespace(prims=prims)
-        reduction = SimpleNamespace(prims=prims)
-        builds = []
-
-        @functools.cache
-        def get_compiled_decode():
-            return object()
-
-        launch = SimpleNamespace(
-            get_compiled_decode=get_compiled_decode,
-            build_and_load_attention_kernel=lambda *a, extra=(): builds.append(
-                (a[1], extra)
-            ),
+        att._prims_ts = SimpleNamespace(DecodePolicy=SimpleNamespace)
+        family = dict(
+            name="swa",
+            mask_type="causal",
+            window_left=511,
+            num_qo_heads=8,
+            num_kv_heads=1,
+            head_dim=128,
+            early_trigger=True,
         )
-        modules = {"kernel": kernel, "reduction": reduction, "launch": launch}
-        original_build = launch.build_and_load_attention_kernel
-        with patch.object(pts_fi, "module", side_effect=lambda role: modules[role]):
-            self.assertEqual(early.supported.__wrapped__(), "")
-            first = get_compiled_decode()
-            with early.early_release():
-                self.assertTrue(early.active())
-                self.assertIsNot(get_compiled_decode(), first)
-                kernel.prims.griddepcontrol(kind=kernel.prims.GridDepAction.WAIT)
-                reduction.prims.griddepcontrol(kind=GridDepAction.LAUNCH_DEPENDENTS)
-                launch.build_and_load_attention_kernel("decode", "main", 0, "", None)
-                launch.build_and_load_attention_kernel("decode", "reducer", 0, "", None)
-            self.assertFalse(early.active())
-        self.assertIs(kernel.prims, prims)
-        self.assertIs(reduction.prims, prims)
-        self.assertIs(launch.build_and_load_attention_kernel, original_build)
-        self.assertEqual(
-            emitted,
-            [
-                GridDepAction.WAIT,
-                GridDepAction.LAUNCH_DEPENDENTS,
-                GridDepAction.LAUNCH_DEPENDENTS,
-            ],
+        early = trtllm_mha_prims_ts.PrimsTSFamily(
+            **family, splits=1, launch_fields=(("use_pdl", True),)
         )
-        self.assertEqual([kind for kind, _ in builds], ["main", "reducer"])
-        for _, extra in builds:
-            self.assertEqual(extra[0][0], "sglang_prims_ts_early_release")
+        plain = trtllm_mha_prims_ts.PrimsTSFamily(**family, splits=32)
+        with _fake_fi(selection):
+            first = att._policy(early, 1, 8, postinit=True)
+            second = att._policy(plain, 2, 8)
+        self.assertTrue(first.early_release and first.swa_postinit)
+        self.assertFalse(second.early_release or second.swa_postinit)
+        self.assertEqual(second.make_config(128)["splits_kv"], 32)
+        self.assertEqual(first.make_config(128)["splits_kv"], 1)
+        self.assertEqual(selection.make_decode_config(128), {})
 
 
 class TestWideReducerMode(CustomTestCase):
@@ -221,6 +173,7 @@ class TestPaddedRows(CustomTestCase):
             trtllm_mha_prims_ts.PrimsTSVerifyAttention
         )
         att.families = {"swa": fam}
+        att.packed_draft = None
         att.strict, att.padded_rows = False, padded_rows
         att.q_dtype = att.kv_dtype = att.out_dtype = torch.float32
         att._validated, att._logged = set(), set()
@@ -427,7 +380,9 @@ class TestPrimsTSFamilies(CustomTestCase):
             swa_data_type=torch.bfloat16,
         )
         backend._swa_tg_spec, backend._swa_tg_by_kv_heads = "vt", {}
-        backend._prims_ts = SimpleNamespace(run=lambda *a, **kw: "prims_ts")
+        backend._prims_ts = SimpleNamespace(
+            packed_draft=None, run=lambda *a, **kw: "prims_ts"
+        )
         served = {}
         for bs in (106, 107):
             backend.forward_metadata = SimpleNamespace(

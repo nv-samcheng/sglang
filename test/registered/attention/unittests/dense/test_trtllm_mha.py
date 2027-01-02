@@ -1,4 +1,3 @@
-import contextlib
 import types
 import unittest
 from unittest import mock
@@ -520,7 +519,9 @@ class TestTRTLLMMHADecodeGroupHoist(CustomTestCase):
             decode_seq_len_splits=4,
             decode_split_hoist=hoist,
             _split_kv_enabled=False,
-            _full_attn_kv_split_scope=lambda **kwargs: contextlib.nullcontext(),
+            _ergo_draft_model=None,
+            _bf16q_fp8kv_kwargs=lambda q, cache: {},
+            _full_attn_kv_sm_count=lambda **kwargs: None,
             _decode_group_plans=DecodeGroupPlans(),
         )
         fake_flashinfer = types.SimpleNamespace(

@@ -176,6 +176,31 @@ _QWEN4_THINK_START_TOKEN = "<think>"
 _QWEN4_THINK_END_TOKEN = "</think>"
 
 
+def _log_ergo_native_limits(request, response) -> None:
+    """Count one non-streaming native evaluation response without request data."""
+    if envs.SGLANG_SIMULATE_ACC_LEN.is_set() or request.effective_max_tokens != 262144:
+        return
+    reason = "unknown"
+    tokens = None
+    if (
+        isinstance(response, ChatCompletionResponse)
+        and request.n == 1
+        and len(response.choices) == 1
+    ):
+        final = response.choices[0].finish_reason
+        if final in ("stop", "length", "abort", "tool_calls", "content_filter"):
+            reason = final
+        tokens = getattr(response.usage, "completion_tokens", None)
+    limit = envs.SGLANG_MAX_NEW_TOKENS_LIMIT.get()
+    # Uvicorn enables INFO on the HTTP server logger in spawned tokenizer workers.
+    logging.getLogger("sglang.srt.entrypoints.http_server").info(
+        "ERGO_NATIVE_LIMITS count=1 reason=%s requested=262144 limit=%d completion_tokens=%d",
+        reason,
+        limit if limit is not None else -1,
+        tokens if isinstance(tokens, int) else -1,
+    )
+
+
 class _ClosingStreamingResponse(StreamingResponse):
     """Close the body iterator however streaming ends.
 
@@ -3514,6 +3539,8 @@ class OpenAIServingChat(OpenAIServingBase):
         response = await self._chat_completion_response(
             adapted_request, request, raw_request, wire=wire
         )
+        if envs.SGLANG_LOG_ERGO_NATIVE_LIMITS.get():
+            _log_ergo_native_limits(request, response)
         headers = wire.headers()
         if headers and isinstance(response, ChatCompletionResponse):
             # The body the route sends when there are no headers.

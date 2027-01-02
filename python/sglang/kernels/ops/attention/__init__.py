@@ -83,6 +83,17 @@ del _mod, _fn
 
 register_kernel(
     KernelSpec(
+        op="attention.trtllm_gen_decode",
+        backend=KernelBackend.FLASHINFER,
+        target="sglang.kernels.ops.attention.trtllm_gen_decode:trtllm_gen_decode",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 7))}
+        ),
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="attention.qk_norm_rope",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.attention.qk_norm_rope:qk_norm_rope",

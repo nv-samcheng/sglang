@@ -10,7 +10,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from multiprocessing import shared_memory
 from typing import List, Optional
-from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -20,6 +19,7 @@ from zmq import SUB, SUBSCRIBE, XPUB, XPUB_NODROP, XPUB_VERBOSE, Context  # type
 
 from sglang.srt.environ import envs
 from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto, get_open_port
+from sglang.srt.utils.shm import attach_shared_memory
 from sglang.srt.utils.stale_shm_cleanup import make_shm_name
 
 # SGLANG_RINGBUFFER_WARNING_INTERVAL can be set to 60
@@ -111,23 +111,13 @@ class ShmRingBuffer:
             ) as metadata_buffer:
                 torch.frombuffer(metadata_buffer, dtype=torch.uint8).fill_(0)
         else:
-            # we are opening an existing buffer
             self.is_creator = False
-            # fix to https://stackoverflow.com/q/62748654/9191338
-            # Python incorrectly tracks shared memory even if it is not
-            # created by the process. The following patch is a workaround.
-            with patch(
-                "multiprocessing.resource_tracker.register",
-                lambda *args, **kwargs: None,
-            ):
-                try:
-                    self.shared_memory = shared_memory.SharedMemory(name=name)
-                    assert self.shared_memory.size == self.total_bytes_of_buffer
-                except FileNotFoundError:
-                    # we might deserialize the object in a different node
-                    # in this case, this object is not used,
-                    # and we should suppress the error
-                    pass
+            try:
+                self.shared_memory = attach_shared_memory(name)
+                assert self.shared_memory.size == self.total_bytes_of_buffer
+            except FileNotFoundError:
+                # A receiver on another host deserializes but never uses this ring.
+                pass
 
     def __reduce__(self):
         return (

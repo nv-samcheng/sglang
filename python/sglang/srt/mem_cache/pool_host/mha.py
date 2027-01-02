@@ -47,6 +47,7 @@ from sglang.srt.mem_cache.pool_host.base import (
     HostKVCache,
     host_memory_preflight,
 )
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
     _cuda_host_unregister,
@@ -143,6 +144,9 @@ def prepare_mha_write_back_staging(
     """
     if not (_is_cuda or _is_hip) or layer_num == 0:
         return None
+    if envs.SGLANG_OPT_HICACHE_FABRIC_LENDERS.get():
+        # Fabric-backed pools copy with the all-layer kernel.
+        return None
     # The staged kernel reads whole packed device pages; strided rows (unified
     # pool views) take the stride-aware copy and never touch this scratch.
     if not all(
@@ -193,6 +197,9 @@ def _transfer_rows(buffer: torch.Tensor, info: MHABufferInfo) -> torch.Tensor:
 
 
 class MHATokenToKVPoolHost(HostKVCache):
+    _fabric = False
+    _fabric_kwargs = {}
+
     def __init__(
         self,
         buffer_info: MHABufferInfo,
@@ -283,6 +290,21 @@ class MHATokenToKVPoolHost(HostKVCache):
         self.head_group_num = head_group_num
         self.page_size = page_size
         self.page_unified_layout = page_unified_layout
+        if allocator_type == "fabric":
+            if (
+                type(self) is not MHATokenToKVPoolHost
+                or io_backend != "kernel"
+                or layout not in ("layer_first", "page_first")
+            ):
+                raise ValueError(
+                    f"{pool_label}: fabric-backed host pools need a plain MHA pool, "
+                    "the kernel io backend and the layer_first or page_first layout."
+                )
+            # Whole planes move to remote memory, so they must be separate.
+            layout = "layer_first"
+            self._fabric = True
+            quota = envs.SGLANG_OPT_HICACHE_FABRIC_BLOCK_QUOTA.get()
+            self._fabric_kwargs = {"block_quota": quota} if quota > 0 else {}
         super().__init__(
             dtype=self.dtype,
             device_capacity_tokens=device_capacity_tokens,
@@ -344,6 +366,8 @@ class MHATokenToKVPoolHost(HostKVCache):
             # transfer kernels address the fused buffer directly instead.
             self.k_data_refs = []
             self.v_data_refs = []
+        elif self._fabric:
+            self.k_data_refs, self.v_data_refs = self.allocator.planes
         elif self.layout in ("page_first", "page_first_direct"):
             # Transpose [page, layer, ...] -> [layer, page, ...] to get per-layer views
             # This swaps strides without copying data
@@ -374,6 +398,22 @@ class MHATokenToKVPoolHost(HostKVCache):
         )
         self.host_kv_data_refs = self.k_data_refs + self.v_data_refs
         self._init_write_back_staging_buffers(buffer_info, write_back_staging)
+        if self._fabric:
+            if not self.can_use_jit:
+                raise RuntimeError(
+                    f"{self.pool_label}: fabric-backed host pools need the JIT HiCache kernels."
+                )
+            # The one-layer kernel wants K and V on the same kind of memory;
+            # layers split across local and remote load through pointer tables.
+            self._fabric_split = {}
+            for i, (k, v) in enumerate(zip(self.k_data_refs, self.v_data_refs)):
+                if k.is_cuda != v.is_cuda:
+                    self._fabric_split[i] = (
+                        self.device_k_data_ptrs[i : i + 1],
+                        self.device_v_data_ptrs[i : i + 1],
+                        self.k_data_ptrs[i : i + 1],
+                        self.v_data_ptrs[i : i + 1],
+                    )
 
     def get_size_per_token(self):
         return (
@@ -430,6 +470,10 @@ class MHATokenToKVPoolHost(HostKVCache):
         self.token_stride_size = self.head_num * self.head_dim * self.dtype.itemsize
         self.layout_dim = self.token_stride_size * self.layer_num
 
+        if self._fabric:
+            return self.allocator.allocate_layers(
+                self.layer_num, (self.size, self.head_num, self.head_dim), self.dtype
+            )
         alloc_func = ALLOC_MEMORY_FUNCS[self._transfer_device.type]
         buffer = alloc_func(
             dims,
@@ -533,6 +577,36 @@ class MHATokenToKVPoolHost(HostKVCache):
         if io_backend != "kernel_ascend":
             device_k = self.device_k_buffers[layer_id]
             device_v = self.device_v_buffers[layer_id]
+
+        if self._fabric and host_layer_id in self._fabric_split:
+            dk, dv, hk, hv = self._fabric_split[host_layer_id]
+            jit_transfer_hicache_all_layer(
+                page_size=self.page_size,
+                k_ptr_dst=dk,
+                v_ptr_dst=dv,
+                indices_dst=device_indices,
+                k_ptr_src=hk,
+                v_ptr_src=hv,
+                indices_src=host_indices,
+                kv_cache_dst_stride_bytes=self.device_row_stride_bytes,
+                kv_cache_src_stride_bytes=self.token_stride_size,
+                element_size=self.element_dim * self.dtype.itemsize,
+                **self._fabric_kwargs,
+            )
+            return
+        if self._fabric:
+            jit_transfer_hicache_one_layer(
+                page_size=self.page_size,
+                k_cache_dst=device_k,
+                v_cache_dst=device_v,
+                k_cache_src=self.k_data_refs[host_layer_id],
+                v_cache_src=self.v_data_refs[host_layer_id],
+                indices_dst=device_indices,
+                indices_src=host_indices,
+                element_dim=self.element_dim,
+                **self._fabric_kwargs,
+            )
+            return
 
         if io_backend == "kernel":
             if self.layout == "layer_first":
@@ -698,6 +772,21 @@ class MHATokenToKVPoolHost(HostKVCache):
             device_k_data_ptrs = self.device_k_data_ptrs
             device_v_data_ptrs = self.device_v_data_ptrs
             device_kv_buffers = self.device_k_buffers + self.device_v_buffers
+        if self._fabric:
+            jit_transfer_hicache_all_layer(
+                page_size=self.page_size,
+                k_ptr_dst=self.k_data_ptrs,
+                v_ptr_dst=self.v_data_ptrs,
+                indices_dst=host_indices,
+                k_ptr_src=device_k_data_ptrs,
+                v_ptr_src=device_v_data_ptrs,
+                indices_src=device_indices,
+                kv_cache_dst_stride_bytes=self.token_stride_size,
+                kv_cache_src_stride_bytes=self.device_row_stride_bytes,
+                element_size=self.element_dim * self.dtype.itemsize,
+                **self._fabric_kwargs,
+            )
+            return
         if io_backend == "kernel":
             if self.layout == "layer_first":
                 if self.can_use_jit:

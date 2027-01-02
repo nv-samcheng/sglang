@@ -18,6 +18,7 @@ from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
     get_prefill_num_tokens_to_capture,
 )
+from sglang.srt.models.ergo import ErgoForCausalLM
 from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -231,6 +232,48 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
             buffers.pp_proxy_tensors["hidden_states"][:3],
             hidden_only_proxy["hidden_states"],
         )
+
+    def test_ergo_replay_preserves_body_and_live_tail(self):
+        model = ErgoForCausalLM.__new__(ErgoForCausalLM)
+        torch.nn.Module.__init__(model)
+        model.model = torch.nn.Identity()
+        model.output = object()
+        model.replica_refresh = None
+        live = SimpleNamespace(
+            input_ids=torch.arange(2), positions=torch.arange(2), mm_input_embeds=None
+        )
+        static = SimpleNamespace(
+            input_ids=live.input_ids,
+            positions=live.positions,
+            attn_tp_sequence_sharded=True,
+        )
+
+        def logits(ids, hidden, head, batch, *, aux_hidden_states):
+            self.assertIs(ids, live.input_ids)
+            self.assertIs(head, model.output)
+            self.assertTrue(batch.attn_tp_sequence_sharded)
+            return hidden + aux_hidden_states[0]
+
+        def replay(key, batch):
+            self.assertNotIn("forward", vars(model.model))
+            self.assertIs(batch, static)
+            return torch.arange(4), [torch.ones(4, dtype=torch.long)]
+
+        model.logits_processor = logits
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner.model_runner = SimpleNamespace(
+            model=model, pp_group=SimpleNamespace(is_first_rank=True)
+        )
+        runner.layer_model = model.model
+        runner.is_dsv41_model = runner._qwen_bcg_hc_sidechannel = False
+        runner.buffer_registry = SimpleNamespace(has_slot=lambda name: False)
+        runner.backend = SimpleNamespace(replay=replay)
+        runner._prefill_forward_context = lambda *args, **kwargs: nullcontext()
+        for full in (False, True):
+            runner._is_full_backend = full
+            result = runner._execute_body_capture(live, static, 4, 2, object())
+            torch.testing.assert_close(result, torch.arange(2 if full else 4) + 1)
+            self.assertFalse(hasattr(live, "attn_tp_sequence_sharded"))
 
     def _check_bcg_eager_tail(self, live_embeds):
         live_batch = SimpleNamespace(mm_input_embeds=live_embeds)

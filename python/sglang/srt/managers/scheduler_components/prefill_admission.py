@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
@@ -58,6 +59,7 @@ from sglang.srt.managers.schedule_batch import (
     ScheduleBatch,
     split_cached_prefix_by_tier,
 )
+from sglang.srt.managers.schedule_policies import prefill_time_budget
 from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -220,6 +222,46 @@ def windows_retire_behind_checkpoints(tree_cache: Optional[BasePrefixCache]) -> 
     )
 
 
+_exact_span_stats = {"n": 0, "tokens": 0, "waits": [], "other": [], "failed": 0}
+
+
+def _quantile(values: list, f: float) -> float:
+    values = sorted(values)
+    return values[min(len(values) - 1, int(f * len(values)))] if values else 0.0
+
+
+def _count_exact_span(req: Req, hidden: int) -> None:
+    """Log how many admissions had a hidden load-back span and how long they
+    queued. Wait quantiles cover the admissions since the previous report."""
+    st = _exact_span_stats
+    entered = req.time_stats.wait_queue_entry_time
+    wait = time.perf_counter() - entered if entered else 0.0
+    if not hidden:
+        st["other"].append(wait)
+        return
+    st["n"] += 1
+    st["tokens"] += hidden
+    st["waits"].append(wait)
+    st["failed"] += req.host_loaded_length == 0
+    if st["n"] == 1 or st["n"] % 50 == 0:
+        w, o = st["waits"], st["other"]
+        logger.info(
+            "Exact load-back span (%s): affected=%d others=%d hidden_tokens=%d "
+            "refused=%d wait_p50/p90=%.3f/%.3f others_wait_p50/p90=%.3f/%.3f",
+            "fixed" if envs.SGLANG_OPT_EXACT_LOAD_BACK_SPAN.get() else "observed",
+            st["n"],
+            len(o),
+            st["tokens"],
+            st["failed"],
+            _quantile(w, 0.5),
+            _quantile(w, 0.9),
+            _quantile(o, 0.5),
+            _quantile(o, 0.9),
+        )
+        if st["n"] > 1:
+            st["waits"], st["other"] = [], []
+
+
 class PrefillAdder:
     def __init__(
         self,
@@ -264,6 +306,8 @@ class PrefillAdder:
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
         self.chunked_req_limit: Optional[int] = None
+        tb = prefill_time_budget.shared(envs.SGLANG_OPT_PREFILL_TIME_BUDGET.get())
+        self.time_budget = tb if tb is not None and tb.ms else None
         self.dllm_config = dllm_config
         # Mamba checkpoints only land on page-aligned chunk ends.
         # Exact fill ends a chunk off the page grid; deterministic mode keeps chunk
@@ -521,6 +565,11 @@ class PrefillAdder:
             prefill_tokens=req.prefix_len + extend_input_len,
         )
 
+    time_budget = None
+    # A chunk opened under the time budget ends admission for this pass.
+    time_budget_spent = False
+    _time_cut = None
+
     def ceil_paged_tokens(self, tokens: int) -> int:
         return -(-tokens // self.page_size) * self.page_size
 
@@ -563,7 +612,7 @@ class PrefillAdder:
         if no_token:
             return AddReqResult.NO_TOKEN
 
-        if self.rem_input_tokens <= 0:
+        if self.rem_input_tokens <= 0 or self.time_budget_spent:
             return AddReqResult.OTHER
 
         if self.dllm_config is not None:
@@ -1213,11 +1262,25 @@ class PrefillAdder:
         # The temporary pin excludes this prefix from the evictable budget.
         # Selection itself neither allocates slots nor materializes host hits.
         with self._lock_node(req.last_node):
+            # Shape the admission by the span the load-back will expose. The KV
+            # charge (`total_tokens`) stays as conservative as before.
+            load_span = req.host_hit_length
+            hidden_span = 0
+            if (
+                envs.SGLANG_OPT_EXACT_LOAD_BACK_SPAN.get()
+                and req.hidden_load_back_span
+                and req.needs_host_load_back()
+                and self.dllm_config is None
+                and self.kv_shard_scratch_spec is None
+                and not self.memory_budget.prices_by_demand
+                and not self.memory_budget.requires_final_shape_check
+            ):
+                load_span += req.hidden_load_back_span
             admission = self._select_prefill_admission(
                 req,
                 total_tokens=total_tokens,
                 state_slots=state_slots,
-                host_hit_length=req.host_hit_length,
+                host_hit_length=load_span,
                 window_host_hit_lengths=req.window_host_hit_lengths,
                 truncation_align_size=truncation_align_size,
                 has_chunked_req=has_chunked_req,
@@ -1296,7 +1359,7 @@ class PrefillAdder:
                             req, pool="load_back_budget"
                         )
                         return AddReqResult.NO_TOKEN
-                    promised_host_hit = req.host_hit_length
+                    promised_host_hit = load_span
                     with self.memory_budget.load_back_scope(**load_budget):
                         loaded = self.tree_cache.init_load_back(
                             InitLoadBackParams(
@@ -1309,6 +1372,18 @@ class PrefillAdder:
                     return AddReqResult.OTHER
                 req.host_loaded_length, req.last_node = loaded
                 state_slots = self._state_slots_for_req(req)
+                if load_span != req.host_hit_length:
+                    hidden_span = load_span - req.host_hit_length
+                    if req.host_loaded_length:
+                        # The tree's own promise keeps its all-or-nothing check.
+                        promised_host_hit = min(
+                            promised_host_hit,
+                            max(req.host_hit_length, req.host_loaded_length),
+                        )
+                elif req.host_loaded_length > req.host_hit_length and (
+                    envs.SGLANG_LOG_HIDDEN_LOAD_BACK_SPAN.get()
+                ):
+                    hidden_span = req.host_loaded_length - req.host_hit_length
                 if 0 < req.host_loaded_length < promised_host_hit:
                     raise RuntimeError(
                         "HiCache load-back must commit all promised FULL tokens or none: "
@@ -1372,6 +1447,11 @@ class PrefillAdder:
                     return AddReqResult.OTHER
 
             self._commit_prefill_admission(req, admission, state_slots)
+            if (
+                envs.SGLANG_OPT_EXACT_LOAD_BACK_SPAN.get()
+                or envs.SGLANG_LOG_HIDDEN_LOAD_BACK_SPAN.get()
+            ):
+                _count_exact_span(req, hidden_span)
 
         # This verdict controls the next candidate, not the committed request.
         return self.budget_state()
@@ -1433,6 +1513,31 @@ class PrefillAdder:
         if not can_admit:
             return self._refused()
 
+        time_cut = None
+        self._time_cut = None
+        if (
+            self.time_budget is not None
+            and chunk_tokens_limit is not None
+            and chunk_tokens_limit >= 2 * self.page_size
+            and not has_chunked_req
+            and not replay_len
+            and truncation_align_size is None
+            and self._time_budget_applies(req)
+        ):
+            layout = [(r.extend_len, r.prefix_len) for r in self.can_run_list]
+            # Page rounding can make a request that fits the limit a chunk.
+            left = (
+                extend_len
+                if chunk_fit_tokens <= chunk_tokens_limit
+                else max(extend_len, chunk_tokens_limit + 1)
+            )
+            cut = self.time_budget.choose(layout, left, prefix_len, chunk_tokens_limit)
+            if cut < left:
+                if not self.time_budget.may_start(layout):
+                    self.time_budget.deferred += 1
+                    return AddReqResult.OTHER
+                time_cut = max(self.page_size, cut // self.page_size * self.page_size)
+
         # Without chunking, allow the first request even above the input cap.
         if (
             self.rem_chunk_tokens is None
@@ -1452,7 +1557,9 @@ class PrefillAdder:
             if extend_len <= 0:
                 return AddReqResult.OTHER
             max_new_tokens = 0
-        elif chunk_tokens_limit is not None and chunk_fit_tokens > chunk_tokens_limit:
+        elif chunk_tokens_limit is not None and (
+            chunk_fit_tokens > chunk_tokens_limit or time_cut is not None
+        ):
             if has_chunked_req:
                 # Only one unfinished chunked request can be tracked; a
                 # continuation cut short by memory leaves chunk budget to spare.
@@ -1469,7 +1576,9 @@ class PrefillAdder:
                         extend_len // truncation_align_size * truncation_align_size
                     )
             else:
-                extend_len = chunk_tokens_limit // self.page_size * self.page_size
+                extend_len = (
+                    (time_cut or chunk_tokens_limit) // self.page_size * self.page_size
+                )
                 if truncation_align_size is not None:
                     extend_len = (
                         extend_len // truncation_align_size * truncation_align_size
@@ -1483,6 +1592,8 @@ class PrefillAdder:
             is_chunked = True
             max_new_tokens = 0
             tile_tokens = extend_len
+            if time_cut is not None:
+                self._time_cut = (req, extend_len)
 
         if (
             self.dllm_config is None
@@ -1519,6 +1630,18 @@ class PrefillAdder:
             chunk_tokens_limit,
         )
 
+    def _time_budget_applies(self, req: Req) -> bool:
+        return (
+            self.dllm_config is None
+            and not self.exact_chunk_fill
+            and not self.strict_chunk_grid
+            and self.mamba_chunk_grid <= 1
+            and not self.kv_shard_granule
+            and self.kv_shard_scratch_spec is None
+            and self.logical_page_size == self.page_size
+            and req.bidir_prefix_len < 0
+        )
+
     def _commit_prefill_admission(
         self, req: Req, admission: _PrefillAdmission, state_slots: int
     ) -> None:
@@ -1528,6 +1651,11 @@ class PrefillAdder:
         self.can_run_list.append(req)
         if admission.is_chunked:
             self.new_chunked_req = req
+        if self._time_cut is not None and self._time_cut[0] is req:
+            # Memory was priced at the full chunk limit; admit no one after it.
+            self.time_budget_spent = True
+            if (note := self.time_budget.note_cut(admission.extend_len)) is not None:
+                logger.info(note)
         self._update_prefill_budget(
             admission.prefix_len,
             admission.extend_len,

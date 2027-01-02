@@ -38,6 +38,7 @@ struct NVLinkCommPushParams {
   // the input starting at `r * avg + min(r, rem)`.
   uint32_t tokens_avg;
   uint32_t tokens_rem;
+  // AGCols divides by vectors per rank, RS divides by vectors per token.
   fast_mod_div_u32_t vecs_per_token_div;
   PushWorkSpace<kWorldSize> ws;
 };
@@ -69,9 +70,10 @@ inline constexpr uint32_t kPullCTASize = 512;   // max value
 #define PULL_KERNEL __global__ __launch_bounds__(kPullCTASize, 1)
 
 enum Primitive {
-  RS = 0b01,     // Reduce-Scatter
-  AG = 0b10,     // All-Gather
-  AR = RS | AG,  // All-Reduce = RS + AG
+  RS = 0b01,            // Reduce-Scatter
+  AG = 0b10,            // All-Gather
+  AR = RS | AG,         // All-Reduce = RS + AG
+  AGCols = AG | 0b100,  // TP8 vocab push with the same wire layout as AG
 };
 
 template <typename vec_t>
@@ -261,7 +263,17 @@ PUSH_KERNEL void nvlink_push_kernel(const __grid_constant__ NVLinkCommPushParams
       do {
         ptx::ld_relaxed_16B(vec, poll_base, vid);
       } while (Lamport::has_pos_zero(vec.data()));
-      vec.store(params.output, vid);
+      if constexpr (kPrim == Primitive::AGCols) {
+        // Vectors arrive as [rank, row, col]. Place them in [row, rank, col]
+        // at the final store. Polling, clearing and epoch order stay linear.
+        static_assert(kWorldSize == 8);
+        constexpr uint32_t kRowVecs = 32768 / kVecSize;
+        const auto [rank, v] = math::div(vid, params.vecs_per_token_div);
+        const auto index = (v / kRowVecs * kWorldSize + rank) * kRowVecs + v % kRowVecs;
+        vec.store(params.output, index);
+      } else {
+        vec.store(params.output, vid);
+      }
       ptx::st_global_16B(pos_zero_vec, poll_base, vid);
     }
   }
@@ -464,7 +476,14 @@ struct NVLinkComm {
     const auto out_nbytes = static_cast<int64_t>(out.numel() * sizeof(T));
     const auto num_tokens = static_cast<uint32_t>(in.size(0));
     const auto out_tokens = static_cast<uint32_t>(out.size(0));
-    const auto total_tokens = kPrim == Primitive::AG ? out_tokens : num_tokens;
+    constexpr bool kCols = kPrim == Primitive::AGCols;
+    if constexpr (kCols) {
+      static_assert(kWorldSize == 8);
+      CHECK_HOST(!residual.has_value());
+      CHECK_HOST(hidden_size == 32768 && num_tokens > 0);
+      CHECK_HOST(out.size(0) == in.size(0) * kWorldSize);
+    }
+    const auto total_tokens = (kPrim == Primitive::AG || kCols) ? out_tokens : num_tokens;
     const auto routing = get_routing(total_tokens, rank, kWorldSize);
 
     uint32_t dst_offset = 0;
@@ -477,7 +496,7 @@ struct NVLinkComm {
       CHECK_HOST(out_nbytes <= push.slot_bytes);
       // dst_offset is not used for this case
     } else {
-      static_assert(kPrim == Primitive::AG);
+      static_assert(kPrim == Primitive::AG || kCols);
       CHECK_HOST(num_tokens == routing.num_rank_tokens);
       CHECK_HOST(out_nbytes <= slot_bytes * kWorldSize);
       dst_offset = routing.prefix_tokens * static_cast<uint32_t>(num_vecs_per_token * kVecBytes);
@@ -506,11 +525,13 @@ struct NVLinkComm {
         .num_vecs_per_token = num_vecs_per_token,
         .tokens_avg = in_tokens_total / kWorldSize,
         .tokens_rem = in_tokens_total % kWorldSize,
-        .vecs_per_token_div = fast_mod_div_u32_t{num_vecs_per_token},
+        .vecs_per_token_div = fast_mod_div_u32_t{kCols ? num_push_vecs : num_vecs_per_token},
         .ws = push.get_workspace<kWorldSize>(/*size=*/0),
     };
-    const auto kernel = residual.has_value() ? nvlink_push_kernel<T, true, kPrim, kWorldSize, kUsePDL>
-                                             : nvlink_push_kernel<T, false, kPrim, kWorldSize, kUsePDL>;
+    auto kernel = nvlink_push_kernel<T, false, kPrim, kWorldSize, kUsePDL>;
+    if constexpr (!kCols) {
+      if (residual.has_value()) kernel = nvlink_push_kernel<T, true, kPrim, kWorldSize, kUsePDL>;
+    }
     host::LaunchKernel(push.default_blocks, block_size, device).enable_pdl(kUsePDL)(kernel, params);
   }
 
@@ -580,6 +601,10 @@ struct NVLinkComm {
   }
 
  public:
+  static void ergo_tp8_push_cols(CommunicatorRef comm, TensorView in, TensorView out) {
+    return run_push<Primitive::AGCols, 8>(comm->get_push_obj(), in, out, {});
+  }
+
   // specialized for each world size
   template <uint32_t kWorldSize>
   static void

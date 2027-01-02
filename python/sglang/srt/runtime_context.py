@@ -662,6 +662,8 @@ class Flags(_FlagGroupBase):
     moe: MoeFlags = msgspec.field(default_factory=MoeFlags)
     dp: DpFlags = msgspec.field(default_factory=DpFlags)
     sp: SpFlags = msgspec.field(default_factory=SpFlags)
+    # Standalone communicators probe peer access until parallel bootstrap opts out.
+    assume_p2p_access: bool = False
 
 
 class Resources(_FlagGroupBase):

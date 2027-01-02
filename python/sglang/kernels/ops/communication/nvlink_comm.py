@@ -60,6 +60,25 @@ def _jit_push_module(dtype: torch.dtype, world_size: int) -> Module:
 
 
 @cache_once
+def _jit_ergo_tp8_push_cols(dtype: torch.dtype) -> Module:
+    args = make_cpp_args(dtype, is_arch_support_pdl())
+    return load_jit(
+        "ergo_tp8_push_cols",
+        *args,
+        cuda_files=["distributed/nvlink_comm.cuh"],
+        cuda_wrappers=[("gather", f"NVLinkComm<{args}>::ergo_tp8_push_cols")],
+    )
+
+
+def ergo_tp8_push_cols(
+    comm: Communicator, input: torch.Tensor, output: torch.Tensor
+) -> None:
+    """Write TP8 push results in [rows, 8 * 32768] order into private storage."""
+    # Present the physical shape to the same host checks and routing as AG.
+    _jit_ergo_tp8_push_cols(input.dtype).gather(comm, input, output.view(-1, 32768))
+
+
+@cache_once
 def _jit_gather_cols_module(dtype: torch.dtype, num_unroll: int) -> Module:
     args = make_cpp_args(dtype, is_arch_support_pdl())
     return load_jit(

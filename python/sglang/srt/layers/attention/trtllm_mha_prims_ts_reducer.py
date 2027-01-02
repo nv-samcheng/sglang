@@ -35,9 +35,8 @@ bit-identical. It changes only
 
 Only the runtime-split schedule with more than four live splits is replaced;
 every other reducer schedule (compact S2-S4, clustered static splits, the
-serial reference) still launches FlashInfer's kernel. The replacement is
-installed only while sglang plans a family whose ``reducer`` is set, and the
-reducer's persistent compile-cache key gets this file's digest and the mode,
+serial reference) follows the FlashInfer schedule. The planner takes the
+reducer and its persistent compile-cache key (source digest and mode),
 so stock and wide reducers never share a cached artifact.
 
 Mode string: ``wide[:threads=N][:batch=N][:trigger=0|1]`` (defaults 128, 0 = auto, 0).
@@ -45,7 +44,6 @@ Mode string: ``wide[:threads=N][:batch=N][:trigger=0|1]`` (defaults 128, 0 = aut
 
 from __future__ import annotations
 
-import contextlib
 import functools
 import hashlib
 from dataclasses import dataclass
@@ -105,7 +103,6 @@ def _source_digest() -> str:
     digest = hashlib.sha256(here.read_bytes())
     digest.update((here.parent / "trtllm_mha_prims_ts_reducer_kernel.py").read_bytes())
     digest.update((here.parent / "trtllm_mha_prims_ts_fi.py").read_bytes())
-    digest.update((here.parent / "trtllm_mha_prims_ts_early.py").read_bytes())
     return digest.hexdigest()[:16]
 
 
@@ -124,47 +121,10 @@ def _kernels():
     return trtllm_mha_prims_ts_reducer_kernel
 
 
-@contextlib.contextmanager
 def wide_reducer(mode: Optional[WideReducerMode], splits: int = 0):
-    """While active, Prims-TS decode compiles with the wide reducer
-    (``splits``: the plan's forced split count, for an automatic load batch).
-
-    Drops ``get_compiled_decode``'s in-process memo on entry and exit so the
-    plan made inside compiles (or loads) the wide reducer and later stock
-    plans do not reuse it.
-    """
+    """Return the launch callable and its persistent compile-cache key."""
     if mode is None:
-        yield
-        return
-    from sglang.srt.layers.attention import trtllm_mha_prims_ts_fi as pts_fi
-
-    # FlashInfer 0.7.7: variants.decode.launch imports launch_separate_reduction
-    # from variants.decode.kernel.reduction inside the compile path and calls
-    # build_and_load_attention_kernel as a module global.
-    pts_decode = pts_fi.module("launch")
-    pts_reduction = pts_fi.module("reduction")
-    launch_name = "launch_separate_reduction"
-    compiled_decode = pts_decode.get_compiled_decode
-
+        return None, ()
     mode = mode.resolve(splits)
-    launch = _launch_for(mode)
-    original_launch = getattr(pts_reduction, launch_name)
-    original_build = pts_decode.build_and_load_attention_kernel
     key = ("sglang_prims_ts_reducer", mode.tag, _source_digest())
-
-    def build_and_load_attention_kernel(
-        family, kind, spec, options, compile_fn, *, extra=()
-    ):
-        if kind == "reducer":
-            extra = tuple(extra) + (key,)
-        return original_build(family, kind, spec, options, compile_fn, extra=extra)
-
-    compiled_decode.cache_clear()
-    setattr(pts_reduction, launch_name, launch)
-    pts_decode.build_and_load_attention_kernel = build_and_load_attention_kernel
-    try:
-        yield
-    finally:
-        setattr(pts_reduction, launch_name, original_launch)
-        pts_decode.build_and_load_attention_kernel = original_build
-        compiled_decode.cache_clear()
+    return _launch_for(mode), (key,)

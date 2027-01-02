@@ -12,13 +12,13 @@ Decode: uses XQA on SM90 and SM120, TRTLLM-GEN on SM100.
 Sliding window and attention sink features are supported.
 """
 
-import contextlib
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
+from sglang.kernels.ops.attention.trtllm_gen_decode import trtllm_gen_decode
 from sglang.kernels.ops.attention.trtllm_mha_graph_metadata import (
     Q_MODE_NONE,
     Q_MODE_STRIDED,
@@ -31,7 +31,6 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 from sglang.kernels.ops.attention.utils import canonicalize_stride
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention import (
-    trtllm_mha_prims_ts_early,
     trtllm_mha_prims_ts_fi,
 )
 from sglang.srt.layers.attention.base_attn_backend import (
@@ -90,6 +89,10 @@ from sglang.srt.utils import is_flashinfer_available, print_info_once
 
 logger = logging.getLogger(__name__)
 
+_late_intake = None
+if envs.SGLANG_OPT_DISAGG_PREFILL_LATE_INTAKE_MS.get() > 0:
+    from sglang.srt.disaggregation import late_intake as _late_intake
+
 if is_flashinfer_available():
     import flashinfer
 
@@ -110,6 +113,7 @@ _XQA_SEMAPHORE_BYTES = 8 * 1024 * 1024
 # FP8 K/V (_bf16q_fp8kv_context; requests are grouped under it, a longer request gets
 # its own group).
 _BF16Q_FP8KV_SCRATCH_TOKENS = 262144
+_CTX_HOST_OFFSETS = envs.SGLANG_OPT_TRTLLM_MHA_CTX_HOST_OFFSETS.get()
 # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_BF16_STAGES=auto: per-batch kv_stages of the
 # BF16 SWA Prims-TS family (Ergo TP8 per-rank shape: 8 q / 1 KV head, window 511,
 # verify q_len 4-8) from a GB300 L0 cold sweep (us per call, auto
@@ -118,6 +122,13 @@ _BF16Q_FP8KV_SCRATCH_TOKENS = 262144
 # (not swept; the tile_q switch lies there); B96 10.95 -> 10.81, B128 11.85 -> 11.52
 # (3 stages). VR (10, 7) keeps the automatic plan until its own sweep.
 _SWA_BF16_KV_STAGES_BY_CC = {(10, 3): "16:0,64:6,95:0,100000:3"}
+
+_ctx_groups = None
+if envs.SGLANG_OPT_TRTLLM_MHA_CTX_GROUPS.get():
+    from sglang.srt.layers.attention import trtllm_ctx_groups as _ctx_groups
+
+    if not _ctx_groups.enable(envs.SGLANG_OPT_TRTLLM_MHA_CTX_GROUPS.get()):
+        _ctx_groups = None
 # STAGES=auto by (compute capability, per-rank KV heads), over the table above: GB300
 # at 2 KV heads (TEP4 / TP4: 16 q / 2 KV heads) keeps the automatic plan at every
 # batch. The 1-KV-head table's 6-stage B17-64 entry with the automatic two KV instances
@@ -310,15 +321,14 @@ def _full_attn_kv_split_from_table(table: tuple, base_ctas: int) -> Optional[int
     return None
 
 
-@contextlib.contextmanager
-def _trtllm_decode_sm_count(sm_count: int):
-    # FlashInfer has no per-call KV split yet; it reads get_device_sm_count per call.
-    original = flashinfer.decode.get_device_sm_count
-    flashinfer.decode.get_device_sm_count = lambda device: sm_count
-    try:
-        yield
-    finally:
-        flashinfer.decode.get_device_sm_count = original
+def _trtllm_decode(*, sm_count=None, backend="auto", **kwargs):
+    # FlashInfer's high-level entry point always queries the physical SM count.
+    # Only generation with explicit splits or the K-only V layout needs the FFI.
+    if sm_count is not None or kwargs.get("bf16q_fp8kv_transform_mode") == "k_only":
+        return trtllm_gen_decode(sm_count=sm_count, **kwargs)
+    return flashinfer.decode.trtllm_batch_decode_with_kv_cache(
+        backend=backend, **kwargs
+    )
 
 
 def _trtllm_native_nvfp4_kv_buffer(token_to_kv_pool, layer_id: int):
@@ -376,6 +386,8 @@ class TRTLLMMHAMetadata:
     # full->SWA translated out_cache_loc (SWA KV-store write target)
     swa_out_cache_loc: torch.Tensor = None
     is_ragged_verify: bool = False
+    # Per-forward packed query offsets, KV lengths and cropped page table.
+    packed_draft: Optional[tuple] = None
     # ENCODER_ONLY target-verify (bidirectional attention over the window):
     # bs*L single-token decode rows whose kv length spans the whole window,
     # so each token attends the full window despite the causal decode kernel.
@@ -385,6 +397,8 @@ class TRTLLMMHAMetadata:
     # Prefix before trailing one-token requests; -1 means there is no decode tail.
     mixed_prefill_reqs: int = -1
     mixed_prefill_tokens: int = 0
+    # Host copy of cu_seqlens_q (SGLANG_OPT_TRTLLM_MHA_CTX_HOST_OFFSETS).
+    cu_seqlens_q_host: Optional[list[int]] = None
     # fmha_v2 prefill: the (row, column) of each page-table entry the batch
     # reads, in copy order, and the block table over that copy.
     fmha_v2_copy_rows: torch.Tensor = None
@@ -420,6 +434,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     _pf_sm_count: Optional[int] = None
     _encoder_verify_kv_splits: int = 0
     _full_attn_kv_split_table: tuple = ()
+    _ergo_draft_model = None
     # Set in __init__ when SGLANG_TRTLLM_MHA_PRIMS_TS_* moves verify calls to Prims-TS.
     _prims_ts: Optional[PrimsTSVerifyAttention] = None
     _swa_tg_spec: str = ""
@@ -528,6 +543,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         self.target_verify_metadata = {}
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
         self.is_draft_runner = model_runner.is_draft_worker
+        if self.is_draft_runner:
+            from sglang.srt.models import ergo_draft
+
+            if ergo_draft.ENABLED:
+                self._ergo_draft_model = model_runner.model
         self._verify_mask: Optional[VerifyMask] = None
 
         self._nvfp4_fp8_output = None
@@ -799,9 +819,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             and torch.device(self.device).type == "cuda"
             and torch.cuda.is_available()
         ):
-            # FlashInfer's K-only cubins read V through an unswizzled TMA box (wrong
-            # attention output); install the host-side fix and self-test it, or refuse
-            # to start.
+            # A bad V layout silently permutes columns; test it before serving.
             from sglang.srt.layers.attention.trtllm_gen_konly_fix import (
                 ensure_konly_fmha,
             )
@@ -1011,8 +1029,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             else ()
         )
         # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_EARLY_TRIGGER: release the PDL dependents right
-        # after the acquire (FlashInfer patch 0004's config field when present, else
-        # trtllm_mha_prims_ts_early on stock FlashInfer).
+        # after the acquire in the packaged Mega kernels.
         early_trigger = envs.SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_EARLY_TRIGGER.get()
         early_mode = ""
         if early_trigger:
@@ -1023,19 +1040,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     "acquire): Prims-TS keeps its tail release."
                 )
                 early_trigger = False
-            elif trtllm_mha_prims_ts_early.config_has_field():
-                launch_fields += (("early_launch_dependents", True),)
-                early_trigger, early_mode = False, "FlashInfer early_launch_dependents"
-            elif why := trtllm_mha_prims_ts_early.supported():
-                logger.warning(
-                    "SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_EARLY_TRIGGER: the early release "
-                    "cannot be applied to this FlashInfer (%s); Prims-TS keeps plain "
-                    "PDL with its tail release.",
-                    why,
-                )
-                early_trigger = False
             else:
-                early_mode = "sglang release after the PDL acquire"
+                early_mode = "Mega release after the PDL acquire"
         families: dict[str, PrimsTSFamily] = {}
         skipped: set[str] = set()  # families not planned here (logged once)
         for module in model_runner.model.modules():
@@ -1130,6 +1136,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 "SGLANG_TRTLLM_MHA_PRIMS_TS_* ignored (trtllm-gen verify): %r", e
             )
             return None
+        if draft and (minimum := envs.SGLANG_OPT_DSPARK_PACKED_Q_MIN_BATCH.get()):
+            from sglang.srt.layers.attention.trtllm_mha_prims_ts_draft import (
+                PackedDraft,
+            )
+
+            prims_ts.packed_draft = PackedDraft(prims_ts, minimum)
         print_info_once(
             (
                 "TRTLLM MHA draft verify attention on Prims-TS (BF16, "
@@ -1322,7 +1334,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 f"{self._encoder_verify_kv_splits} KV splits per (row, KV head)."
             )
 
-    def _full_attn_kv_split_scope(
+    def _full_attn_kv_sm_count(
         self,
         *,
         window_left: int,
@@ -1330,10 +1342,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         kv_cache,
         splits: Optional[int] = None,
         min_bs: Optional[int] = None,
-    ):
-        """The SM-count scope of one trtllm-gen decode call under
-        SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS (or, with ``splits``/``min_bs``, another
-        knob's split count); a no-op on sliding-window layers."""
+    ) -> Optional[int]:
+        """The generation grid for this group, or None for FlashInfer's choice."""
         if splits is None and self._full_attn_kv_split_table and window_left < 0:
             # SGLANG_OPT_TRTLLM_MHA_FULL_ATTN_KV_SPLITS_TABLE: a listed base CTA count
             # takes its split exactly, at any batch; other counts keep the fixed split.
@@ -1343,7 +1353,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 self._full_attn_kv_split_table, batch_size * num_kv_heads
             )
             if table_splits is not None:
-                sm_count = _full_attn_kv_split_sm_count(
+                return _full_attn_kv_split_sm_count(
                     splits=table_splits,
                     batch_size=batch_size,
                     num_kv_heads=num_kv_heads,
@@ -1351,28 +1361,22 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     max_split_ctas=self._full_attn_kv_split_max_ctas,
                     exact=True,
                 )
-                if sm_count is None:
-                    return contextlib.nullcontext()
-                return _trtllm_decode_sm_count(sm_count)
         if splits is None:
             splits = self._full_attn_kv_splits
         if splits < 2 or window_left >= 0:
-            return contextlib.nullcontext()
+            return None
         if min_bs is None:
             min_bs = self._full_attn_kv_split_min_bs
         if batch_size < min_bs:
-            return contextlib.nullcontext()
+            return None
         k_cache = kv_cache[0] if isinstance(kv_cache, (tuple, list)) else kv_cache
-        sm_count = _full_attn_kv_split_sm_count(
+        return _full_attn_kv_split_sm_count(
             splits=splits,
             batch_size=batch_size,
             num_kv_heads=k_cache.shape[-3],  # HND paged cache
             device_sm_count=self._device_sm_count,
             max_split_ctas=self._full_attn_kv_split_max_ctas,
         )
-        if sm_count is None:
-            return contextlib.nullcontext()
-        return _trtllm_decode_sm_count(sm_count)
 
     def _fmha_v2_paged_inputs(
         self,
@@ -1511,6 +1515,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     ) -> Optional[torch.Tensor]:
         """A fixed-q-len target-verify call on Prims-TS: one causal seq_len_q=L
         call per request for the target's layers. None: run trtllm-gen instead."""
+        if self._ergo_draft_model is not None:
+            from sglang.srt.models import ergo_draft
+
+            if ergo_draft.skip_prims(self, q, layer):
+                return None
         metadata = self.forward_metadata
         if metadata.is_ragged_verify or layer.attn_type != AttentionType.DECODER:
             return None
@@ -1527,6 +1536,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 for lo, hi in self._swa_tg_ranges_for(layer.tp_k_head_num)
             ):
                 return None  # trtllm-gen persistent kernel (SWA_TG_BS)
+        packed = self._prims_ts.packed_draft
+        segments = None
+        if packed is not None and packed.covers(
+            family, metadata.cache_seqlens_int32.shape[0], metadata.max_seq_len_q
+        ):
+            segments = packed.metadata(metadata, page_table)
         return self._prims_ts.run(
             family,
             q,
@@ -1540,6 +1555,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             window_left=layer.sliding_window_size,
             softmax_scale=bmm1_scale,
             output_scale=bmm2_scale,
+            packed_segments=segments,
         )
 
     def _finalize_nvfp4_output(
@@ -2162,6 +2178,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 self._encoder_only_page_table(metadata)[metadata.encoder_row_map]
             )
 
+        # This object is reused across warmups and graph capture. Always
+        # record segment generation after the current metadata update.
+        metadata.packed_draft = None
         self.forward_metadata = metadata
 
     def update_verify_buffers_to_fill_after_draft(
@@ -2550,6 +2569,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 )
             else:
                 metadata.cu_seqlens_q = metadata.cu_seqlens_k
+            if _CTX_HOST_OFFSETS and batch_size > 1:
+                metadata.cu_seqlens_q_host = self._host_cu_seqlens_q(forward_batch)
             if self.use_fmha_v2 and not forward_batch.forward_mode.is_draft_extend_v2():
                 self._init_fmha_v2_batch_pages(metadata, forward_batch)
 
@@ -2713,6 +2734,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     ) -> torch.Tensor:
         """Run decode, optionally sorting and splitting requests by KV length."""
 
+        draft_sms = None
+        if self._ergo_draft_model is not None:
+            from sglang.srt.models import ergo_draft
+
+            draft_sms = ergo_draft.decode_sm_count(
+                self, kv_cache, seq_lens, q_len_per_req
+            )
         resolved_out_dtype = (
             out_dtype
             if out_dtype is not None
@@ -2725,29 +2753,30 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 kwargs["q_len_per_req"] = q_len_per_req
             if mask is not None:
                 kwargs["mask"] = mask[: group_seq_lens.shape[0]]
-            with self._full_attn_kv_split_scope(
+            group_sms = self._full_attn_kv_sm_count(
                 window_left=window_left,
                 batch_size=group_query.shape[0] // q_len_per_req,  # as FlashInfer
                 kv_cache=kv_cache,
-            ):
-                return flashinfer.decode.trtllm_batch_decode_with_kv_cache(
-                    query=group_query,
-                    kv_cache=kv_cache,
-                    workspace_buffer=self.workspace_buffer,
-                    block_tables=group_block_tables,
-                    seq_lens=group_seq_lens,
-                    max_seq_len=self.max_kv_len,
-                    bmm1_scale=bmm1_scale,
-                    bmm2_scale=bmm2_scale,
-                    window_left=window_left,
-                    sinks=sinks,
-                    skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
-                    out=group_out,
-                    out_dtype=None if group_out is not None else resolved_out_dtype,
-                    kv_cache_sf=kv_cache_sf,
-                    multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
-                    **kwargs,
-                )
+            )
+            return _trtllm_decode(
+                sm_count=group_sms if group_sms is not None else draft_sms,
+                query=group_query,
+                kv_cache=kv_cache,
+                workspace_buffer=self.workspace_buffer,
+                block_tables=group_block_tables,
+                seq_lens=group_seq_lens,
+                max_seq_len=self.max_kv_len,
+                bmm1_scale=bmm1_scale,
+                bmm2_scale=bmm2_scale,
+                window_left=window_left,
+                sinks=sinks,
+                skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
+                out=group_out,
+                out_dtype=None if group_out is not None else resolved_out_dtype,
+                kv_cache_sf=kv_cache_sf,
+                multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
+                **kwargs,
+            )
 
         num_requests = seq_lens.shape[0]
         # A sliding-window layer reads at most window_left + 1 tokens per request, so
@@ -2941,6 +2970,42 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             return None
         return [int(x) for x in cpu[: cache_seqlens.shape[0]].tolist()]
 
+    @staticmethod
+    def _host_cu_seqlens_q(forward_batch: ForwardBatch) -> Optional[list[int]]:
+        """cu_seqlens_q of a plain extend batch, from the host lengths its device
+        tensors were built from; None when those lengths are absent or disagree."""
+        q_lens = forward_batch.extend_seq_lens_cpu
+        prefix_lens = forward_batch.extend_prefix_lens_cpu
+        seq_lens = forward_batch.seq_lens_cpu
+        if (
+            forward_batch.forward_mode != ForwardMode.EXTEND
+            or forward_batch.spec_info is not None
+            or q_lens is None
+            or prefix_lens is None
+            or seq_lens is None
+            or {len(q_lens), len(prefix_lens), len(seq_lens)}
+            != {forward_batch.batch_size}
+        ):
+            return None
+        offsets = [0]
+        for q, p, n in zip(q_lens, prefix_lens, seq_lens.tolist()):
+            if q <= 0 or p < 0 or p + q != n:
+                return None
+            offsets.append(offsets[-1] + int(q))
+        return offsets
+
+    def _group_cu_seqlens_q(self, cu_seqlens_q, batch: int, rows: int) -> list[int]:
+        md = self.forward_metadata
+        host = md.cu_seqlens_q_host
+        if (
+            host is not None
+            and len(host) > batch
+            and cu_seqlens_q.data_ptr() == md.cu_seqlens_q.data_ptr()
+            and host[batch] <= rows
+        ):
+            return host
+        return [int(x) for x in cu_seqlens_q.tolist()]
+
     def _bf16q_fp8kv_context(
         self,
         q: torch.Tensor,
@@ -2983,7 +3048,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 start, tokens = i, 0
             tokens += n
         groups.append((start, batch))
-        cu_q_cpu = None if len(groups) == 1 else [int(x) for x in cu_seqlens_q.tolist()]
+        if len(groups) == 1:
+            cu_q_cpu = None
+        elif _CTX_HOST_OFFSETS:
+            cu_q_cpu = self._group_cu_seqlens_q(cu_seqlens_q, batch, q.shape[0])
+        else:
+            cu_q_cpu = [int(x) for x in cu_seqlens_q.tolist()]
         for r0, r1 in groups:
             k_bf16, v_bf16, tables = gather_dequant_fp8_pages(
                 k_cache,
@@ -3068,6 +3138,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         save_kv_cache=True,
         **kwargs,
     ):
+        if _late_intake is not None and not self.is_draft_runner:
+            _late_intake.mark(layer.layer_id)
         cp_active = is_cp_active(forward_batch)
         uses_native_fp4 = self._forward_extend_uses_native_fp4(forward_batch)
         if uses_native_fp4 and cp_active:
@@ -3262,32 +3334,33 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 # expanded rows, or bs folded rows) and splits each (row, KV head)
                 # into only sm_count // (rows * kv_heads) CTAs;
                 # SGLANG_TRTLLM_MHA_ENCODER_VERIFY_KV_SPLITS raises that (default off).
-                with self._full_attn_kv_split_scope(
+                encoder_sms = self._full_attn_kv_sm_count(
                     window_left=layer.sliding_window_size,
                     batch_size=encoder_q.shape[0],
                     kv_cache=kv_cache,
                     splits=self._encoder_verify_kv_splits,
                     min_bs=1,
-                ):
-                    o = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
-                        query=encoder_q,
-                        kv_cache=kv_cache,
-                        workspace_buffer=self.workspace_buffer,
-                        block_tables=encoder_page_table,
-                        seq_lens=encoder_seq_lens,
-                        max_seq_len=self.max_kv_len,
-                        bmm1_scale=bmm1_scale,
-                        bmm2_scale=bmm2_scale,
-                        window_left=layer.sliding_window_size,
-                        sinks=encoder_sinks,
-                        skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
-                        out=native_out,
-                        out_dtype=(None if uses_native_fp4 else self.q_data_type),
-                        kv_cache_sf=kv_cache_block_scales,
-                        q_len_per_req=1,
-                        multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
-                        **self._bf16q_fp8kv_kwargs(encoder_q, kv_cache),
-                    )
+                )
+                o = _trtllm_decode(
+                    sm_count=encoder_sms,
+                    query=encoder_q,
+                    kv_cache=kv_cache,
+                    workspace_buffer=self.workspace_buffer,
+                    block_tables=encoder_page_table,
+                    seq_lens=encoder_seq_lens,
+                    max_seq_len=self.max_kv_len,
+                    bmm1_scale=bmm1_scale,
+                    bmm2_scale=bmm2_scale,
+                    window_left=layer.sliding_window_size,
+                    sinks=encoder_sinks,
+                    skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
+                    out=native_out,
+                    out_dtype=(None if uses_native_fp4 else self.q_data_type),
+                    kv_cache_sf=kv_cache_block_scales,
+                    q_len_per_req=1,
+                    multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
+                    **self._bf16q_fp8kv_kwargs(encoder_q, kv_cache),
+                )
                 if not self.expand_encoder_only_verify:
                     o = (
                         o.reshape(bs, kv_heads, window, group, layer.head_dim)
@@ -3295,7 +3368,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                         .reshape(q.shape)
                     )
             elif self.forward_metadata.is_ragged_verify:
-                o = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
+                o = _trtllm_decode(
                     query=q,
                     kv_cache=kv_cache,
                     workspace_buffer=self.workspace_buffer,
@@ -3402,6 +3475,25 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     # No trtllm-gen context cubin takes a BF16 Q over FP8 K/V: the
                     # batch's pages, dequantized to a BF16 scratch cache, on the BF16
                     # context kernel.
+                    if _ctx_groups is not None and not cp_active:
+                        grouped = _ctx_groups.serve(
+                            self,
+                            forward_batch,
+                            layer,
+                            q_chunk,
+                            kv_cache,
+                            block_tables,
+                            cache_seqlens,
+                            cu_seqlens_q,
+                            cu_seqlens_kv,
+                            max_seqlen_q,
+                            bmm1_scale,
+                            bmm2_scale,
+                            attention_sink,
+                            out,
+                        )
+                        if grouped is not None:
+                            return grouped
                     return self._bf16q_fp8kv_context(
                         q_chunk,
                         kv_cache,
@@ -3528,7 +3620,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     if use_gen:
                         # Stock trtllm-gen generation kernels with ragged causal Q and
                         # multi-CTA KV (the ragged-verify call), tokens x heads grouped.
-                        o = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
+                        o = _trtllm_decode(
                             query=q,
                             kv_cache=kv_cache,
                             workspace_buffer=self.workspace_buffer,

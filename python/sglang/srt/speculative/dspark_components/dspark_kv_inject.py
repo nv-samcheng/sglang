@@ -188,6 +188,7 @@ class TargetHiddenKvInjector:
         iteration_ids: Optional[IterationIds] = None,
         batch: Optional[ScheduleBatch] = None,
         precomputed_ctx_kv: Optional[tuple] = None,
+        bundle_kv: Optional[torch.Tensor] = None,
     ) -> None:
         if batch is not None and getattr(self.draft_model, "is_mrope_enabled", False):
             positions = compute_spec_mrope_positions(
@@ -207,6 +208,7 @@ class TargetHiddenKvInjector:
             target_hidden_is_projected=target_hidden_is_projected,
             iteration_ids=iteration_ids,
             precomputed_ctx_kv=precomputed_ctx_kv,
+            bundle_kv=bundle_kv,
         )
 
     @in_draft_model_scope
@@ -224,6 +226,7 @@ class TargetHiddenKvInjector:
         iteration_ids: Optional[IterationIds] = None,
         swa_loc: Optional[torch.Tensor] = None,
         precomputed_ctx_kv: Optional[tuple] = None,
+        bundle_kv: Optional[torch.Tensor] = None,
     ) -> None:
         if target_hidden is None or target_hidden.numel() == 0:
             return
@@ -281,6 +284,8 @@ class TargetHiddenKvInjector:
         # Only the draft that built precomputed_ctx_kv (DSparkDraftMixin.precompute_ctx_kv)
         # takes it.
         extra = {} if precomputed_ctx_kv is None else {"ctx_kv": precomputed_ctx_kv}
+        if bundle_kv is not None and bundle_kv.shape[0] == target_hidden.shape[0]:
+            extra["bundle_kv"] = bundle_kv
         with torch.inference_mode():
             self.draft_model.write_target_hidden_kv(
                 target_hidden=target_hidden,

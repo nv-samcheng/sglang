@@ -55,12 +55,12 @@ from sglang.srt.utils.async_probe import (
 )
 
 if TYPE_CHECKING:
-    from sglang.srt.constrained.base_grammar_backend import GrammarMask
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.layers.sampler import Sampler
     from sglang.srt.managers.req import Req
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    from sglang.srt.sampling.grammar_mask import VerifyMask
     from sglang.srt.sampling.host_verify_tree import HostVerifyTree
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
     from sglang.srt.sampling.sampling_observer import SamplingObserver
@@ -228,6 +228,7 @@ class VerifyStep(msgspec.Struct, frozen=True):
                 grammar_mask = build_verify_grammar_mask(
                     grammars=batch.sampling_info.grammars,
                     tree=host_tree,
+                    is_block=self.rows.is_block,
                     vocab_size=batch.sampling_info.vocab_size,
                     device=logits_output.next_token_logits.device,
                 )
@@ -271,7 +272,7 @@ class VerifyStep(msgspec.Struct, frozen=True):
         self,
         logits: torch.Tensor,
         *,
-        grammar_mask: Optional[GrammarMask],
+        grammar_mask: Optional[VerifyMask],
         uncommitted_output_ids: Optional[List[List[int]]],
     ) -> Tuple[torch.Tensor, SamplingBatchInfo]:
         """The stages over a verify's logits, in sampling's order. The watermark
@@ -316,7 +317,7 @@ def _adjust_before_watermark(
     *,
     observer: Optional[SamplingObserver] = None,
     rows: Optional[VerifyRows] = None,
-    grammar_mask: Optional[GrammarMask] = None,
+    grammar_mask: Optional[VerifyMask] = None,
 ) -> Any:
     """Penalty, grammar mask, then logit_bias, in place; returns the observer's
     state.

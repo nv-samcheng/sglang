@@ -38,7 +38,6 @@ from dataclasses import dataclass
 from datetime import timedelta
 from multiprocessing import shared_memory
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
-from unittest.mock import patch
 
 import msgspec
 import torch
@@ -53,7 +52,7 @@ from sglang.srt.distributed.utils import (
     reduce_scatter_single,
     set_global_tcp_store,
 )
-from sglang.srt.environ import envs
+from sglang.srt.environ import ERGO_STRICT_RUNTIME, envs
 from sglang.srt.hardware_backend.xpu.graph_runner.arc_allreduce_guard import (
     record_arc_allreduce,
 )
@@ -86,6 +85,7 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.custom_op import register_custom_op
 from sglang.srt.utils.network import get_local_ip_auto
+from sglang.srt.utils.shm import attach_shared_memory
 from sglang.srt.utils.stale_shm_cleanup import make_shm_name
 
 _is_npu = is_npu()
@@ -1267,7 +1267,7 @@ class GroupCoordinator:
         ):
             torch_symm_mem_comm.all_reduce(input_, out=input_)
         else:
-            torch.distributed.all_reduce(input_, group=self.device_group)
+            reduction_policy.torch_sums.all_reduce(input_, group=self.device_group)
             if input_.is_xpu:
                 record_arc_allreduce(self.device_group, input_)
 
@@ -1434,7 +1434,9 @@ class GroupCoordinator:
         input_list: List[torch.Tensor],
     ) -> None:
         # TODO(ch-wan): support other backends
-        torch.distributed.reduce_scatter(output, input_list, group=self.device_group)
+        reduction_policy.torch_sums.reduce_scatter(
+            output, input_list, group=self.device_group
+        )
         return output
 
     def _deterministic_reduce_scatterv(
@@ -1479,7 +1481,9 @@ class GroupCoordinator:
             for size in sizes:
                 input_list.append(input[offset : offset + size])
                 offset += size
-            torch.distributed.reduce_scatter(output, input_list, group=group)
+            reduction_policy.torch_sums.reduce_scatter(output, input_list, group=group)
+        elif ERGO_STRICT_RUNTIME:
+            self._reduce_scatter_tensor(output, input)
         else:
             reduce_scatter_single(output, input, group=group)
 
@@ -3800,15 +3804,7 @@ def in_the_same_node_as(pg: ProcessGroup, source_rank: int = 0) -> List[bool]:
                 torch.distributed.broadcast_object_list(
                     recv, src=ranks[source_rank], group=pg
                 )
-                name = recv[0]
-                # fix to https://stackoverflow.com/q/62748654/9191338
-                # Python incorrectly tracks shared memory even if it is not
-                # created by the process. The following patch is a workaround.
-                with patch(
-                    "multiprocessing.resource_tracker.register",
-                    lambda *args, **kwargs: None,
-                ):
-                    shm = shared_memory.SharedMemory(name=name)
+                shm = attach_shared_memory(recv[0])
                 if shm.buf[: len(magic_message)] == magic_message:
                     is_in_the_same_node[rank] = 1
     except Exception as e:
@@ -3834,6 +3830,8 @@ vllm_get_world_group = None
 
 
 def monkey_patch_vllm_parallel_state(reverse: bool = False):
+    if ERGO_STRICT_RUNTIME:
+        return
     try:
         import vllm.distributed.parallel_state as vllm_parallel_state
     except ImportError:

@@ -247,6 +247,7 @@ class CpAsyncWarpSplitKQkvKernel(CpAsyncWarpSplitKKernel):
         apply_rope: bool,
         early_trigger: bool = False,
         store_fp8_kv: bool = True,
+        leader_loads: bool = False,
     ) -> None:
         super().__init__(tactic, True, False)
         assert HEAD_DIM % self.output_tile == 0
@@ -265,6 +266,7 @@ class CpAsyncWarpSplitKQkvKernel(CpAsyncWarpSplitKKernel):
         self.qkv_early_trigger = early_trigger
         # FP8 E4M3 K/V cache (scaled, satfinite), or BF16 (stored as is).
         self.store_fp8_kv = store_fp8_kv
+        self.leader_loads = leader_loads
 
     @cute.experimental.jit
     def __call__(
@@ -516,20 +518,22 @@ class CpAsyncWarpSplitKQkvKernel(CpAsyncWarpSplitKKernel):
             )
             epi_qw = cute.make_rmem_tensor(cute.make_layout(4), cutlass.Float32)
             epi_kw = cute.make_rmem_tensor(cute.make_layout(4), cutlass.Float32)
-            for i in cutlass.range_constexpr(self.epi_tokens):
-                row = epi_first + i
-                if row > epi_last_row:
-                    row = epi_last_row
-                epi_loc[i] = cache_loc[row].to(cutlass.Int64)
-                if const_expr(self.apply_rope):
-                    pos = positions[row].to(cutlass.Int64)
-                    for j in cutlass.range_constexpr(4):
-                        pair = (j * 32 + lane_idx) // 2
-                        epi_cos[i * 4 + j] = cos_sin[pos, pair]
-                        epi_sin[i * 4 + j] = cos_sin[pos, HEAD_DIM // 2 + pair]
-            for j in cutlass.range_constexpr(4):
-                epi_qw[j] = q_weight[j * 32 + lane_idx].to(cutlass.Float32)
-                epi_kw[j] = k_weight[j * 32 + lane_idx].to(cutlass.Float32)
+            # Only the first compute warp consumes the epilogue metadata.
+            if const_expr(not self.leader_loads) or warp_idx == self.compute_warp_base:
+                for i in cutlass.range_constexpr(self.epi_tokens):
+                    row = epi_first + i
+                    if row > epi_last_row:
+                        row = epi_last_row
+                    epi_loc[i] = cache_loc[row].to(cutlass.Int64)
+                    if const_expr(self.apply_rope):
+                        pos = positions[row].to(cutlass.Int64)
+                        for j in cutlass.range_constexpr(4):
+                            pair = (j * 32 + lane_idx) // 2
+                            epi_cos[i * 4 + j] = cos_sin[pos, pair]
+                            epi_sin[i * 4 + j] = cos_sin[pos, HEAD_DIM // 2 + pair]
+                for j in cutlass.range_constexpr(4):
+                    epi_qw[j] = q_weight[j * 32 + lane_idx].to(cutlass.Float32)
+                    epi_kw[j] = k_weight[j * 32 + lane_idx].to(cutlass.Float32)
             if const_expr(self.store_fp8_kv):
                 epi_inv_k = _f32_op2(cutlass.Float32(1.0), k_scale[0], "div.rn")
                 epi_inv_v = _f32_op2(cutlass.Float32(1.0), v_scale[0], "div.rn")
@@ -798,15 +802,15 @@ class CpAsyncWarpSplitKQkvKernel(CpAsyncWarpSplitKKernel):
                                     )
                     else:
                         for i in cutlass.range_constexpr(self.epi_tokens):
-                            row = epi_first + i
+                            q_row = epi_first + i
                             valid = cutlass.Int32(1)
-                            if row > epi_last_row:
-                                row = epi_last_row
+                            if q_row > epi_last_row:
+                                q_row = epi_last_row
                                 valid = cutlass.Int32(0)
                             for j in cutlass.range_constexpr(4):
                                 col = head * HEAD_DIM + j * 32 + lane_idx
                                 _store_bf16_pred(
-                                    q_out.iterator + q_out.layout((row, col)),
+                                    q_out.iterator + q_out.layout((q_row, col)),
                                     r[i * 4 + j],
                                     valid,
                                 )
@@ -854,6 +858,7 @@ def _compile_qkv(
     pos_dtype: _torch.dtype,
     early_trigger: bool = False,
     store_fp8_kv: bool = True,
+    leader_loads: bool = False,
 ):
     """One compile per (shape, tactic, layer kind), every M up to ``_MAX_M``."""
     with _torch.cuda.device(device_index):
@@ -872,6 +877,7 @@ def _compile_qkv(
             apply_rope=apply_rope,
             early_trigger=early_trigger,
             store_fp8_kv=store_fp8_kv,
+            leader_loads=leader_loads,
         )
         return cute_ext.compile(
             kernel,
@@ -934,9 +940,10 @@ def qkv_epilogue_compiled(key: tuple) -> bool:
 _COMPILED_KEYS: set = set()
 
 
-def precompile_qkv_epilogue(key: tuple) -> None:
-    _compile_qkv(*key)
-    _COMPILED_KEYS.add(key)
+def precompile_qkv_epilogue(key: tuple, *, leader_loads: bool = False) -> None:
+    _compile_qkv(*key, leader_loads)
+    if not leader_loads:
+        _COMPILED_KEYS.add(key)
 
 
 def run_qkv_norm_rope_kv(
@@ -958,6 +965,7 @@ def run_qkv_norm_rope_kv(
     positions: _torch.Tensor | None = None,
     cos_sin_cache: _torch.Tensor | None = None,
     early_trigger: bool = False,
+    leader_loads: bool = False,
 ) -> _torch.Tensor:
     """``qkv = bf16(a @ b)`` (``b`` = weight.T, [K, N] column-major), then
     ``fused_qk_rmsnorm_rope_kv_from_qkv(qkv, ...)`` in the same kernel; returns the
@@ -1017,8 +1025,9 @@ def run_qkv_norm_rope_kv(
         (m, num_q_heads * HEAD_DIM), dtype=_torch.bfloat16, device=a.device
     )
     with _torch.cuda.device(a.device):
-        compiled = _compile_qkv(*key)
-        _COMPILED_KEYS.add(key)
+        compiled = _compile_qkv(*key, leader_loads)
+        if not leader_loads:
+            _COMPILED_KEYS.add(key)
         compiled(
             from_dlpack(b.T.detach(), assumed_align=32),
             _dynamic_rows(a, 32),

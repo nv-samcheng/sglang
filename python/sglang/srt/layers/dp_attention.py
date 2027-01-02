@@ -15,6 +15,7 @@ from sglang.srt.arg_groups.model_override_base import (
 )
 from sglang.srt.distributed import (
     GroupCoordinator,
+    reduction_policy,
     tensor_model_parallel_all_reduce,
 )
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
@@ -194,6 +195,15 @@ class DpPaddingMode(IntEnum):
 
         if moe_a2a_backend.is_deepep_v2() and envs.SGLANG_DEEPEP_V2_FORCE_MAX_LEN.get():
             return DpPaddingMode.MAX_LEN
+
+        # Ergo MegaMoE under attention DP gathers nothing across DP groups and
+        # sizes its launches itself: eager forwards keep each group's own rows.
+        if (
+            moe_a2a_backend.is_megamoe()
+            and gather_width > 1
+            and envs.SGLANG_OPT_ERGO_MEGA_MOE_DP.get()
+        ):
+            return DpPaddingMode.SUM_LEN
 
         # When is_extend_in_batch and the gather spans several DP ranks, use
         # SUM_LEN to avoid padding overhead from uneven token distribution.
@@ -761,7 +771,7 @@ def _dp_gather_via_all_reduce(
             global_tokens[start : start + length].copy_(local_tokens[:length])
 
     if world_dp_gather_enabled():
-        torch.distributed.all_reduce(
+        reduction_policy.torch_sums.all_reduce(
             global_tokens,
             op=torch.distributed.ReduceOp.SUM,
             group=torch.distributed.group.WORLD,
@@ -1606,6 +1616,10 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
             # MoE stays SCATTERED and the a2a op owns dispatch/combine -- but we
             # reuse this flag's DP-sync bookkeeping (uniform global_num_tokens +
             # max-based graph bucket). See #30432 re: the misleading flag name.
+            return True
+        elif moe_a2a_backend.is_megamoe() and envs.SGLANG_OPT_ERGO_MEGA_MOE_DP.get():
+            # Ergo MegaMoE launches one row count on every EP rank, sized by the
+            # largest DP group: same bookkeeping, expert inputs stay local.
             return True
         elif moe_a2a_backend.is_flashinfer_megamoe():
             # MegaMoE's capacity profiles require the same decode graph

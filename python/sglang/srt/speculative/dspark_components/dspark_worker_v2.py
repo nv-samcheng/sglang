@@ -10,7 +10,7 @@ from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_execution import draft_model_scope
-from sglang.srt.environ import envs
+from sglang.srt.environ import ERGO_STRICT_RUNTIME, envs
 from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import bind_dspark_runtime
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
@@ -90,6 +90,7 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     draft_folds_static_commit,
     target_model_type,
 )
+from sglang.srt.speculative.dspark_components.ergo_precision import log_ergo_precision
 from sglang.srt.speculative.online_acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
@@ -117,6 +118,7 @@ from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.speculative.dspark_components.ergo_tail_graph import TailGraph
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +150,17 @@ def _configure_target_hidden_projection(
         return False
     if not draft_model.supports_pre_gather_target_hidden_projection:
         return False
+    if (
+        envs.SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS.get()
+        and type(target_model).__name__ == "ErgoForCausalLM"
+    ):
+        from sglang.srt.models import ergo_prefill_opt
+
+        return ergo_prefill_opt.install_projector(
+            target_model,
+            draft_model.project_target_hidden,
+            int(draft_model.num_context_features),
+        )
     if not isinstance(target_model, _SupportsDSparkTargetHiddenProjection):
         return False
     return bool(
@@ -204,6 +217,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     _verify_inputs_ready = None
     _draft_weight_update_error = None
     _runtime = None
+    _tail_graph: Optional["TailGraph"] = None
 
     def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
@@ -653,6 +667,33 @@ class DSparkWorkerV2(BaseSpecWorker):
                 self.draft_model.prune_to_ctx_kv_injection()
         self._publish_draft_weight_update_restriction()
         self._bind_runtime()
+        if (
+            envs.SGLANG_OPT_SPEC_VERIFY_FAST_PROBS.get()
+            and envs.SGLANG_OPT_ERGO_PREBUILD_TOP_P_CLUSTER.get()
+        ):
+            # Move the cluster top-p JIT build out of the first verify step (see
+            # prebuild_top_p_renorm_cluster); captures keep their current path.
+            from sglang.kernels.ops.sampling.top_p_renorm_cluster import (
+                prebuild_top_p_renorm_cluster,
+            )
+
+            prebuild_top_p_renorm_cluster(self.device)
+        if (
+            envs.SGLANG_OPT_AIR_TOP_P_SPLIT_APPLY.get()
+            and envs.SGLANG_OPT_ERGO_PREBUILD_AIR_TOP_P_SPLIT.get()
+        ):
+            # Same for the AIR split apply module (see prebuild_top_p_renorm_split_apply).
+            from sglang.kernels.ops.sampling.air_top_p_split import (
+                prebuild_top_p_renorm_split_apply,
+            )
+
+            prebuild_top_p_renorm_split_apply()
+        if envs.SGLANG_OPT_ERGO_OWNER_TAIL.get():
+            from sglang.srt.speculative.dspark_components.ergo_owner_tail import (
+                bind_owner_tail,
+            )
+
+            bind_owner_tail(self)
 
     def _publish_draft_weight_update_restriction(self):
         from sglang.srt.model_executor.model_runner_components.weight_updater import (
@@ -676,6 +717,12 @@ class DSparkWorkerV2(BaseSpecWorker):
         """Before either graph captures: a megakernel runtime's graph runners replace
         SGLang's, and its target runner records its own epilogue."""
         self._runtime = bind_dspark_runtime(self, self.model_runner.model)
+        if envs.SGLANG_OPT_ERGO_TAIL_GRAPH.get():
+            from sglang.srt.speculative.dspark_components.ergo_tail_graph import (
+                bind_tail_graph,
+            )
+
+            self._tail_graph = bind_tail_graph(self)
         if self._runtime is not None:
             self.model_runner.decode_graph_runner_cls = (
                 self._runtime.target_graph_runner
@@ -822,6 +869,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             self.model_runner.attn_backend,
             "update_mamba_state_after_mtp_verify",
         )
+        if self._tail_graph is not None:
+            self._tail_graph.prepare_head()
 
     def init_cuda_graphs(self):
         if not self._hosts_draft:
@@ -855,6 +904,17 @@ class DSparkWorkerV2(BaseSpecWorker):
                         self.draft_model_runner.capture_tail_hooks.append(
                             make_draft_sampler_capture_hook(self._draft_sampler)
                         )
+                tail = self._verify_executor._owner_tail
+                if tail is not None and self._deferred_draft_kv is None:
+                    from sglang.srt.kernel_plugins.nvidia.binding import (
+                        megakernel_agree,
+                    )
+
+                    megakernel_agree(
+                        tail.arm_draft(self._draft_sampler),
+                        what="Ergo owner tail draft exchange",
+                        group=tail.group,
+                    )
                 self._proposer.attach_draft_sampler(self._draft_sampler)
             deferred_draft_kv = self._deferred_draft_kv
             if deferred_draft_kv is not None:
@@ -864,6 +924,14 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
             if deferred_draft_kv is not None:
                 deferred_draft_kv.disarm()
+        if ERGO_STRICT_RUNTIME:
+            log_ergo_precision(
+                target=self.model_runner,
+                draft=self.draft_model_runner,
+                rank=self._target_tp_rank,
+                verify=self._verify_executor,
+                simulate_acc_len=self._simulate_acc_len,
+            )
 
     def _maybe_build_draft_sampler(self):
         return maybe_build_draft_sampler(
@@ -1008,7 +1076,13 @@ class DSparkWorkerV2(BaseSpecWorker):
             capture_hidden_mode=CaptureHiddenMode.FULL,
         )
         # BCG replay skips model-side Python, so re-evaluate the same pure predicate.
-        target_hidden_is_projected = (
+        ergo_rows = (
+            self._target_hidden_projection_enabled
+            and envs.SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS.get()
+            and type(self.target_worker.model_runner.model).__name__
+            == "ErgoForCausalLM"
+        )
+        target_hidden_is_projected = ergo_rows or (
             self._target_hidden_projection_enabled
             and self.target_worker.model_runner.model.should_project_dspark_target_hidden(
                 forward_mode=batch.forward_mode,
@@ -1016,6 +1090,12 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
         )
         logits_output = batch_output.logits_output
+        if ergo_rows:
+            # Ergo projects only some extend passes; projected rows are hidden-wide.
+            h = logits_output.hidden_states
+            target_hidden_is_projected = (
+                h is not None and h.shape[-1] != self.draft_model.target_hidden_width
+            )
         next_token_ids = batch_output.next_token_ids
         self._tp_sync.sync(SpecTpSyncSite.DSPARK_TARGET, next_token_ids)
         new_seq_lens = batch.seq_lens
@@ -1146,6 +1226,9 @@ class DSparkWorkerV2(BaseSpecWorker):
         on_publish,
         coordination_plan=None,
     ) -> GenerationBatchResult:
+        graph = self._tail_graph
+        if graph is not None:
+            graph.begin_decode(on_publish)
         if batch.spec_info is None:
             batch.spec_info = DFlashDraftInputV2.create_idle_input(device=self.device)
         draft_input = batch.spec_info
@@ -1193,6 +1276,12 @@ class DSparkWorkerV2(BaseSpecWorker):
         prefix_lens = batch.seq_lens
 
         self._observers.begin_step()
+        # Only the non-compact verify and its tail can replay. The executor
+        # remains the eager path, including for a late graph fallback.
+        executor = graph if graph is not None else self._verify_executor
+        tail = self._verify_executor._owner_tail
+        if tail is not None:
+            tail.begin_step(bs, batch)
 
         target_model = self.target_worker.model_runner.model
         anchor_ids = (
@@ -1350,7 +1439,20 @@ class DSparkWorkerV2(BaseSpecWorker):
                     and self._verify_planner.mode_value == "static"
                 ):
                     self._verify_epilogue.begin_static_step(bs, fold_eligible)
-                target_verify = self._verify_executor.run_non_compact(
+                if tail is not None:
+                    draft_block = tail.before_verify(
+                        verify,
+                        bs,
+                        sampling_info,
+                        simulate_bonus_sampling_info,
+                        draft_block,
+                        (
+                            self.draft_model_runner.decode_cuda_graph_runner
+                            if proposal.folded
+                            else None
+                        ),
+                    )
+                target_verify = executor.run_non_compact(
                     batch=batch,
                     draft_input=draft_input,
                     verify_ids_2d=verify_ids_2d,
@@ -1359,6 +1461,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 hidden_strided = None
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
+        if tail is not None:
+            tail.mark("verify")
         if not run_compact:
             # SGLANG_DSPARK_OVERLAP_COMMIT_PROJ: start the commit's projection now, so
             # it overlaps the grammar mask, sampling and accept below.
@@ -1374,7 +1478,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     )
                 )
             with self._draft_context():
-                self._verify_executor.begin_commit_projection(
+                executor.begin_commit_projection(
                     logits_output=logits_output,
                     verify_window=verify_window,
                     bs=bs,
@@ -1389,6 +1493,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         # run_compact scatters its rows back to (bs * chain_len), so the rows
         # line up with the verify ids on both verify paths.
+        owned_rows = tail is not None and tail.resolve(logits_output, bs)
         target_logits, info = verify.adjust(
             logits_output,
             host_tree=host_tree,
@@ -1423,7 +1528,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         if region_accept is not None:
             accept = region_accept
         else:
-            accept = self._verify_executor.accept_and_finalize(
+            accept = executor.accept_and_finalize(
                 folded_accept=folded_accept,
                 bs=bs,
                 verify_ids_2d=verify_ids_2d,
@@ -1435,8 +1540,11 @@ class DSparkWorkerV2(BaseSpecWorker):
                 prefix_lens=prefix_lens,
                 draft_tokens=draft_tokens,
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+                **({"owned_rows": True} if owned_rows else {}),
             )
         accept = verify.commit(accept, logits_output=logits_output)
+        if tail is not None:
+            tail.mark("accept")
         if batch.hisparse_coordinator is not None:
             batch.hisparse_coordinator.commit_spec_accept_lens(
                 batch, accept.accept_lens
@@ -1499,7 +1607,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         # which the next target forward overwrites (resolve_aux_hidden_states_width).
         if not folded_commit:
             with self._draft_context():
-                self._verify_executor.commit_hidden(
+                executor.commit_hidden(
                     batch=batch,
                     layout=layout,
                     hidden_strided=hidden_strided,
@@ -1510,6 +1618,11 @@ class DSparkWorkerV2(BaseSpecWorker):
                     run_compact=run_compact,
                 )
         logits_output.hidden_states = None
+        if tail is not None:
+            tail.mark("end")
+            if owned_rows:
+                # Rows of other ranks' requests are stale; keep them inside the worker.
+                logits_output.next_token_logits = None
 
         self._observers.observe_verify_step(
             forward_ct=int(batch.forward_iter),
@@ -1542,11 +1655,14 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         if relay is not None:
             relay.published_bonus = next_draft_input.bonus_tokens
+        block_lens = (
+            graph.block_accept_lens if graph is not None else self._block_accept_lens
+        )
         return GenerationBatchResult(
             logits_output=logits_output,
             next_token_ids=accept.tokens.reshape(-1),
             accept_lens=accept.accept_lens,
-            block_accept_lens=self._block_accept_lens(
+            block_accept_lens=block_lens(
                 accept=accept, folded_accept=graph_accept, bs=bs
             ),
             cap_lens=(

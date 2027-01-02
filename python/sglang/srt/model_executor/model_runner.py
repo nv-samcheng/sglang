@@ -1410,6 +1410,10 @@ class ModelRunner:
         )
         if is_scale_joiner:
             self._validate_elastic_cuda_graph_recapture()
+        if not self.is_draft_worker and type(self.model).__name__ == "ErgoForCausalLM":
+            from sglang.srt.models import ergo_prefill_opt
+
+            ergo_prefill_opt.setup(self.model, self.attn_backend)
         capture = capture_cuda_graphs(
             model_runner=self,
             capture_decode_cuda_graph=(

@@ -24,7 +24,11 @@ rows (``W`` = attention TP size) instead of all ``T`` rows on every rank:
 
 Padding rows stay zero through every block (each branch maps a zero row to a zero
 row) and are dropped by the final gather. Decode, target verify, mixed and idle
-passes, DP attention and CUDA-graph passes keep the replicated path.
+passes, DP attention and CUDA-graph passes keep the replicated path, except
+breakable prefill graphs under SGLANG_OPT_ERGO_SP_PREFILL_GRAPH: there ``T`` is
+the bucket's padded token count, so ``num_real_rows`` counts the replay's padding
+tokens too, and MegaMoE routes only this rank's live rows of the replay
+(``SeqShard.live_rows``, from the replay's global live token count).
 
 Interface for the model and the MoE backends:
 
@@ -59,7 +63,10 @@ from sglang.srt.distributed import reduction_policy
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
-from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+from sglang.srt.layers.dp_attention import (
+    is_dp_attention_enabled,
+    require_gathered_buffer,
+)
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
@@ -260,7 +267,10 @@ class SeqShard:
     * ``padded_tokens`` = R * W; ``first_row`` = r * R, the pass's token index of
       this rank's first row;
     * ``num_real_rows`` = min(max(T - first_row, 0), R): the rows holding tokens,
-      the rest of the R rows are zero padding.
+      the rest of the R rows are zero padding;
+    * ``live_rows``: in a prefill graph pass, where T is the captured bucket, the
+      device int32 ``[1]`` count of this rank's rows that hold the replay's live
+      tokens, given their global count ``num_token_non_padded``; else None.
 
     Every per-rank activation of the pass (residual stream, norm outputs, block
     inputs and outputs) is ``[rows, hidden]``. The methods below move between
@@ -276,6 +286,7 @@ class SeqShard:
         *,
         hidden_size: int,
         multimem: Optional[MultimemPlane] = None,
+        num_token_non_padded: Optional[torch.Tensor] = None,
     ) -> None:
         self.group = group
         self.num_tokens = num_tokens
@@ -283,6 +294,11 @@ class SeqShard:
         self.padded_tokens = self.rows * group.world_size
         self.first_row = group.rank_in_group * self.rows
         self.num_real_rows = min(max(num_tokens - self.first_row, 0), self.rows)
+        self.live_rows = (
+            None
+            if num_token_non_padded is None
+            else (num_token_non_padded - self.first_row).clamp(min=0, max=self.rows)
+        )
         self.hidden_size = hidden_size
         self.multimem = (
             multimem
@@ -354,11 +370,10 @@ class SeqShard:
         `out` is None and the result goes to `reduce_scatter`. The all-reduce-EP
         routed partial sums take this path, not an NCCL ring reduce-scatter
         (BF16 accumulation per hop)."""
-        if (
-            self.multimem is not None
-            and dtype == torch.bfloat16
-            and not is_in_breakable_cuda_graph()
-        ):
+        # A SeqShard exists inside a breakable graph only under
+        # SGLANG_OPT_ERGO_SP_PREFILL_GRAPH, where the captured pass keeps the
+        # eager pass's multimem reduction.
+        if self.multimem is not None and dtype == torch.bfloat16:
             partial = self.multimem.partial_rows(self.padded_tokens)
             result = compute(partial[: self.num_tokens])
             if result.data_ptr() != partial.data_ptr():
@@ -396,6 +411,43 @@ class SeqShard:
         return hidden_states, packed[: self.num_tokens]
 
 
+def check_prefill_graph_buckets(capture_tokens) -> None:
+    """SGLANG_OPT_ERGO_SP_PREFILL_GRAPH: a replay pads fewer live tokens up to a
+    bucket that took one path at capture. With min_tokens - 1 a bucket (or
+    min_tokens above every bucket), a live count and its bucket fall on the same
+    side of the threshold, so a graph pass takes the path an eager one would."""
+    if not envs.SGLANG_OPT_ERGO_SP_PREFILL_GRAPH.get():
+        return
+    buckets = sorted({int(b) for b in capture_tokens or ()})
+    threshold = min_tokens()
+    if not buckets or threshold > buckets[-1]:
+        return
+    if require_gathered_buffer():
+        # The runner then localizes the replay's count to its own row layout,
+        # so SeqShard.live_rows would subtract the rank's offset twice.
+        raise ValueError(
+            "SGLANG_OPT_ERGO_SP_PREFILL_GRAPH needs --disable-attn-tp-gather: "
+            "sequence-parallel graph replays bound their routed rows by the "
+            "global live token count."
+        )
+    if threshold > 1 and threshold - 1 not in buckets:
+        raise ValueError(
+            f"SGLANG_OPT_ERGO_SP_PREFILL_GRAPH needs a {threshold - 1}-token prefill "
+            f"CUDA graph bucket (SGLANG_ERGO_PREFILL_SEQ_PARALLEL_MIN_TOKENS - 1) in "
+            f"{buckets}: live passes below {threshold} tokens would otherwise replay "
+            "a sequence-parallel bucket."
+        )
+
+
+def _pass_allows_seq_parallel() -> bool:
+    """Eager extends always; inside a breakable prefill graph (its warmup and
+    capture) only with SGLANG_OPT_ERGO_SP_PREFILL_GRAPH, where the bucket's
+    padded token count fixes the row layout that every replay of it reuses."""
+    if is_in_breakable_cuda_graph():
+        return envs.SGLANG_OPT_ERGO_SP_PREFILL_GRAPH.get()
+    return not torch.cuda.is_current_stream_capturing()
+
+
 def prefill_seq_shard(
     forward_batch, num_tokens: int, hidden_size: int
 ) -> Optional[SeqShard]:
@@ -407,9 +459,8 @@ def prefill_seq_shard(
         # all-reduce path, and so do their CUDA graphs.
         forward_batch.forward_mode != ForwardMode.EXTEND
         or num_tokens < min_tokens()
-        or torch.cuda.is_current_stream_capturing()
-        or is_in_breakable_cuda_graph()
         or is_in_tc_piecewise_cuda_graph()
+        or not _pass_allows_seq_parallel()
     ):
         return None
     seq_shard = SeqShard(
@@ -417,6 +468,11 @@ def prefill_seq_shard(
         get_parallel().attn_tp_group,
         hidden_size=hidden_size,
         multimem=get_multimem_plane(hidden_size),
+        # The graph runner's static slot, refilled with each replay's live count;
+        # eager passes are not padded.
+        num_token_non_padded=(
+            forward_batch.num_token_non_padded if is_in_breakable_cuda_graph() else None
+        ),
     )
     global _logged
     if not _logged:
