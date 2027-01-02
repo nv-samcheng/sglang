@@ -134,11 +134,36 @@ class TestErgoSpVerifyDp(CustomTestCase):
             spv._route(ff, None, x, live, cfg, E, fake)
             self.assertEqual(gate.call_args.args[3:], (logits, 32, live))
             self.assertIs(route.call_args.kwargs["num_token_non_padded"], live)
+            self.assertIs(route.call_args.kwargs["router_logits"], logits)
             gate.return_value = True
             spv._route(ff, None, x, live, cfg, E, fake)
             self.assertEqual(route.call_count, 1)
             with self.assertRaises(RuntimeError):
                 dp.live_rows(_fb([256, 128]), 128)
+
+    def test_rank_local_gate_fallback_preserves_router(self):
+        rows = torch.empty(4, 1)
+        live = torch.tensor([3], dtype=torch.int32)
+        logits = torch.empty(4, 256)
+        compute = Mock(return_value=logits)
+        inputs = Mock(return_value=(None, None))
+        ff = SimpleNamespace(
+            compute_router_logits=compute, topk_router=SimpleNamespace(routing_inputs=inputs)
+        )
+        cfg = dict(gemv=16, tm=False, fgate=True)
+        gate = Mock(return_value=False)
+        route = Mock()
+        fake = SimpleNamespace(_route_into_buffer=route, _try_fused_gate_dispatch=gate)
+        with patch.object(spv, "_dp", None), patch.object(
+            spv, "_state", SimpleNamespace(replicas=False)
+        ):
+            spv._route(ff, None, rows, live, cfg, None, fake)
+        compute.assert_called_once_with(rows)
+        self.assertIs(gate.call_args.kwargs["bound"], live)
+        self.assertIs(route.call_args.kwargs["router_logits"], logits)
+        self.assertIs(route.call_args.kwargs["num_token_non_padded"], live)
+        self.assertIs(ff.compute_router_logits, compute)
+        self.assertIs(ff.topk_router.routing_inputs, inputs)
 
     def test_moe_flags(self):
         cfg = {"moe": -1}

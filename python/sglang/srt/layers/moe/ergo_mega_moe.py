@@ -968,6 +968,7 @@ def _route_into_buffer(
     launch_rows: int | None = None,
     global_view: tuple[torch.Tensor, int, int] | None = None,
     num_token_non_padded: torch.Tensor | None = None,
+    router_logits: torch.Tensor | None = None,
 ) -> None:
     """Route local rows, masking padding up to the launch row count.
 
@@ -976,6 +977,8 @@ def _route_into_buffer(
     single launch, for the per-step replica choice.
     ``num_token_non_padded``: a device bound on the routed ``rows``, overriding
     the forward context's (the pass's global count).
+    ``router_logits``: optional scores already computed for these local rows
+    by sequence-parallel verify, including a declined fused dispatch.
     """
     from sglang.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
 
@@ -984,7 +987,7 @@ def _route_into_buffer(
         return
     # The router of ErgoMoEFeedForward._run_routed_experts (bf16 x bf16 -> fp32
     # GEMM, or the JIT GEMV at decode sizes with SGLANG_OPT_ERGO_ROUTER_GEMV).
-    logits = module.compute_router_logits(rows)
+    logits = module.compute_router_logits(rows) if router_logits is None else router_logits
     if (
         launch_rows is not None
         and (num_token_non_padded is None or (_DP is not None and rows.shape[0] > 0))

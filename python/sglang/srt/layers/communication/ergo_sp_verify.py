@@ -430,15 +430,14 @@ def _route(ff, buf, x, live, cfg, E, mm, view=None):
         # The replica router picks its own front.
         mm._route_into_buffer(ff, buf, x[:R], launch_rows=R, global_view=view)
         return
+    logits = None
     if R > cfg["gemv"]:
         # The default BF16 -> FP32 GEMM router in place of the optional GEMV.
-        logits_fn = lambda rows: E.linear_bf16_fp32(rows, ff.gate_kernel)
+        logits = E.linear_bf16_fp32(x, ff.gate_kernel)
     elif cfg["tm"] and R <= 64 and E._ROUTER_GEMV and tuple(ff.gate_kernel.shape) == (256, H):
         from sgl_nvidia_mega.ergo.router_gemv import token_major_router as tm
 
-        logits_fn = lambda rows: tm(rows, ff.gate_kernel)
-    else:
-        logits_fn = None
+        logits = tm(x, ff.gate_kernel)
     dp = _dp is not None and _dp.active()
     phys = {}
     fused = cfg["fgate"] and R <= 128
@@ -447,36 +446,21 @@ def _route(ff, buf, x, live, cfg, E, mm, view=None):
         fused = st.phys_kw and getattr(ff, "replica_votes", None) is None
         phys = {"phys_ids": ff.replica_prim_phys}
     if fused:
-        logits = (logits_fn or ff.compute_router_logits)(x)
+        if logits is None:
+            logits = ff.compute_router_logits(x)
         if dp:
             done = mm._try_fused_gate_dispatch(ff, buf, x, logits, R, live)
-        elif live is None:
-            done = mm._try_fused_gate_dispatch(ff, buf, x, logits, R, **phys)
         else:
-            # Hand the gate this rank's bound in place of the pass's.
-            router = ff.topk_router
-            placement = router.routing_inputs()[1]
-            router.routing_inputs = lambda: (live, placement)
-            try:
-                done = mm._try_fused_gate_dispatch(ff, buf, x, logits, R, **phys)
-            finally:
-                del router.routing_inputs
+            # Only the rank-local count changes. The router still owns placement.
+            done = mm._try_fused_gate_dispatch(ff, buf, x, logits, R, bound=live, **phys)
         if done:
             return
-        logits_fn = lambda rows: logits
     kw = {}
     if live is None:
         kw["launch_rows"] = R
     else:
         kw["num_token_non_padded"] = live
-    if logits_fn is None:
-        mm._route_into_buffer(ff, buf, x, **kw)
-        return
-    ff.compute_router_logits = logits_fn
-    try:
-        mm._route_into_buffer(ff, buf, x, **kw)
-    finally:
-        del ff.compute_router_logits
+    mm._route_into_buffer(ff, buf, x, router_logits=logits, **kw)
 
 
 def _moe_flags(cfg, R):

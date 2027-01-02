@@ -126,10 +126,11 @@ class TestPreset(unittest.TestCase):
             "apply", "forward", "_embed", "_seq_shard", "gather_outputs",
             "post_load_weights", "precompile_kernels_after_loading",
             "_try_bf16q_fp8kv_ctx_fa4", "_sp_peer_linear",
+            "compute_router_logits", "routing_inputs",
         }
         for path in (ROOT / "srt").rglob("ergo*.py"):
             for node in ast.walk(ast.parse(path.read_text())):
-                if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
+                if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
                     self.assertNotIn(node.attr, methods, f"{path}:{node.lineno}")
 
     def test_consumers(self):
