@@ -2,8 +2,8 @@
 """Bit-exact row-sharded Ergo target verify on attention TP8 with MegaMoE.
 
 With SGLANG_OPT_ERGO_XSP_MIN_TOKENS > 0, captured decode / target-verify passes of that many rows or more (a
-multiple of 8, at most 512) keep each token's FP32 residual stream and norms on one rank only. Rank r owns rows
-[r * R, (r + 1) * R), R = T / 8, the slice it already routes for MegaMoE. Derived from g14's ergo_sp_verify.
+multiple of 8, at most 512 or 1024 with XSP_WIDE) keep each token's FP32 residual stream and norms on one rank
+only. Rank r owns rows [r * R, (r + 1) * R), R = T / 8, the slice it already routes for MegaMoE.
 
 Every value keeps the bits of the replicated path of the same T:
   - dense leading layers and the first norm run the stock code on all rows;
@@ -21,33 +21,30 @@ raw bits. A row count that differs stays on the replicated path.
 
 from __future__ import annotations
 
-import inspect
 import json
 import logging
-import os
 from contextlib import contextmanager
+from functools import partial
 
 import torch
 import torch.distributed as dist
 
 from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.srt.environ import envs
+from sglang.srt.layers.communication import ergo_xsp_replicas as _xrep
+from sglang.srt.layers.communication import ergo_xsp_wide as _wide
 
 logger = logging.getLogger(__name__)
 
 W, H = 8, 8192
 ROW = H * 2
-LO, HI = 24, 512
+WIDE_ENABLED = envs.SGLANG_OPT_ERGO_XSP_WIDE.get()
+LO, HI = 24, _wide.HI if WIDE_ENABLED else _wide.BASE_HI
 FUSED, TRITON = 0, 1
 INLINE, PUSHED, PRE = 0, 1, 2
 _ENV = "SGLANG_OPT_ERGO_XSP_"
-
-
-def _int(name, default):
-    return int(os.environ.get(_ENV + name, "") or default)
-
-
-MIN_TOKENS = _int("MIN_TOKENS", 0)
-MAX_TOKENS = _int("MAX_TOKENS", 0)
+MIN_TOKENS = envs.SGLANG_OPT_ERGO_XSP_MIN_TOKENS.get()
+MAX_TOKENS = envs.SGLANG_OPT_ERGO_XSP_MAX_TOKENS.get()
 
 # Schedule. The served schedule is fixed below; other values are reachable only through DIAG (test harnesses).
 # -1 / 0 marked auto follow the row count.
@@ -77,7 +74,7 @@ DEFAULT = dict(over=-1, g=0, slack=0, fork=0, late=1, tile=1, pre=-1, pgreen=0, 
 # The one setting a serving config may change (SGLANG_OPT_ERGO_XSP_CFG, a JSON object): {"xsx": 0} keeps MegaMoE
 # inside this path. `flags` selects negative controls and is always 0 outside diagnostics.
 SERVABLE = ("xsx",)
-_USER = json.loads(os.environ.get(_ENV + "CFG", "") or "{}")
+_USER = json.loads(envs.SGLANG_OPT_ERGO_XSP_CFG.get() or "{}")
 if set(_USER) - set(SERVABLE) or _USER.get("xsx", 1) not in (0, 1):
     raise ValueError(f"{_ENV}CFG accepts only xsx 0|1, got {_USER}")
 DEFAULT.update(_USER)
@@ -115,6 +112,12 @@ def _auto_over(n):
 
 
 def _resolve(cfg, n):
+    if WIDE_ENABLED:
+        return _wide.resolve(cfg, n, _resolve_base)
+    return _resolve_base(cfg, n)
+
+
+def _resolve_base(cfg, n):
     st = _state
     cfg = {**DEFAULT, **cfg}
     if DIAG is None:
@@ -126,8 +129,6 @@ def _resolve(cfg, n):
     if cfg["over"] < 0:
         cfg["over"] = _auto_over(n)
     if cfg["gate"] < 0:
-        from sglang.srt.environ import envs
-
         cfg["gate"] = 3 if cfg["over"] and envs.SGLANG_OPT_ERGO_MEGA_MOE_FUSED_GATE.get() else 0
     if cfg["over"]:
         cfg["g"] = cfg["g"] or _auto_g(n)
@@ -215,14 +216,22 @@ def plan(model, fb, n, cfg):
             ok = st.gemm_ok[key] = _check_gemm(n, cfg)
         if not ok:
             cfg = {**_resolve({**cfg, "over": 0, "pre": -1, "ctas": 0}, n), "am": mode[0], "mm": mode[1]}
+    if cfg["am"] == _wide.MC:
+        return _wide.plan(st, n, cfg)
     return cfg
 
 
 # ------------------------------------------------------------------ state
 class _State:
     def __init__(self, max_tokens, n_aux=8):
-        from sglang.kernels.ops.communication.all_reduce import Communicator, PullPlane, PushPlane
-        from sglang.srt.distributed.device_communicators.symm_workspace import SymmetricBuffer
+        from sglang.kernels.ops.communication.all_reduce import (
+            Communicator,
+            PullPlane,
+            PushPlane,
+        )
+        from sglang.srt.distributed.device_communicators.symm_workspace import (
+            SymmetricBuffer,
+        )
         from sglang.srt.runtime_context import get_parallel
 
         p = get_parallel()
@@ -268,6 +277,13 @@ class _State:
         dist.all_reduce(t, group=self.world)
         return int(t)
 
+    def fence(self):
+        self.mod.fence(self.comm, self.arrive)
+
+    def rnd(self, seed, *shape, dt=torch.bfloat16):
+        gen = torch.Generator(device=self.dev).manual_seed(seed)
+        return torch.randn(*shape, generator=gen, device=self.dev).to(dt)
+
 
 def _green(g):
     st = _state
@@ -295,16 +311,20 @@ def setup(model):
     if not requested() or _state is not None:
         return
     from sglang.kernels.arch import current_arch
-    from sglang.srt.distributed.device_communicators.pynccl_allocator import is_symmetric_memory_enabled
-    from sglang.srt.environ import envs
-    from sglang.srt.layers.dp_attention import is_dp_attention_enabled, require_gathered_buffer
+    from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+        is_symmetric_memory_enabled,
+    )
+    from sglang.srt.layers.dp_attention import (
+        is_dp_attention_enabled,
+        require_gathered_buffer,
+    )
     from sglang.srt.layers.moe import ergo_mega_moe as mm
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
     from sglang.srt.models import ergo as E
     from sglang.srt.runtime_context import get_parallel
 
     p = get_parallel()
-    dp = getattr(mm, "_DP", None)
+    dp = mm._DP
     kinds = [isinstance(l.feed_forward, E.ErgoMoEFeedForward) for l in model.layers]
     first = kinds.index(True) if True in kinds else len(kinds)
     moe = [l.feed_forward for l in model.layers[first:]] if all(kinds[first:]) else []
@@ -325,7 +345,7 @@ def setup(model):
         "SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM": envs.SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM.get(),
         "no NCCL symmetric memory": not is_symmetric_memory_enabled(),
         "no expert replicas, or EP8 replicas with the route exchange": (
-            not any(getattr(f, "replica_plan", None) is not None for f in moe)
+            not any(f.replica_plan is not None for f in moe)
             or _xrep.supported(mm, moe, dp)),
     }
     missing = [k for k, ok in need.items() if not ok]
@@ -336,13 +356,9 @@ def setup(model):
     st.moe = moe
     st.ep_rank = p.moe_ep_rank
     st.ep = p.moe_ep_size
-    st.gate_bound = "bound" in inspect.signature(mm._try_fused_gate_dispatch).parameters
     st.green_ok = True
-    st.split = None
-    name = "sglang.srt.layers.moe.ergo_exact_split_experts" + ("" if dp is not None else "8")
-    mod = __import__("sys").modules.get(name)
-    if mod is not None and getattr(mod, "ENABLED", False) and hasattr(mod, "plan_rows"):
-        st.split = mod
+    split = E._xsx if dp is not None else E._xsx8
+    st.split = split if split.ENABLED else None
     _state = st
     sizes = sorted({c["g"] or _auto_g(n) for c in _all_cfgs() for n in (LO, 128, st.max_tokens)
                     if (c["over"] if c["over"] >= 0 else _auto_over(n)) == 1})
@@ -355,12 +371,16 @@ def setup(model):
     st.green_ok = st.total(not st.green_ok) == 0
     logger.info("Ergo exact SP verify on: tokens %d-%d, %.0f MiB, green %s, cfg %s",
                 max(MIN_TOKENS, LO), st.max_tokens, st.nbytes / 2**20, sizes if st.green_ok else "off", _USER)
+    st.wide = _wide.setup(st) if st.max_tokens > _wide.BASE_HI else None
+    _xrep.setup(st)
 
 
 # ------------------------------------------------------------------ kernels
 def _boundary(arith, source, c, src, routed, sw, res, bn, blend, nn_, nxt, off, bar, flags=0, aux=(0, 0, 0),
               raw=None):
     st = _state
+    if arith == _wide.MC:
+        return _wide.boundary(st, src, routed, sw, res, bn, blend, nn_, nxt, off, bar, flags, aux, raw)
     out = torch.empty_like(res)
     st.mod.boundary(st.comm, arith, source, c, src, routed, sw, res, bn.weight, blend.branch_coefficient,
                     blend.residual_coefficient, nn_.weight, out, nxt, raw, float(bn.eps), st.arrive, off, bar,
@@ -368,12 +388,10 @@ def _boundary(arith, source, c, src, routed, sw, res, bn, blend, nn_, nxt, off, 
     return out
 
 
-def _fence():
-    _state.mod.fence(_state.comm, _state.arrive)
-
-
 def _send(sh, sw, eps, R, cfg, delay, raw=None):
     st = _state
+    if cfg["mm"] == _wide.MC:
+        return _wide.send(st, sh, sw, eps, R, cfg, raw)
     if cfg["pre"]:
         out = sh.new_empty((R, H))
         st.mod.prenorm(st.comm, cfg["mm"], sh, sw, out, raw, float(eps), cfg["pre"], cfg["flags"])
@@ -383,6 +401,8 @@ def _send(sh, sw, eps, R, cfg, delay, raw=None):
 
 
 def _finish(sent, routed, sw, res, cfg, tail, raw=None):
+    if cfg["mm"] == _wide.MC:
+        return _wide.finish(_state, sent, routed, sw, res, cfg, tail, raw)
     return _boundary(cfg["mm"], PRE if cfg["pre"] else PUSHED, cfg["c2"], sent, routed, sw, res, *tail, raw=raw)
 
 
@@ -436,14 +456,18 @@ def _up(ff, x, tile):
                                     max_m=E._UP_RELU2_SPLITK_MAX_M)
 
 
-def _down(ff, a, tile):
+def _down(ff, a, tile, out=None):
+    if out is not None and not tile:
+        return _wide.project(ff.shared_down_proj, a, out)
     w = ff.shared_down_proj.weight
     if tile:
         from sglang.srt.layers.quantization import unquant as U
 
         t = U._BF16_WIDE_SPLITK_TACTICS.get((a.shape[0], *w.shape)) if U._enable_bf16_splitk_gemm else None
         if t is not None:
-            from sglang.kernels.ops.gemm import dense_bf16_gemm_sm100_splitk_epilogue as K
+            from sglang.kernels.ops.gemm import (
+                dense_bf16_gemm_sm100_splitk_epilogue as K,
+            )
 
             out = a.new_empty((a.shape[0], w.shape[0]))
             return K.run_splitk_dense(a, w.T, None, out, True,
@@ -451,8 +475,8 @@ def _down(ff, a, tile):
     return ff.shared_down_proj(a, skip_all_reduce=True)[0].contiguous()
 
 
-def _shared(ff, x, tile=0):
-    return _down(ff, _up(ff, x, tile), tile)
+def _shared(ff, x, tile=0, out=None):
+    return _down(ff, _up(ff, x, tile), tile, out)
 
 
 def _branch_stream(cfg):
@@ -476,29 +500,26 @@ def _route(ff, buf, x, R, bound, cfg):
 
 def _route_rows(ff, buf, x, R, bound, cfg):
     st = _state
-    mm, E = st.mm, st.E
-    kw = {} if bound is None else {"num_token_non_padded": bound}
-    if not cfg["gate"]:
-        mm._route_into_buffer(ff, buf, x, launch_rows=R, **kw)
+    mm, gate = st.mm, cfg["gate"]
+    router = ff.compute_router_logits
+    if gate in (1, 2):
+        router = partial(router, force_token_major=True)
+    if st.replicas and mm.route_ergo_replicas_local(
+        ff, buf, x, R, logits_fn=router, local_only=True
+    ):
         return
-    keep = E._ROUTER_GEMV_TOKEN_MAJOR
-    if cfg["gate"] in (1, 2):
-        E._ROUTER_GEMV_TOKEN_MAJOR = True
-    try:
-        logits = ff.compute_router_logits(x)
-        if R <= 8 or cfg["gate"] >= 2:
-            if bound is None:
-                if mm._try_fused_gate_dispatch(ff, buf, x, logits, R):
-                    return
-            elif st.gate_bound and mm._try_fused_gate_dispatch(ff, buf, x, logits, R, bound):
-                return
-        ff.compute_router_logits = lambda rows: logits
-        try:
-            mm._route_into_buffer(ff, buf, x, launch_rows=R, **kw)
-        finally:
-            del ff.compute_router_logits
-    finally:
-        E._ROUTER_GEMV_TOKEN_MAJOR = keep
+    logits = router(x) if gate else None
+    if (
+        gate
+        and (R <= 8 or gate >= 2)
+        and mm._try_fused_gate_dispatch(
+            ff, buf, x, logits, R, bound, phys_ids=ff.replica_prim_phys if st.replicas else None
+        )
+    ):
+        return
+    mm._route_into_buffer(
+        ff, buf, x, launch_rows=R, num_token_non_padded=bound, router_logits=logits
+    )
 
 
 def _split_experts(n, fb, cfg):
@@ -580,11 +601,16 @@ def forward(model, input_ids, positions, fb, cfg):
     over, early, bar, flags = cfg["over"], cfg["early"], cfg["bar"], cfg["flags"]
     br = _branch_stream(cfg) if over else None
     tail_s = br if (over and (cfg["pgreen"] or over == 2)) else st.side2
+    wo_out, down_out = _wide.projection_buffers(st, n, cfg)
 
     for lid in range(st.first, len(layers)):
         layer = layers[lid]
         ff = layer.feed_forward
-        part = layer.attention(full, positions, fb, skip_all_reduce=True).contiguous()
+        if wo_out is None:
+            part = layer.attention(full, positions, fb, skip_all_reduce=True).contiguous()
+        else:
+            a = layer.attention(full, positions, fb, skip_all_reduce=True, before_wo=True)
+            part = _wide.project(layer.attention.wo, a, wo_out)
         x = torch.empty((R, H), dtype=torch.bfloat16, device=res.device)
         defer = bool(early and (over or cfg["side"]))
         res = _boundary(cfg["am"], INLINE, cfg["c"], part, None, None, res, layer.post_attention_norm,
@@ -605,11 +631,11 @@ def forward(model, input_ids, positions, fb, cfg):
             def branch():
                 with torch.cuda.stream(br):
                     if act is not None:
-                        sh = _down(ff, act, cfg["tile"])
+                        sh = _down(ff, act, cfg["tile"], down_out)
                     else:
                         if defer:
-                            _fence()
-                        sh = _shared(ff, xs, cfg["tile"])
+                            st.fence()
+                        sh = _shared(ff, xs, cfg["tile"], down_out)
                     if TAP is not None:
                         TAP("sh", lid, sh)
                 if tail_s is not br:
@@ -624,7 +650,7 @@ def forward(model, input_ids, positions, fb, cfg):
                     _route(ff, buf, x, R, bound, cfg)
                 x.record_stream(st.side)
                 if defer:
-                    _fence()
+                    st.fence()
                 act = _up(ff, xs, 0)
                 br.wait_stream(main)
                 act.record_stream(br)
@@ -651,8 +677,8 @@ def forward(model, input_ids, positions, fb, cfg):
             else:
                 _route(ff, buf, x, R, bound, cfg)
             if defer:
-                _fence()
-            sh = _shared(ff, xs)
+                st.fence()
+            sh = _shared(ff, xs, out=down_out)
             if TAP is not None:
                 TAP("sh", lid, sh)
             st.side2.wait_stream(main)
@@ -691,7 +717,10 @@ def ndiff(a, b):
 def _stock_two_shot(n):
     """Whether the stock unfused all-reduce of n rows is the 2-shot push kernel, eager and captured."""
     from sglang.kernels.ops.communication.all_reduce import AllReduceAlgo
-    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import CustomAllReduceV2, choose_algo
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+        CustomAllReduceV2,
+        choose_algo,
+    )
 
     st = _state
     grp, ca = st.grp, getattr(st.grp, "ca_comm", None)
@@ -709,6 +738,8 @@ def _stock_two_shot(n):
 
 def stock_mode(model, fb, n):
     """(attention, MoE) arithmetic of the replicated path at n rows, or None where it is not reproduced."""
+    if WIDE_ENABLED and n > _wide.BASE_HI:
+        return _wide.stock_mode(_state, model, fb, n)
     E = _state.E
     two = _stock_two_shot(n)
     if model._ar_norm_comm(fb, n) is not None:
@@ -746,20 +777,14 @@ def stock_moe(model, fb, layer, nxt, part, routed, res):
     return (*layer._moe_blend(tot, routed, torch.bfloat16, res, nxt), tot)
 
 
-def _rnd(seed, *shape, dt=torch.bfloat16):
-    dev = _state.dev
-    gen = torch.Generator(device=dev).manual_seed(seed)
-    return torch.randn(*shape, generator=gen, device=dev).to(dt)
-
-
 def edge_inputs(n, seed=0):
     """This rank's partial, the shared residual and routed rows, with edge values in every rank's slice."""
     st = _state
     R = n // W
-    part = _rnd(1000 * seed + 17 * st.rank + n, n, H).float()
-    res = _rnd(1000 * seed + 7 + n, n, H, dt=torch.float32) * 4
-    routed = _rnd(1000 * seed + 9 + n, n, H).float()
-    common = _rnd(1000 * seed + 11 + n, n, H).float()
+    part = st.rnd(1000 * seed + 17 * st.rank + n, n, H).float()
+    res = st.rnd(1000 * seed + 7 + n, n, H, dt=torch.float32) * 4
+    routed = st.rnd(1000 * seed + 9 + n, n, H).float()
+    common = st.rnd(1000 * seed + 11 + n, n, H).float()
     for r in range(W):
         i = r * R
         # signed zeros, with a nonzero neighbor that keeps the sign of the low element observable
@@ -911,7 +936,9 @@ def _check_shape(model, fb, n, cfg):
     if key not in st.probed:
         st.probed.add(key)
         for i in range(8):
-            part, res, routed = _rnd(700 + 8 * i + st.rank, 1, H), _rnd(800 + i, 1, H, dt=torch.float32), _rnd(900 + i, 1, H)
+            part = st.rnd(700 + 8 * i + st.rank, 1, H)
+            res = st.rnd(800 + i, 1, H, dt=torch.float32)
+            routed = st.rnd(900 + i, 1, H)
             part, res, routed = (t.expand(n, H) for t in (part, res, routed))
             lid = st.first + (i * 7) % (len(model.layers) - st.first)
             for k, (d, t) in compare_r2(model, fb, lid, part, res, routed, mode, cfg["c"], cfg["c2"]).items():
@@ -941,7 +968,7 @@ def _check_gemm(n, cfg):
         br = _branch_stream(cfg)
         main = torch.cuda.current_stream()
         for i, ff in enumerate((st.moe[0], st.moe[len(st.moe) // 2], st.moe[-1])):
-            x = _rnd(500 + 31 * i + n, n, H)
+            x = st.rnd(500 + 31 * i + n, n, H)
             ref = _shared(ff, x)
             br.wait_stream(main)
             with torch.cuda.stream(br):
@@ -958,35 +985,3 @@ def _check_gemm(n, cfg):
         "Ergo exact SP verify shared expert check: %d rows, over %d, %d SMs, tile %d: %d of %d words differ%s",
         n, cfg["over"], cfg["g"], cfg["tile"], bad, words, " -> serial" if bad else "")
     return bad == 0
-
-
-if os.environ.get("SGLANG_OPT_ERGO_XSP_WIDE", "0") not in ("", "0"):
-    from sglang.srt.layers.communication import ergo_xsp_wide as _wide
-
-    _wide.install(__import__("sys").modules[__name__])
-
-
-def install(E):
-    """Wrap ErgoModel.forward and the post-load precompile of sglang.srt.models.ergo."""
-    inner = E.ErgoModel.forward
-    pre = E.ErgoForCausalLM.precompile_kernels_after_loading
-
-    @torch.no_grad()
-    def fwd(self, input_ids, positions, forward_batch, input_embeds=None):
-        if input_embeds is None:
-            cfg = config(self, forward_batch, input_ids.shape[0])
-            if cfg is not None:
-                return forward(self, input_ids, positions, forward_batch, cfg)
-        return inner(self, input_ids, positions, forward_batch, input_embeds)
-
-    def precompile(self):
-        pre(self)
-        setup(self.model)
-
-    E.ErgoModel.forward = fwd
-    E.ErgoForCausalLM.precompile_kernels_after_loading = precompile
-
-
-from sglang.srt.layers.communication import ergo_xsp_replicas as _xrep  # noqa: E402
-
-_xrep.install(__import__("sys").modules[__name__])

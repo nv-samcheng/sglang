@@ -173,6 +173,7 @@ class TestPaddedRows(CustomTestCase):
             trtllm_mha_prims_ts.PrimsTSVerifyAttention
         )
         att.families = {"swa": fam}
+        att.packed_draft = None
         att.strict, att.padded_rows = False, padded_rows
         att.q_dtype = att.kv_dtype = att.out_dtype = torch.float32
         att._validated, att._logged = set(), set()
@@ -379,7 +380,9 @@ class TestPrimsTSFamilies(CustomTestCase):
             swa_data_type=torch.bfloat16,
         )
         backend._swa_tg_spec, backend._swa_tg_by_kv_heads = "vt", {}
-        backend._prims_ts = SimpleNamespace(run=lambda *a, **kw: "prims_ts")
+        backend._prims_ts = SimpleNamespace(
+            packed_draft=None, run=lambda *a, **kw: "prims_ts"
+        )
         served = {}
         for bs in (106, 107):
             backend.forward_metadata = SimpleNamespace(

@@ -14,17 +14,12 @@ SGLANG_OPT_ERGO_PREFILL_LAST_ROWS
     In an eager pass, write the last layer's K/V for every token but finish that
     layer only for the rows something reads: each request's last row, and the
     verify rows a fused pass carries.
-SGLANG_OPT_ERGO_CTX_FA4_WIDE
-    With SGLANG_OPT_ERGO_CTX_FA4, also serve passes of more than 1M KV rows or
-    8 requests, in groups that each fit those limits.
-
 SGLANG_ERGO_SP_PEER_DIRECT_BF16
     Peer-exchange projections round to BF16 in the GEMM epilogue
     (layers/communication/ergo_sp_direct.py).
 
-`setup` installs these on the model's instances, so any driver that runs the
-layers through `_seq_shard`, `_embed`, `layers[i](...)` and `sp.gather_outputs`
-gets them. Every decision below depends only on host values that all ranks share.
+`setup` prepares per-model state before capture. The model selects paths using
+only host values that all ranks share.
 """
 
 from __future__ import annotations
@@ -77,7 +72,6 @@ ON = {
     "embed": bool(PEER_EMBED),
     "norm": STRICT_NORMS,
     "last": LAST_ROWS,
-    "wide": bool(FA4_WIDE),
 }
 # Diagnostic observer: called as AUDIT(kind, ...) with same-input operands.
 AUDIT = None
@@ -85,11 +79,9 @@ AUDIT = None
 # Below 512 rows cuBLAS may split the K of the 40960 -> 8192 projection. Padding
 # smaller shards keeps every row on the unsplit kernel the full pass would use.
 _FC_PAD_ROWS = 512
-# Query rows per request the pruned attention computes. More than 16 keeps FA4
-# on the two-stage kernel of the full pass.
+# Query rows per request the pruned attention computes.
 _TAIL_Q = 32
 _TAIL_ALIGN = 64
-_FA4_KV_LIMIT = 1 << 20
 
 _logged = set()
 
@@ -196,122 +188,31 @@ def setup(lm, backend) -> None:
 
         st.embed = ergo_prefill_embed.build(m.tok_embeddings, get_parallel().tp_group)
     if FA4_WIDE:
-        _widen_fa4(backend)
+        logger.warning("SGLANG_OPT_ERGO_CTX_FA4_WIDE not used: no FA4 context backend")
     if LAST_ROWS:
         why = _last_unsupported(lm, backend)
         if why:
             logger.warning("SGLANG_OPT_ERGO_PREFILL_LAST_ROWS not used: %s", why)
         else:
             st.last_ok = True
-            if LAST_ROWS == 2 and getattr(backend, "_bf16q_fp8kv_ctx_fa4", 0):
-                _watch_fa4(backend)
-                _prewarm_fa4(m.tok_embeddings.weight.device)
+            m.layers[-1].prefill_last_rows = True
     ex = getattr(m.layers[0].attention, "sp_peer", None)
     if DIRECT and ex is not None:
-        _install_direct(ex)
-    if m.seq_parallel:
-        _install(m, st)
+        from sglang.srt.layers.communication.ergo_sp_direct import DirectBF16
+
+        ex.direct = DirectBF16(ex.storage.device)
+    if m.seq_parallel and STRICT_NORMS:
+        for layer in m.layers:
+            layer.prefill_strict_norms = True
     _log_once(
         "setup",
         "Ergo prefill savings: draft fc rows %s, peer embed %s, strict norms %d, "
-        "last rows %d, wide FA4 %s",
+        "last rows %d",
         st.projector is not None,
         st.embed is not None,
         STRICT_NORMS,
         LAST_ROWS if st.last_ok else 0,
-        getattr(backend, "_ergo_fa4_wide", False),
     )
-
-
-def _install_direct(ex):
-    from sglang.srt.layers.communication.ergo_sp_direct import DirectBF16
-
-    E = _ergo()
-    stock = E._sp_peer_linear
-    ex.direct = DirectBF16(ex.storage.device)
-
-    def linear(x, weight):
-        direct = ex.direct
-        if direct is not None:
-            out = direct(x, weight)
-            if out is not None:
-                return out
-        return stock(x, weight)
-
-    E._sp_peer_linear = linear
-
-
-def _install(m, st):
-    seq_shard, stock_embed = m._seq_shard, m._embed
-
-    def shard(fb, num_tokens):
-        sp = seq_shard(fb, num_tokens)
-        if sp is None:
-            return None
-        tail = plan(m, fb, sp) if st.last_ok else None
-        project = (
-            st.projector is not None
-            and ON["fc"]
-            and sp.num_tokens >= FC_MIN_TOKENS
-            and projects(fb.forward_mode, fb.capture_hidden_mode)
-        )
-        if tail is None and not project:
-            return sp
-        stock = sp.gather_outputs
-        sp.ergo_tail = tail
-
-        def gather_outputs(hidden, aux):
-            if tail is not None and tail.pending is not None:
-                args, tail.pending = tail.pending, None
-                last_layer(tail, *args)
-            out = outputs(
-                m,
-                fb,
-                sp,
-                hidden,
-                aux,
-                tail if tail is not None and tail.out is not None else None,
-            )
-            return stock(hidden, aux) if out is None else out
-
-        sp.gather_outputs = gather_outputs
-        return sp
-
-    m._seq_shard = shard
-    if st.embed is not None:
-
-        def embed_rows(input_ids, input_embeds, sp):
-            if sp is not None:
-                x = embed(m, input_ids, input_embeds, sp)
-                if x is not None:
-                    return x
-            return stock_embed(input_ids, input_embeds, sp)
-
-        m._embed = embed_rows
-    if STRICT_NORMS or st.last_ok:
-        last = len(m.layers) - 1
-        for lid, layer in enumerate(m.layers):
-            if STRICT_NORMS or lid == last:
-                layer.forward = _layer_forward(layer, lid == last and st.last_ok)
-
-
-def _layer_forward(layer, last):
-    stock = layer.forward
-
-    def forward(res, x, next_norm, pos, fb, sp=None, **kw):
-        if sp is None:
-            return stock(res, x, next_norm, pos, fb, sp, **kw)
-        if last:
-            tail = getattr(sp, "ergo_tail", None)
-            if tail is not None:
-                # Finished in gather_outputs, on the stream that gathers.
-                tail.pending = (layer, res, x, next_norm, pos, fb)
-                return res, x
-        if ON["norm"]:
-            return block(layer, res, x, next_norm, pos, fb, sp)
-        return stock(res, x, next_norm, pos, fb, sp, **kw)
-
-    return forward
 
 
 # ------------------------------------------------------------------ embed
@@ -425,11 +326,18 @@ def _gather(sp, local):
     return layernorm_sp.all_gather_token_rows(local, group=sp.group)[: sp.num_tokens]
 
 
-def outputs(model, fb, sp, hidden, aux, tail):
-    """(hidden, aux) of every token, or None to take the stock gather."""
+def gather_outputs(model, fb, sp, hidden, aux):
+    """Finish any deferred last layer and gather every token's hidden and aux rows."""
     st = model.__dict__.get("_prefill_opt")
-    if st is None:
-        return None
+    if st is None or not st.ready:
+        return sp.gather_outputs(hidden, aux)
+    tail = getattr(sp, "ergo_tail", None)
+    if tail is not None:
+        if tail.pending is not None:
+            args, tail.pending = tail.pending, None
+            last_layer(tail, *args)
+        if tail.out is None:
+            tail = None
     project = (
         st.projector is not None
         and ON["fc"]
@@ -438,7 +346,7 @@ def outputs(model, fb, sp, hidden, aux, tail):
         and projects(fb.forward_mode, fb.capture_hidden_mode)
     )
     if not project and tail is None:
-        return None
+        return sp.gather_outputs(hidden, aux)
     full = tail.expand() if tail is not None else _gather(sp, hidden)
     if not aux:
         return full, None
@@ -519,8 +427,8 @@ def _h2d(values, device, dtype=torch.int64):
 class Tail:
     """The kept rows of one pass and, once computed, their outputs."""
 
-    def __init__(self, sp, q_lens, kv_lens, extra, backend, mode):
-        self.sp, self.q_lens, self.kv_lens = sp, q_lens, kv_lens
+    def __init__(self, sp, q_lens, extra, backend, mode):
+        self.sp, self.q_lens = sp, q_lens
         self.backend, self.mode = backend, mode
         self.n = sum(q_lens)
         ends = list(itertools.accumulate(q_lens))
@@ -609,183 +517,7 @@ def plan(model, fb, sp):
         mode = 1  # trailing one-token requests take their own path
     if fv is not None and fv.active.lean is not None:
         mode = 1
-    if mode == 2:
-        backend._ergo_fa4_served = False
-    return Tail(sp, q_lens, kv_lens, extra, backend, mode)
-
-
-def _fa4_call(q, kv, table, cu_q, cu_k, q_lens, kv_lens, s1, s2, splits, out):
-    from sglang.kernels.ops.attention.bf16_causal_context import flat
-    from sglang.kernels.ops.attention.flash_attn.cute.interface import _flash_attn_fwd
-
-    shape = (len(kv_lens), 1)
-    one = torch.ones(shape, device=q.device, dtype=torch.float32)
-    scale = torch.full(shape, s2, device=q.device, dtype=torch.float32)
-    key, value = flat(kv[0], kv[1], table, cu_k, kv_lens)
-    y, _ = _flash_attn_fwd(
-        q,
-        key,
-        value,
-        cu_seqlens_q=cu_q,
-        cu_seqlens_k=cu_k,
-        max_seqlen_q=max(q_lens),
-        max_seqlen_k=max(kv_lens),
-        softmax_scale=s1,
-        causal=True,
-        out=out,
-        q_descale=one,
-        k_descale=one,
-        v_descale=scale,
-        pack_gqa=False,
-        num_splits=splits,
-        _bf16_context_descale=True,
-    )
-    return y
-
-
-def _prewarm_fa4(device):
-    """Compile the split and unsplit kernels before serving."""
-    kv = torch.zeros((16, 1, 64, 128), dtype=torch.uint8, device=device)
-    kv = kv.view(torch.float8_e4m3fn)
-    table = torch.arange(16, dtype=torch.int32, device=device).view(1, 16)
-    for t in (8, _TAIL_Q):
-        q = torch.zeros((t, 8, 128), dtype=torch.bfloat16, device=device)
-        cu_q = torch.tensor([0, t], dtype=torch.int32, device=device)
-        cu_k = torch.tensor([0, 1024], dtype=torch.int32, device=device)
-        for s in (1, 4):
-            _fa4_call(q, (kv, kv), table, cu_q, cu_k, [t], [1024], 0.1, 1.0, s, None)
-    torch.cuda.synchronize()
-
-
-def kv_groups(kv_lens, limit=_FA4_KV_LIMIT, max_reqs=8):
-    """Contiguous request groups of at most `limit` KV rows, balanced."""
-    total = sum(kv_lens)
-    parts = max(-(-total // limit), -(-len(kv_lens) // max_reqs))
-    while True:
-        target = total / parts
-        groups, start, acc = [], 0, 0
-        for i, n in enumerate(kv_lens):
-            if i > start and (
-                acc + n > limit
-                or i - start >= max_reqs
-                or (acc + n / 2 > target and len(groups) < parts - 1)
-            ):
-                groups.append((start, i))
-                start, acc = i, 0
-            acc += n
-        groups.append((start, len(kv_lens)))
-        if len(groups) <= parts or parts >= len(kv_lens):
-            return groups
-        parts += 1
-
-
-def _widen_fa4(backend):
-    """Serve oversized passes through the backend's own FA4 call, group by group."""
-    if not getattr(backend, "_bf16q_fp8kv_ctx_fa4", 0):
-        logger.warning("SGLANG_OPT_ERGO_CTX_FA4_WIDE needs SGLANG_OPT_ERGO_CTX_FA4")
-        return
-    from sglang.kernels.ops.attention.bf16_causal_context import try_causal_context
-
-    inner = backend._try_bf16q_fp8kv_ctx_fa4
-
-    def wide(q, kv_cache, page_table, fb, s1, s2, out):
-        res = inner(q, kv_cache, page_table, fb, s1, s2, out)
-        if res is not None or not ON["wide"]:
-            return res
-        md = backend.forward_metadata
-        qs, ps = fb.extend_seq_lens_cpu, fb.extend_prefix_lens_cpu
-        lens = backend._extend_seq_lens_cpu(fb, md.cache_seqlens_int32)
-        if qs is None or ps is None or lens is None or page_table is None:
-            return None
-        if len(lens) <= 8 and sum(lens) <= _FA4_KV_LIMIT:
-            return None  # declined for another reason
-        if (
-            len(qs) != len(lens)
-            or len(ps) != len(lens)
-            or sum(qs) != q.shape[0]
-            or min(qs) < 2
-            or max(lens) > _FA4_KV_LIMIT
-            or fb.forward_mode != ForwardMode.EXTEND
-            or fb.spec_info is not None
-            or backend._draft_kv_ring is not None
-            or backend.q_data_type != torch.bfloat16
-            or envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get()
-            or torch.cuda.is_current_stream_capturing()
-            or (
-                is_in_breakable_cuda_graph()
-                and not backend._allow_bf16q_context_replay(q, out, fb)
-            )
-        ):
-            return None
-        cu_q, cu_k = [0, *itertools.accumulate(qs)], [0, *itertools.accumulate(lens)]
-        groups = kv_groups(lens)
-        # Every group must be one the reviewed call accepts.
-        if any(not 256 <= cu_q[b] - cu_q[a] <= 16384 for a, b in groups):
-            return None
-        y = out if out is not None else torch.empty_like(q)
-        for a, b in groups:
-            sl = slice(cu_q[a], cu_q[b])
-            r = try_causal_context(
-                q[sl],
-                kv_cache,
-                page_table[a:b],
-                y[sl],
-                md.cu_seqlens_q[a : b + 1] - cu_q[a],
-                md.cu_seqlens_k[a : b + 1] - cu_k[a],
-                list(qs[a:b]),
-                list(ps[a:b]),
-                lens[a:b],
-                s1,
-                s2,
-                backend._bf16q_fp8kv_ctx_fa4,
-            )
-            if r is None:
-                return None
-        _log_once(
-            "wide",
-            "Ergo wide FA4: %d requests, %d KV rows, %d groups",
-            len(lens),
-            cu_k[-1],
-            len(groups),
-        )
-        return y
-
-    backend._try_bf16q_fp8kv_ctx_fa4 = wide
-    backend._ergo_fa4_wide = True
-
-
-def _tail_splits(batch, kv_max):
-    # 8 heads per request over 152 SMs; at least 1K KV rows per split.
-    return max(1, min(32, 152 // (8 * batch), kv_max // 1024))
-
-
-def _watch_fa4(backend):
-    """Note whether FA4 served the full pass's global layers."""
-    inner = backend._try_bf16q_fp8kv_ctx_fa4
-
-    def watched(*args, **kwargs):
-        res = inner(*args, **kwargs)
-        backend._ergo_fa4_served = res is not None
-        return res
-
-    backend._try_bf16q_fp8kv_ctx_fa4 = watched
-    backend._ergo_fa4_served = False
-
-
-def _fa4_ok(backend, layer, fb, tail):
-    # Follow the context kernel the earlier global layers of this pass took.
-    if not getattr(backend, "_bf16q_fp8kv_ctx_fa4", 0) or not getattr(
-        backend, "_ergo_fa4_served", False
-    ):
-        return False
-    if layer.tp_q_head_num != 8 or layer.tp_k_head_num != 1 or backend.page_size != 64:
-        return False
-    s1, s2 = backend._get_bmm_scales(layer, 1.0)
-    return (
-        isinstance(s1, float)
-        and isinstance(s2, float)
-        and max(tail.kv_lens) <= _FA4_KV_LIMIT
-    )
+    return Tail(sp, q_lens, extra, backend, mode)
 
 
 def _store_kv(att, backend, qkv, positions, fb):
@@ -862,58 +594,21 @@ def _attention(tail, att, qkv, positions, fb):
     meta = _h2d(idx + last, dev)
     cu_q = _h2d(cu, dev, torch.int32)
     qt = q.index_select(0, meta[:acc])
-    if not use_gen and _fa4_ok(backend, layer, fb, tail):
-        kind = "fa4"
-        kc, vc = backend.kv_layers.read(layer.layer_id).kv()
-        kv = backend._reshape_paged_kv_cache(kc, vc, layer, layer.head_dim)
-        table = backend._get_layer_page_table(layer, fb)
-        s1, s2 = backend._get_bmm_scales(layer, 1.0)
-        q3 = qt.view(acc, layer.tp_q_head_num, layer.head_dim)
-        o = torch.empty_like(q3)
-        groups = kv_groups(tail.kv_lens)
-        for a, b in groups:
-            kvl = tail.kv_lens[a:b]
-            if len(groups) == 1:
-                cq, ck = cu_q, md.cu_seqlens_k
-            else:
-                cq = cu_q[a : b + 1] - cu[a]
-                ck = md.cu_seqlens_k[a : b + 1] - sum(tail.kv_lens[:a])
-            sl = slice(cu[a], cu[b])
-            _fa4_call(
-                q3[sl],
-                kv,
-                table[a:b],
-                cq,
-                ck,
-                t_lens[a:b],
-                kvl,
-                s1,
-                s2,
-                _tail_splits(b - a, max(kvl)),
-                o[sl],
-            )
-        o = o.view(acc, width)
-    else:
-        kind = "gen" if use_gen else "ctx"
-        sub = copy.copy(md)
-        sub.cu_seqlens_q, sub.max_seq_len_q = cu_q, max(t_lens)
-        sub.ctx_use_gen_kernel = use_gen
-        if hasattr(sub, "cu_seqlens_q_host"):
-            sub.cu_seqlens_q_host = cu
-        fa4 = getattr(backend, "_bf16q_fp8kv_ctx_fa4", 0)
-        prev = fb._attn_output
-        backend.forward_metadata = sub
-        fb._attn_output = None
-        if fa4:
-            backend._bf16q_fp8kv_ctx_fa4 = 0
-        try:
-            o = backend.forward_extend(qt, None, None, layer, fb, save_kv_cache=False)
-        finally:
-            backend.forward_metadata = md
-            fb._attn_output = prev
-            if fa4:
-                backend._bf16q_fp8kv_ctx_fa4 = fa4
-        o = o.reshape(acc, width)
+    kind = "gen" if use_gen else "ctx"
+    sub = copy.copy(md)
+    sub.cu_seqlens_q, sub.max_seq_len_q = cu_q, max(t_lens)
+    sub.ctx_use_gen_kernel = use_gen
+    if hasattr(sub, "cu_seqlens_q_host"):
+        sub.cu_seqlens_q_host = cu
+    prev = fb._attn_output
+    backend.forward_metadata = sub
+    fb._attn_output = None
+    try:
+        o = backend.forward_extend(qt, None, None, layer, fb, save_kv_cache=False)
+    finally:
+        backend.forward_metadata = md
+        fb._attn_output = prev
+    o = o.reshape(acc, width)
     tail.kind = kind
     _log_once(
         "att" + kind, "Ergo last rows: %s attention on %d of %d rows", kind, acc, tail.n
@@ -968,7 +663,8 @@ def last_layer(tail, block, res, x, next_norm, positions, fb):
     # The same projection and reduction the full pass takes.
     with _fp32_reduction():
         if peer:
-            a = E._sp_peer_linear(att.sp_peer.wo(padded, small.num_tokens), att.wo_full)
+            heads = att.sp_peer.wo(padded, small.num_tokens)
+            a = E._sp_peer_linear(att.sp_peer, heads, att.wo_full)
         else:
             a = small.row_parallel(att.wo, padded)
     r = _kept_residual(tail, res)

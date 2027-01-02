@@ -15,6 +15,7 @@ from sglang.srt.arg_groups.model_override_base import (
 )
 from sglang.srt.distributed import (
     GroupCoordinator,
+    reduction_policy,
     tensor_model_parallel_all_reduce,
 )
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
@@ -770,7 +771,7 @@ def _dp_gather_via_all_reduce(
             global_tokens[start : start + length].copy_(local_tokens[:length])
 
     if world_dp_gather_enabled():
-        torch.distributed.all_reduce(
+        reduction_policy.torch_sums.all_reduce(
             global_tokens,
             op=torch.distributed.ReduceOp.SUM,
             group=torch.distributed.group.WORLD,

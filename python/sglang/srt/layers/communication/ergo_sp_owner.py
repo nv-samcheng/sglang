@@ -23,7 +23,6 @@ every rank keeps the stock path.
 
 from __future__ import annotations
 
-import functools
 import logging
 import sys
 
@@ -145,8 +144,8 @@ def _unsupported(model, moe):
     p = get_parallel()
     if not model.seq_parallel or not moe:
         return "sequence-parallel extends"
-    lins = [l.attention.wo for l in model.layers]
-    lins += [m for f in moe for m in (f.shared_up_proj, f.shared_down_proj)]
+    projections = [l.attention.wo for l in model.layers]
+    projections += [m for f in moe for m in (f.shared_up_proj, f.shared_down_proj)]
     downs = [l.attention.wo for l in model.layers] + [f.shared_down_proj for f in moe]
     cublas = not any(
         (unquant._enable_bf16_splitk_gemm and unquant.use_bf16_splitk_gemm(m, H, K))
@@ -169,7 +168,7 @@ def _unsupported(model, moe):
             isinstance(m.quant_method, unquant.UnquantizedLinearMethod)
             and m.bias is None
             and m.weight.dtype == torch.bfloat16
-            for m in lins
+            for m in projections
         ),
         "Ergo shapes": all(tuple(m.weight.shape) == (H, K) for m in downs)
         and all(tuple(f.shared_up_proj.weight.shape) == (K, H) for f in moe),
@@ -246,13 +245,10 @@ def setup(lm):
         for i, l in enumerate(model.layers):
             a = l.attention
             a.spo_slot = i % 2
-            a.spo_stock = a._project_out
-            a._project_out = functools.partial(_project_out, a)
+            a.sp_owner = True
     if st.ok["down"]:
         for f in moe:
-            f.spo_prev = f.seq_parallel_parts
-            f.spo_stock = functools.partial(type(f).seq_parallel_parts, f)
-            f.seq_parallel_parts = functools.partial(_parts, f)
+            f.sp_owner = True
     if st.grp.rank_in_group == 0:
         logger.info(
             "Ergo owner-side SP projections on: wo %s, down %s, %d-%d tokens, %.1f GiB",
@@ -356,20 +352,20 @@ def _shared(f, x):
     return project(act.view(-1, W, K).transpose(0, 1), f.spo_down)
 
 
-def _project_out(a, out, sp, *rest):
+def try_project_out(a, out, sp):
     if not ON["wo"] or not _serves(sp, out):
-        return a.spo_stock(out, sp, *rest)
+        return None
     st = _st
     st.hits["wo"] += 1
     y = project(st.x.push(out, sp.rows, a.spo_slot), a.spo_wo)
     if AUDIT is not None:
-        AUDIT("wo", a.spo_stock(out, sp, *rest), y)
+        AUDIT("wo", sp.row_parallel(a.wo, out), y)
     return y
 
 
-def _parts(f, x, sp):
+def try_parts(f, x, sp):
     if not ON["down"] or not _serves(sp, x):
-        return f.spo_prev(x, sp)
+        return None
     st = _st
     st.hits["down"] += 1
     if st.rside is None:
@@ -391,20 +387,7 @@ def _parts(f, x, sp):
 
 def _audit(f, x, sp, sh, routed):
     if AUDIT is not None:
-        ref = f.spo_stock(x, sp)
+        ref = f._seq_parallel_parts_stock(x, sp)
         AUDIT("down", ref[0], sh)
         AUDIT("routed_d", ref[1], routed)
     return sh, routed
-
-
-def install(E):
-    if not ENABLED:
-        return
-    pre0 = E.ErgoForCausalLM.precompile_kernels_after_loading
-
-    @functools.wraps(pre0)
-    def pre(self):
-        pre0(self)
-        setup(self)
-
-    E.ErgoForCausalLM.precompile_kernels_after_loading = pre

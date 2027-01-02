@@ -9,13 +9,13 @@ The value is "1" (the tuned set), "all" or a comma list of stages:
   glue   the sampler's per-request parameters in one kernel
   qkv, o, up, down   projections on sgl_nvidia_mega.ergo.dchain (models/ergo_draft_proj.py)
 SGLANG_OPT_ERGO_DRAFT_CFG overrides knobs as a JSON object. Calls a stage does not
-cover run the stock path. Everything attaches from the end of models/dflash.py.
+cover run the stock path.
 """
 
-import functools
 import json
 import logging
 import os
+import weakref
 
 import torch
 
@@ -70,34 +70,8 @@ def _merge(base, extra):
 
 CFG = _merge({**DEFAULTS, "on": _parse(envs.SGLANG_OPT_ERGO_DRAFT.get())},
              json.loads(envs.SGLANG_OPT_ERGO_DRAFT_CFG.get() or "{}"))  # fmt: skip
-try:
-    from sglang.srt import g13_cross as _cross  # A/B harness only
-except ImportError:
-    _cross = None
-# The A/B harness gives each captured draft graph its own {"draft": {...}} cfg.
-EXPERIMENT = _cross is not None and _cross.ENABLED and any("draft" in c for c in _cross.cfgs("draft"))
-ENABLED = bool(CFG["on"]) or EXPERIMENT
-
-_state = None  # _Draft once installed; False when unsupported
-_ns = None
-_sampler = None
-
-
-def _cfg():
-    if EXPERIMENT and _cross.SCOPE == "draft" and _cross.ACTIVE_CFG:
-        return _merge(CFG, _cross.ACTIVE_CFG.get("draft", {}))
-    return CFG
-
-
-def _wanted(stage):
-    return stage in CFG["on"] or (
-        EXPERIMENT and any(stage in _merge(CFG, c.get("draft", {}))["on"] for c in _cross.cfgs("draft"))
-    )
-
-
-def _hit(tag):
-    if _cross is not None:
-        _cross.hit(tag)
+STAGES = frozenset(CFG["on"])
+ENABLED = bool(STAGES)
 
 
 def _pick(v, n):
@@ -132,7 +106,7 @@ class _Draft:
             get_all_reduce_config,
         )
 
-        self.model = model
+        self.model = weakref.proxy(model)
         self.lease = lease = model._ar_norm_lease
         c = get_all_reduce_config(lease.world_size)
         self.comm = lease.get_communicator(push_blocks=c.num_push_blocks, pull_blocks=c.num_pull_blocks)
@@ -144,27 +118,27 @@ class _Draft:
         self.ar = self.embed = self.walk = False
         self.fused = None
         self.k = None
-        if _wanted("ar") or _wanted("embed"):
+        if "ar" in STAGES or "embed" in STAGES:
             self.k = load_jit(
                 "ergo_draft_v2",
                 cuda_files=["distributed/fused_all_reduce/push/ergo_draft.cuh"],
                 cuda_wrappers=[(n, f"ergo_draft::Kernels::{n}") for n in ("ar_norm", "embed_norm")],
             )
-        if _wanted("ar"):
+        if "ar" in STAGES:
             self.ar = self._check_ar()
-        if _wanted("embed"):
+        if "embed" in STAGES:
             self.embed = self._setup_embed()
         self.proj = None
-        if any(_wanted(p) for p in PROJ):
+        if not STAGES.isdisjoint(PROJ):
             try:
                 from sglang.srt.models.ergo_draft_proj import Proj
 
-                proj = Proj(model, _hit)
+                proj = Proj(model)
             except Exception:  # noqa: BLE001 - optional kernels
                 logger.exception("Ergo draft: projections unavailable")
                 proj = None
             self.proj = proj if _all_ok(self.pg, proj is not None and proj.ok) else None
-        if _wanted("walk") or _wanted("fused"):
+        if "walk" in STAGES or "fused" in STAGES:
             self.walk = _all_ok(self.pg, self._walk_ok())
 
     # ---- all-reduce + norm ----
@@ -274,9 +248,10 @@ class _Draft:
         return ok
 
     # ---- forward ----
-    def forward(self, cfg, ids, positions, fb):
+    def forward(self, ids, positions, fb):
         from sglang.srt.runtime_context import get_forward
 
+        cfg = CFG
         m, rows, on = self.model, ids.shape[0], cfg["on"]
         ar = ("ar" in on and self.ar and max(1, cfg["ar_min"]) <= rows <= min(cfg["ar_max"], self.ar_cap))
         embed = ("embed" in on and self.embed and 0 < rows <= min(cfg["embed_max"], self.embed_cap)
@@ -287,7 +262,6 @@ class _Draft:
         layers = m.layers
         if embed:
             x, res = self.embed_norm(ids)
-            _hit("d_embed")
         else:
             res = m.embed_tokens(ids).to(m._embed_cast_dtype)
             x = layers[0].input_layernorm(res)
@@ -300,7 +274,6 @@ class _Draft:
             def boundary(partial, res, norm):
                 return self.ar_norm(partial, res, norm, cluster, flags)
 
-            _hit("d_ar")
         else:
             comm = m._ar_norm_comm(res)
             if comm is None:  # the unfused layer loop, without the projection stages
@@ -448,23 +421,6 @@ def _supported(model):
     )
 
 
-def _install(model):
-    global _state
-    if not _supported(model):
-        _state = False
-        logger.warning("SGLANG_OPT_ERGO_DRAFT ignored: needs the TP8 Ergo draft with "
-                       "SGLANG_OPT_DFLASH_AR_NORM_FUSION=1 on SM103")  # fmt: skip
-        return
-    _state = _Draft(model)
-    if _wanted("attn"):
-        _hook_attention()
-    if _wanted("walk") or _wanted("glue") or _wanted("fused"):
-        _hook_sampler()
-    logger.info("Ergo draft on: stages=%s ar=%s(<=%d rows) embed=%s walk=%s cfg=%s",
-                ",".join(sorted(CFG["on"])) or "-", _state.ar, _state.ar_cap, _state.embed, _state.walk,
-                {k: v for k, v in CFG.items() if k != "on"})  # fmt: skip
-
-
 def _tuning():
     """FlashInfer's autotune pass runs the stock path, so that path gets its tactics."""
     if torch.cuda.is_current_stream_capturing():
@@ -474,136 +430,164 @@ def _tuning():
     return bool(AutoTuner.get().is_tuning_mode)
 
 
-def attach(ns):
-    """Wrap DFlashDraftModel.forward in the models.dflash namespace `ns`."""
-    global _ns
-    _ns = ns
-    cls = ns["DFlashDraftModel"]
-    fwd = cls.forward
-
-    @functools.wraps(fwd)
-    @torch.no_grad()
-    def forward(self, input_ids, positions, forward_batch, input_embeds=None, *a, **kw):
-        if _tuning():
-            return fwd(self, input_ids, positions, forward_batch, input_embeds, *a, **kw)
-        if (_state is None and input_ids.numel() and getattr(self, "lm_head", None) is not None
-                and not torch.cuda.is_current_stream_capturing()):  # fmt: skip
-            _install(self)
-        if (_state and _state.model is self and input_embeds is None and not a and not any(kw.values())
-                and forward_batch.forward_mode.is_target_verify()):  # fmt: skip
-            cfg = _cfg()
-            if cfg["on"]:
-                out = _state.forward(cfg, input_ids, positions, forward_batch)
-                if out is not None:
-                    return ns["LogitsProcessorOutput"](next_token_logits=None, hidden_states=out)
-        return fwd(self, input_ids, positions, forward_batch, input_embeds, *a, **kw)
-
-    cls.forward = forward
-
-
-def _hook_attention():
-    from sglang.srt.layers.attention import trtllm_mha_backend as be
-
-    cls = be.TRTLLMHAAttnBackend
-    prims, decode = cls._run_prims_ts_verify, cls._run_fixed_q_len_decode
-
-    @functools.wraps(prims)
-    def run_prims(self, q, kv_cache, page_table, layer, bmm1_scale, bmm2_scale):
-        if self.is_draft_runner:
-            cfg = _cfg()
-            md = self.forward_metadata
-            if "attn" in cfg["on"] and not md.is_ragged_verify and layer.sliding_window_size >= 0:
-                bs = md.cache_seqlens_int32.shape[0]
-                if bs >= cfg["tg_min"] and q.shape[0] == bs * md.max_seq_len_q:
-                    _hit("d_tg")
-                    return None  # the caller runs trtllm-gen
-        return prims(self, q, kv_cache, page_table, layer, bmm1_scale, bmm2_scale)
-
-    @functools.wraps(decode)
-    def run_decode(self, query, kv_cache, block_tables, seq_lens, **kw):
-        if self.is_draft_runner and kw.get("q_len_per_req", 1) > 1:
-            cfg = _cfg()
-            bs = seq_lens.shape[0]
-            splits, scale = _pick(cfg["tg_splits"], bs), _pick(cfg["tg_scale"], bs)
-            if "attn" in cfg["on"] and (splits or scale):
-                if not hasattr(self, "_device_sm_count"):
-                    self._init_full_attn_kv_splits(v_head_dim=128)
-                heads = kv_cache[0].shape[-3]
-                auto = max(1, self._device_sm_count // (bs * heads))
-                sm = be._full_attn_kv_split_sm_count(
-                    splits=splits or max(1, round(auto * scale)), batch_size=bs, num_kv_heads=heads,
-                    device_sm_count=self._device_sm_count, max_split_ctas=self._full_attn_kv_split_max_ctas,
-                    exact=True,
-                )  # fmt: skip
-                if sm is not None:
-                    _hit("d_splits")
-                    with be._trtllm_decode_sm_count(sm):
-                        return decode(self, query, kv_cache, block_tables, seq_lens, **kw)
-        return decode(self, query, kv_cache, block_tables, seq_lens, **kw)
-
-    cls._run_prims_ts_verify = run_prims
-    cls._run_fixed_q_len_decode = run_decode
+def for_forward(model, input_ids) -> _Draft | None:
+    """Initialize collectives once per supported model, outside graph capture."""
+    if input_ids is None or not input_ids.is_cuda or _tuning():
+        return None
+    if model._ergo_draft is not None:
+        return model._ergo_draft
+    if (
+        not model._ergo_draft_pending
+        or not input_ids.numel()
+        or getattr(model, "lm_head", None) is None
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    if not _supported(model):
+        model._ergo_draft_pending = False
+        logger.warning(
+            "SGLANG_OPT_ERGO_DRAFT ignored: needs the TP8 Ergo draft with "
+            "SGLANG_OPT_DFLASH_AR_NORM_FUSION=1 on SM103"
+        )
+        return None
+    draft = _Draft(model)
+    model._ergo_draft = draft
+    model._ergo_draft_pending = False
+    logger.info(
+        "Ergo draft on: stages=%s ar=%s(<=%d rows) embed=%s walk=%s cfg=%s",
+        ",".join(sorted(STAGES)),
+        draft.ar,
+        draft.ar_cap,
+        draft.embed,
+        draft.walk,
+        {k: v for k, v in CFG.items() if k != "on"},
+    )
+    return draft
 
 
-def _hook_sampler():
+def _use_attention(backend) -> bool:
+    model = getattr(backend, "_ergo_draft_model", None)
+    return (
+        "attn" in STAGES
+        and backend.is_draft_runner
+        and getattr(model, "_ergo_draft", None) is not None
+    )
+
+
+def skip_prims(backend, q, layer) -> bool:
+    if not _use_attention(backend):
+        return False
+    md = backend.forward_metadata
+    if md.is_ragged_verify or layer.sliding_window_size < 0:
+        return False
+    bs = md.cache_seqlens_int32.shape[0]
+    return bs >= CFG["tg_min"] and q.shape[0] == bs * md.max_seq_len_q
+
+
+def decode_sm_count(backend, kv_cache, seq_lens, q_len_per_req: int) -> int | None:
+    if not _use_attention(backend) or q_len_per_req <= 1:
+        return None
+    bs = seq_lens.shape[0]
+    splits, scale = _pick(CFG["tg_splits"], bs), _pick(CFG["tg_scale"], bs)
+    if not bs or not (splits or scale):
+        return None
+    from sglang.srt.layers.attention.trtllm_mha_backend import (
+        _full_attn_kv_split_sm_count,
+    )
+
+    if not hasattr(backend, "_device_sm_count"):
+        backend._init_full_attn_kv_splits(v_head_dim=128)
+    heads = kv_cache[0].shape[-3]
+    auto = max(1, backend._device_sm_count // (bs * heads))
+    return _full_attn_kv_split_sm_count(
+        splits=splits or max(1, round(auto * scale)),
+        batch_size=bs,
+        num_kv_heads=heads,
+        device_sm_count=backend._device_sm_count,
+        max_split_ctas=backend._full_attn_kv_split_max_ctas,
+        exact=True,
+    )
+
+
+def try_resolve_params(sampler, slots) -> bool:
+    if (
+        "glue" not in STAGES
+        or not slots.is_cuda
+        or not slots.numel()
+        or getattr(sampler.model, "_ergo_draft", None) is None
+        or sampler.sampling_params_table.TEMPERATURE != 0
+    ):
+        return False
     from sglang.kernels.ops.speculative.dspark import ergo_draft_glue as glue
+
+    glue.draft_params(
+        sampler.sampling_params_table, slots, sampler._force_greedy.flag, sampler.params
+    )
+    return True
+
+
+def try_walk(sampler, base, anchor, temperatures, logits, publish_source):
+    """Return tokens in this sampler's output buffer, or None for the stock walk."""
+    state = getattr(sampler.model, "_ergo_draft", None)
+    if state is None or not state.walk:
+        return None
     from sglang.srt.speculative.dspark_components import dspark_draft as dd
-    from sglang.srt.speculative.dspark_components import dspark_draft_sampler as ds
     from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
 
-    params, walk, block = ds.resolve_draft_params_by_slot, ds.draft_markov_block, ds.DsparkDraftSampler._markov_block
-
-    def resolve(table, slots, *, force_greedy, out):
-        if "glue" in _cfg()["on"] and slots.is_cuda and slots.numel() and table.TEMPERATURE == 0:
-            _hit("d_glue")
-            return glue.draft_params(table, slots, force_greedy, out)
-        return params(table, slots, force_greedy=force_greedy, out=out)
-
-    @functools.wraps(block)
-    def markov_block(self, *a, **kw):
-        global _sampler
-        _sampler = self
-        try:
-            return block(self, *a, **kw)
-        finally:
-            _sampler = None
-
-    def draft_block(**kw):
-        cfg = _cfg()
-        base, head = kw["base_logits"], kw["markov_head"]
-        bs, gamma, width = base.shape
-        logits = kw.get("logits_out")
-        if (_state.fused is None and _state.walk and _wanted("fused") and gamma > 0
-                and not torch.cuda.is_current_stream_capturing()):  # fmt: skip
-            _state.fused = _FusedWalk(_state, gamma)
-        fused = ("fused" in cfg["on"] and bs <= min(cfg["fused_max"], FUSED_CAP) and _state.fused is not None
-                 and _state.fused.ok and _state.fused.gamma == gamma)  # fmt: skip
-        if not ((fused or ("walk" in cfg["on"] and bs <= cfg["walk_max"])) and _state.walk and _sampler is not None
-                and head is _state.model.markov_head and 0 < bs and gamma > 0
-                and width == WIDTH and base.dtype == torch.bfloat16 and base.stride(2) == 1
-                and logits is not None and logits.dtype == torch.bfloat16
-                and not kw.get("greedy_draft") and not kw.get("sharded_accept")
-                and not kw["tp_sync"].enabled(SpecTpSyncSite.DSPARK_DRAFT)
-                and (fused or not dd._fused_markov_applies(head, base, kw["tp_sync"]))):  # fmt: skip
-            return walk(**kw)
-        source = kw.get("publish_source")
-        shards = source if source is not None else dd._deferred_shard_logits(head, base, logits)
+    head = sampler.markov_head
+    bs, gamma, width = base.shape
+    if (
+        state.fused is None
+        and "fused" in STAGES
+        and gamma > 0
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        state.fused = _FusedWalk(state, gamma)
+    fused = (
+        "fused" in STAGES
+        and bs <= min(CFG["fused_max"], FUSED_CAP)
+        and state.fused is not None
+        and state.fused.ok
+        and state.fused.gamma == gamma
+    )
+    if not (
+        (fused or ("walk" in STAGES and bs <= CFG["walk_max"]))
+        and head is state.model.markov_head
+        and bs > 0
+        and gamma > 0
+        and width == WIDTH
+        and base.dtype == torch.bfloat16
+        and base.stride(2) == 1
+        and logits is not None
+        and logits.dtype == torch.bfloat16
+        and not sampler.greedy_draft
+        and not sampler.sharded_accept
+        and not sampler._tp_sync.enabled(SpecTpSyncSite.DSPARK_DRAFT)
+        and (fused or not dd._fused_markov_applies(head, base, sampler._tp_sync))
+    ):
+        return None
+    shards = publish_source
+    if shards is None:
+        shards = dd._deferred_shard_logits(head, base, logits)
         if shards is None:
-            return walk(**kw)
-        noise, sh = kw["noise"], head.vocab_shard
-        tokens = _sampler.out[: bs * gamma].view(bs, gamma)
-        args = (kw["anchor_tokens"], kw["step_temperatures"], noise.key, noise.offset, shards)
-        if fused:
-            _hit("d_fused")
-            _state.fused(base, *args, tokens, cfg["fused_fma"])
-        else:
-            _hit("d_walk")
-            glue.markov_walk(base, head.markov_w1.weight, head.markov_w2.weight[head._w2_rows], *args,
-                             sh.start, sh.gather.gather_stacked, tokens)  # fmt: skip
-        if source is None:
-            dd._gather_step_logits(head, shards, logits, bs * gamma)
-        return tokens, logits
+            return None
+    noise, sh = sampler._noise, head.vocab_shard
+    tokens = sampler.out[: bs * gamma].view(bs, gamma)
+    args = (anchor, temperatures, noise.key, noise.offset, shards)
+    if fused:
+        state.fused(base, *args, tokens, CFG["fused_fma"])
+    else:
+        from sglang.kernels.ops.speculative.dspark import ergo_draft_glue as glue
 
-    ds.resolve_draft_params_by_slot = resolve
-    ds.draft_markov_block = draft_block
-    ds.DsparkDraftSampler._markov_block = markov_block
+        glue.markov_walk(
+            base,
+            head.markov_w1.weight,
+            head.markov_w2.weight[head._w2_rows],
+            *args,
+            sh.start,
+            sh.gather.gather_stacked,
+            tokens,
+        )
+    if publish_source is None:
+        dd._gather_step_logits(head, shards, logits, bs * gamma)
+    return tokens

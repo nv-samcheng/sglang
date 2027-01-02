@@ -6,7 +6,6 @@ combine repeat MegaMoE's arithmetic.
 This path reads the codes, scales, ids and weights that MegaMoE's routing wrote into its buffer and writes every
 row where MegaMoE's `broadcast_y` launch writes them. MegaMoE keeps all other passes."""
 
-import functools
 import json
 import logging
 import time
@@ -57,7 +56,8 @@ _streams = {}
 # their kernels are built at load.
 DIAG = None
 DIAG_SETUPS = ()
-STOCK = {}  # the wrapped ergo_mega_moe functions; diagnostics may replace STOCK["fallback"]
+
+
 def _group():
     from sglang.srt.runtime_context import get_parallel
 
@@ -269,7 +269,7 @@ def route(ff, buf, rows, r):
     if r > 8 and envs.SGLANG_OPT_ERGO_MEGA_MOE_FUSED_GATE.get():
         if mm._try_fused_gate_dispatch(ff, buf, rows, ff.compute_router_logits(rows), r):
             return
-    STOCK["route"](ff, buf, rows, launch_rows=r)
+    mm._route_into_buffer(ff, buf, rows, launch_rows=r)
 
 
 def _rows(ff, x):
@@ -281,23 +281,19 @@ def _rows(ff, x):
 
 
 @torch.no_grad()
-def forward_split(ff, x, comm, c, ns):
+def forward_split(ff, x, comm, c, side, push_threads):
     """`forward_mega_moe_split` on this path: the same shared-expert kernels and push, placed by `c`."""
     from sglang.kernels.ops.communication.fused_all_reduce import push
 
     r, buf, rows, y = _rows(ff, x)
     main = torch.cuda.current_stream(x.device)
-    side = ns["_shared_split_stream"](x.device)
     rs = _streams["route"]
-
-    def up():
-        return ns["_up_relu2"](ff.shared_up_proj, x, ns["_UP_RELU2_EARLY_TRIGGER"])
 
     def down(a):
         return ff.shared_down_proj(a, skip_all_reduce=True)[0].contiguous()
 
     def send(sh):
-        push.ergo_shared_partial_push(comm, sh, num_ctas=c["push"], num_threads=ns["_SHARED_AR_SPLIT_PUSH_THREADS"],
+        push.ergo_shared_partial_push(comm, sh, num_ctas=c["push"], num_threads=push_threads,
                                       delay_ns=c["delay"] * 1000)
 
     def start():
@@ -317,7 +313,7 @@ def forward_split(ff, x, comm, c, ns):
     with torch.cuda.stream(rs):
         tile = start()
     x.record_stream(rs)
-    a = up()
+    a = ff._shared_up(x)
     if c["mode"] == "up":
         side.wait_stream(main)
         a.record_stream(side)
@@ -337,7 +333,7 @@ def forward_split(ff, x, comm, c, ns):
 
 
 @torch.no_grad()
-def forward_plain(ff, x, c, ns):
+def forward_plain(ff, x, c):
     """`_mega_moe_forward` on this path."""
     r, buf, rows, y = _rows(ff, x)
     main = torch.cuda.current_stream(x.device)
@@ -347,51 +343,6 @@ def forward_plain(ff, x, c, ns):
         route(ff, buf, rows, r)
         tile = front(ff, buf, r, c) if c["side"] else None
     x.record_stream(rs)
-    sh, _ = ff.shared_down_proj(ns["_up_relu2"](ff.shared_up_proj, x, ns["_UP_RELU2_EARLY_TRIGGER"]))
+    sh, _ = ff.shared_down_proj(ff._shared_up(x))
     main.wait_stream(rs)
     return sh, run(ff, front(ff, buf, r, c) if tile is None else tile, r, y, c)
-
-
-def attach(ns):
-    """Wrap weight loading and the MegaMoE forward of the sglang.srt.models.ergo namespace `ns`, and the launch
-    step of ergo_mega_moe."""
-    from sglang.srt.layers.moe import ergo_mega_moe as mm
-
-    lm, moe = ns["ErgoForCausalLM"], ns["ErgoMoEFeedForward"]
-    post, pre = lm.post_load_weights, lm.precompile_kernels_after_loading
-    plain, split = moe._mega_moe_forward, moe.forward_mega_moe_split
-    STOCK.update(route=mm._route_into_buffer, launch=mm._launch, fallback=mm._launch)
-
-    @functools.wraps(post)
-    def post_load_weights(self, *a, **kw):
-        build_weights([m for m in self.modules() if isinstance(m, moe)])
-        return post(self, *a, **kw)
-
-    @functools.wraps(pre)
-    def precompile_kernels_after_loading(self, *a, **kw):
-        out = pre(self, *a, **kw)
-        init(list(self.model.layers))
-        return out
-
-    @functools.wraps(plain)
-    def _mega_moe_forward(self, x, fb):
-        cfg = plan(self, x, fb)
-        if cfg is None:
-            return plain(self, x, fb)
-        return forward_plain(self, x, schedule(cfg, x.shape[0] // 8, False), ns)
-
-    @functools.wraps(split)
-    def forward_mega_moe_split(self, x, fb, comm):
-        cfg = plan(self, x, fb)
-        if cfg is None or not (self.shard_shared_expert and x.dtype == torch.bfloat16):
-            return split(self, x, fb, comm)
-        return forward_split(self, x, comm, schedule(cfg, x.shape[0] // 8), ns)
-
-    def _launch(module, buf, y, *, broadcast_y=True):
-        return STOCK["fallback"](module, buf, y, broadcast_y=broadcast_y)
-
-    lm.post_load_weights = post_load_weights
-    lm.precompile_kernels_after_loading = precompile_kernels_after_loading
-    moe._mega_moe_forward = _mega_moe_forward
-    moe.forward_mega_moe_split = forward_mega_moe_split
-    mm._launch = _launch

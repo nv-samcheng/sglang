@@ -10,7 +10,7 @@ from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_execution import draft_model_scope
-from sglang.srt.environ import envs
+from sglang.srt.environ import ERGO_STRICT_RUNTIME, envs
 from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import bind_dspark_runtime
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
@@ -90,6 +90,7 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     draft_folds_static_commit,
     target_model_type,
 )
+from sglang.srt.speculative.dspark_components.ergo_precision import log_ergo_precision
 from sglang.srt.speculative.online_acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
@@ -117,6 +118,7 @@ from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.speculative.dspark_components.ergo_tail_graph import TailGraph
 
 logger = logging.getLogger(__name__)
 
@@ -215,6 +217,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     _verify_inputs_ready = None
     _draft_weight_update_error = None
     _runtime = None
+    _tail_graph: Optional["TailGraph"] = None
 
     def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
@@ -719,7 +722,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 bind_tail_graph,
             )
 
-            bind_tail_graph(self)
+            self._tail_graph = bind_tail_graph(self)
         if self._runtime is not None:
             self.model_runner.decode_graph_runner_cls = (
                 self._runtime.target_graph_runner
@@ -866,6 +869,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             self.model_runner.attn_backend,
             "update_mamba_state_after_mtp_verify",
         )
+        if self._tail_graph is not None:
+            self._tail_graph.prepare_head()
 
     def init_cuda_graphs(self):
         if not self._hosts_draft:
@@ -919,6 +924,14 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
             if deferred_draft_kv is not None:
                 deferred_draft_kv.disarm()
+        if ERGO_STRICT_RUNTIME:
+            log_ergo_precision(
+                target=self.model_runner,
+                draft=self.draft_model_runner,
+                rank=self._target_tp_rank,
+                verify=self._verify_executor,
+                simulate_acc_len=self._simulate_acc_len,
+            )
 
     def _maybe_build_draft_sampler(self):
         return maybe_build_draft_sampler(
@@ -1213,6 +1226,9 @@ class DSparkWorkerV2(BaseSpecWorker):
         on_publish,
         coordination_plan=None,
     ) -> GenerationBatchResult:
+        graph = self._tail_graph
+        if graph is not None:
+            graph.begin_decode(on_publish)
         if batch.spec_info is None:
             batch.spec_info = DFlashDraftInputV2.create_idle_input(device=self.device)
         draft_input = batch.spec_info
@@ -1260,6 +1276,9 @@ class DSparkWorkerV2(BaseSpecWorker):
         prefix_lens = batch.seq_lens
 
         self._observers.begin_step()
+        # Only the non-compact verify and its tail can replay. The executor
+        # remains the eager path, including for a late graph fallback.
+        executor = graph if graph is not None else self._verify_executor
         tail = self._verify_executor._owner_tail
         if tail is not None:
             tail.begin_step(bs, batch)
@@ -1433,7 +1452,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                             else None
                         ),
                     )
-                target_verify = self._verify_executor.run_non_compact(
+                target_verify = executor.run_non_compact(
                     batch=batch,
                     draft_input=draft_input,
                     verify_ids_2d=verify_ids_2d,
@@ -1459,7 +1478,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     )
                 )
             with self._draft_context():
-                self._verify_executor.begin_commit_projection(
+                executor.begin_commit_projection(
                     logits_output=logits_output,
                     verify_window=verify_window,
                     bs=bs,
@@ -1509,7 +1528,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         if region_accept is not None:
             accept = region_accept
         else:
-            accept = self._verify_executor.accept_and_finalize(
+            accept = executor.accept_and_finalize(
                 folded_accept=folded_accept,
                 bs=bs,
                 verify_ids_2d=verify_ids_2d,
@@ -1588,7 +1607,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         # which the next target forward overwrites (resolve_aux_hidden_states_width).
         if not folded_commit:
             with self._draft_context():
-                self._verify_executor.commit_hidden(
+                executor.commit_hidden(
                     batch=batch,
                     layout=layout,
                     hidden_strided=hidden_strided,
@@ -1636,11 +1655,14 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         if relay is not None:
             relay.published_bonus = next_draft_input.bonus_tokens
+        block_lens = (
+            graph.block_accept_lens if graph is not None else self._block_accept_lens
+        )
         return GenerationBatchResult(
             logits_output=logits_output,
             next_token_ids=accept.tokens.reshape(-1),
             accept_lens=accept.accept_lens,
-            block_accept_lens=self._block_accept_lens(
+            block_accept_lens=block_lens(
                 accept=accept, folded_accept=graph_accept, bs=bs
             ),
             cap_lens=(

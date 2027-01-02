@@ -333,6 +333,9 @@ class Envs:
     SGLANG_ROLE_NAMESPACES_OUT = EnvStr(None)
     IS_H200 = EnvBool(False)
     SGLANG_ENABLE_TORCH_INFERENCE_MODE = EnvBool(False)
+    # Use the native Transformers and Triton APIs and explicit FP32 collectives
+    # on the pinned Ergo stack. Must be selected before importing sglang.
+    SGLANG_ENABLE_ERGO_STRICT_RUNTIME = EnvBool(False)
     # Explicit child values override this default for megakernel runtime optimizations.
     SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION = EnvBool(False)
     # Kimi K3.1 GB300 runtime optimizations; explicitly set children win.
@@ -1939,6 +1942,8 @@ class Envs:
     SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE = EnvInt(4096)
     SGLANG_FLASHINFER_DECODE_SPLIT_TILE_SIZE = EnvInt(2048)
     SGLANG_FLASHINFER_AUTOTUNE_CACHE = EnvBool(True)
+    # Fresh managed store and a live graph owner for FlashInfer's profiling pool.
+    SGLANG_OPT_ERGO_MOE_TUNE_ONCE = EnvBool(False)
     SGLANG_FLASHINFER_AUTOTUNE_PROFILE_REPLAYS = EnvInt(None)
     # Also autotune one EXTEND-shaped dummy at max_prefill_tokens during
     # warmup. Opt-in: the extra forward needs transient activation headroom
@@ -3382,6 +3387,11 @@ class Envs:
     # expert copy split by output channel, with MegaMoE's arithmetic. CFG: optional JSON {"min", "max"}.
     SGLANG_OPT_ERGO_EXACT_SPLIT_EXPERTS = EnvBool(False)
     SGLANG_OPT_ERGO_EXACT_SPLIT_EXPERTS_CFG = EnvStr("")
+    # Row-sharded target verify on TP8. A zero minimum disables it; zero maximum uses the graph limit.
+    SGLANG_OPT_ERGO_XSP_MIN_TOKENS = EnvInt(0)
+    SGLANG_OPT_ERGO_XSP_MAX_TOKENS = EnvInt(0)
+    SGLANG_OPT_ERGO_XSP_WIDE = EnvBool(False)
+    SGLANG_OPT_ERGO_XSP_CFG = EnvStr("")
     # Ergo all-reduce EP (flashinfer_mxfp4 expert-sorted rows): the routed-output
     # finalize maps global expert ids to local ones itself (no eager id-map ops), reads
     # only the token's local routes, and with the shared expert's partial sums reduced
@@ -3886,6 +3896,9 @@ class Envs:
 
 envs = Envs()
 EnvField._allow_set_name = False
+
+# Import-time compatibility choices must agree with later worker initialization.
+ERGO_STRICT_RUNTIME = envs.SGLANG_ENABLE_ERGO_STRICT_RUNTIME.get()
 
 
 def _registered_fields() -> Iterator[EnvField]:

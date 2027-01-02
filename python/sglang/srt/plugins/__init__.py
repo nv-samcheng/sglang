@@ -15,7 +15,7 @@ from collections.abc import Callable
 from importlib.metadata import entry_points
 from typing import Any
 
-from sglang.srt.environ import envs
+from sglang.srt.environ import ERGO_STRICT_RUNTIME, envs
 from sglang.srt.plugins.hook_registry import (
     HookRegistry,
     HookSource,
@@ -76,6 +76,10 @@ def load_plugins_by_group(
                 dist_name,
             )
             continue
+        if ERGO_STRICT_RUNTIME and group == GENERAL_PLUGINS_GROUP:
+            raise RuntimeError(
+                f"Ergo strict runtime disallows general plugin {ep.name}"
+            )
         try:
             func = ep.load()
             plugins[ep.name] = (func, dist_name)
@@ -137,5 +141,7 @@ def load_plugins():
         finally:
             _current_plugin_source.reset(token)
 
+    if ERGO_STRICT_RUNTIME and (HookRegistry._hooks or HookRegistry._patched):
+        raise RuntimeError("Ergo strict runtime disallows registered hooks")
     # Apply all registered hooks (idempotent — already-patched targets are skipped).
     HookRegistry.apply_hooks()

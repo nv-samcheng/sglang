@@ -5,7 +5,6 @@ copy of the weights, split over all 16 EP ranks by output channel (sgl_nvidia_me
 Routing and pre-dispatch are untouched: this path reads the codes, scales, ids and weights in MegaMoE's buffer
 and writes this group's rows where MegaMoE's `broadcast_y` launch writes them. MegaMoE keeps all other passes."""
 
-import functools
 import json
 import logging
 import time
@@ -46,14 +45,19 @@ def _group():
     from sglang.srt.layers.moe import ergo_mega_moe as mm
     from sglang.srt.runtime_context import get_parallel
 
-    p = get_parallel()
+    parallel = get_parallel()
     dp = getattr(mm, "_DP", None)
-    if not (dp is not None and not dp.gather and p.attn_tp_size == 8 and p.moe_ep_size == 16
-            and p.moe_ep_rank == p.attn_dp_rank * 8 + p.attn_tp_rank):
+    if not (
+        dp is not None
+        and not dp.gather
+        and parallel.attn_tp_size == 8
+        and parallel.moe_ep_size == 16
+        and parallel.moe_ep_rank == parallel.attn_dp_rank * 8 + parallel.attn_tp_rank
+    ):
         raise ValueError(f"{_NAME} needs SGLANG_OPT_ERGO_MEGA_MOE_DP=broadcast with 2 attention-TP8 groups")
     if torch.cuda.get_device_capability() != (10, 3):
         raise ValueError(f"{_NAME} needs SM103")
-    return p.moe_ep_group
+    return parallel.moe_ep_group
 
 
 def _check_routing(ff):
@@ -244,11 +248,13 @@ def run(ff, tile, r, out, cfg, dbg=None, ctas=0, dlv=None):
     return ff.xsx.run(tile, r, out, ctas=ctas or cfg.get("ctas", 0), sums=cfg["sums"], dbg=dbg, dlv=dlv)
 
 
-_cur = {"cfg": None, "run": None}
+def run_group(ff, buf, r, job):
+    tile, cfg = job
+    return run(ff, tile, r, _rows(buf, r), cfg)
 
 
 @torch.no_grad()
-def overlapped(ff, x, fb, comm, ns):
+def overlapped(ff, x, fb, comm, split_stream):
     """`forward_mega_moe_split` around this path, with the same kernels on the same inputs. None (nothing run)
     when this forward does not take it.
 
@@ -261,7 +267,6 @@ def overlapped(ff, x, fb, comm, ns):
     from sglang.srt.layers.moe import ergo_mega_moe as mm
 
     p = mm._dp_plan(x.shape[0], fb)
-    _cur["cfg"] = None
     cfg = plan(p, fb)
     if cfg is None or cfg.get("stock"):
         return None
@@ -271,13 +276,13 @@ def overlapped(ff, x, fb, comm, ns):
     buf = mm.get_ergo_mega_moe_buffer(ff)
     out = _rows(buf, r)
     main = torch.cuda.current_stream(x.device)
-    side = ns["_shared_split_stream"](x.device)
+    side = split_stream(x.device)
     side.wait_stream(main)
     x.record_stream(side)
     with torch.cuda.stream(side):
-        _cur["route"](ff, buf, x, p, 0, r)
+        mm._dp_route(ff, buf, x, p, 0, r)
         tile = front(ff, buf, r, cfg)
-    sh = ns["_up_relu2"](ff.shared_up_proj, x, ns["_UP_RELU2_EARLY_TRIGGER"])
+    sh = ff._shared_up(x)
     sh, _ = ff.shared_down_proj(sh, skip_all_reduce=True)
     if sh.dtype != torch.bfloat16 or sh.shape != x.shape:
         raise RuntimeError(f"{_NAME}: shared partial {sh.dtype} {tuple(sh.shape)}")
@@ -290,49 +295,3 @@ def overlapped(ff, x, fb, comm, ns):
     sh.record_stream(side)
     main.wait_stream(side)
     return out
-
-
-def attach(ns):
-    """Wrap weight loading of the sglang.srt.models.ergo namespace `ns` and the DP launch of ergo_mega_moe."""
-    from sglang.srt.layers.moe import ergo_mega_moe as mm
-
-    lm, moe = ns["ErgoForCausalLM"], ns["ErgoMoEFeedForward"]
-    post, pre = lm.post_load_weights, lm.precompile_kernels_after_loading
-
-    @functools.wraps(post)
-    def post_load_weights(self, *a, **kw):
-        build_weights([m for m in self.modules() if isinstance(m, moe)])
-        return post(self, *a, **kw)
-
-    @functools.wraps(pre)
-    def precompile_kernels_after_loading(self, *a, **kw):
-        out = pre(self, *a, **kw)
-        init(list(self.model.layers))
-        return out
-
-    lm.post_load_weights = post_load_weights
-    lm.precompile_kernels_after_loading = precompile_kernels_after_loading
-
-    dp_plan, dp_route, dp_launch = mm._dp_plan, mm._dp_route, mm._dp_launch
-    cur = _cur
-    cur["route"] = dp_route
-
-    def _dp_plan(num_tokens, forward_batch):
-        p = dp_plan(num_tokens, forward_batch)
-        cur["cfg"] = plan(p, forward_batch)
-        return p
-
-    def _dp_route(module, buf, hidden_states, p, start, chunk):
-        dp_route(module, buf, hidden_states, p, start, chunk)
-        cfg, cur["cfg"], cur["run"] = cur["cfg"], None, None
-        if cfg is not None and chunk == p.launch_rows and getattr(module, "xsx", None) is not None:
-            cur["run"] = (module, front(module, buf, chunk, cfg), cfg)
-
-    def _dp_launch(module, buf, hidden_states, p, chunk, out, start):
-        job, cur["run"] = cur["run"], None
-        if job is None:
-            return dp_launch(module, buf, hidden_states, p, chunk, out, start)
-        assert job[0] is module and out is None
-        return run(module, job[1], chunk, _rows(buf, chunk), job[2])
-
-    mm._dp_plan, mm._dp_route, mm._dp_launch = _dp_plan, _dp_route, _dp_launch

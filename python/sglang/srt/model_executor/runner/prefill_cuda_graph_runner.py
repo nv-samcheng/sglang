@@ -1755,10 +1755,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         backend_can_run = self._backend_can_run_prefill_cuda_graph
         if backend_can_run is not None and not backend_can_run(forward_batch):
             return False
-        # Multi-req replay is supported by body-capture backends via the
-        # layer_model.forward monkey-patch in replay(): the captured graph runs
-        # the transformer stack, then the outer model.forward runs
-        # logits_processor eagerly on top with live request metadata.
+        # The captured body can serve multiple requests: its eager logits
+        # processor still sees the live request metadata.
         return True
 
     def _build_capture_spec_info(self, num_tokens: int):
@@ -2602,8 +2600,6 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             hs = self._restore_qwen_bcg_hc_output(hs)
             return _slice_output_rows(hs, raw_num_tokens) if full_path else hs
 
-        original_layer_forward = self.layer_model.forward
-        self.layer_model.forward = replay_layer_forward
         if full_path:
             # Run the eager tail against the raw user-facing batch so it uses
             # real request metadata instead of padded slots. Its SP verdict came
@@ -2632,20 +2628,31 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 **kwargs,
                 "input_embeds": static_forward_batch.input_embeds,
             }
-        try:
-            with self._prefill_forward_context(
-                static_forward_batch,
-                num_tokens=static_num_tokens,
-                raw_num_tokens=raw_num_tokens,
-            ):
-                return self.model_runner.model.forward(
+        model = self.model_runner.model
+        with self._prefill_forward_context(
+            static_forward_batch,
+            num_tokens=static_num_tokens,
+            raw_num_tokens=raw_num_tokens,
+        ):
+            if hasattr(type(model), "forward_with_prefill_body"):
+                return model.forward_with_prefill_body(
+                    replay_layer_forward,
                     tail_batch.input_ids,
                     tail_batch.positions,
                     tail_batch,
                     **model_kwargs,
                 )
-        finally:
-            self.layer_model.forward = original_layer_forward
+            original_layer_forward = self.layer_model.forward
+            self.layer_model.forward = replay_layer_forward
+            try:
+                return model.forward(
+                    tail_batch.input_ids,
+                    tail_batch.positions,
+                    tail_batch,
+                    **model_kwargs,
+                )
+            finally:
+                self.layer_model.forward = original_layer_forward
 
     def _execute_tc_piecewise(
         self,

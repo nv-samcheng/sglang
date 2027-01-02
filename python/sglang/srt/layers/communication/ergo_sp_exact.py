@@ -17,13 +17,11 @@ SGLANG_OPT_ERGO_SP_EXACT_QKV
 SGLANG_OPT_ERGO_SP_EXACT_UP
     The same for the shared expert's up projection. Holds 7.9 GiB per GPU.
 
-Installed on the model's instances, so any loop that calls `seq_parallel_parts`
-and `_project_qkv` gets it.
+Only layers that pass the collective startup checks use these paths.
 """
 
 from __future__ import annotations
 
-import functools
 import logging
 import sys
 
@@ -132,8 +130,8 @@ def _unsupported(model, moe):
     if not model.seq_parallel or not moe:
         return "sequence-parallel extends"
     c = model.config
-    lins = [m for l in model.layers for m in (l.attention.wqkv, l.attention.wo)]
-    lins += [m for f in moe for m in (f.shared_up_proj, f.shared_down_proj)]
+    projections = [m for l in model.layers for m in (l.attention.wqkv, l.attention.wo)]
+    projections += [m for f in moe for m in (f.shared_up_proj, f.shared_down_proj)]
     need = {
         "TP8/EP8": p.tp_size == p.attn_tp_size == p.moe_ep_size == W,
         "SM103 with 152 SMs": current_arch().is_sm(10, 3)
@@ -159,7 +157,7 @@ def _unsupported(model, moe):
             isinstance(m.quant_method, UnquantizedLinearMethod)
             and m.bias is None
             and m.weight.dtype == torch.bfloat16
-            for m in lins
+            for m in projections
         ),
         "SGLANG_ERGO_SP_ATTN_PEER_MIN_TOKENS=0": model.layers[0].attention.sp_peer
         is None,
@@ -254,12 +252,10 @@ def setup(lm):
     st.gib = (free0 - torch.cuda.mem_get_info()[0]) / 2**30
     if st.ok["qkv"]:
         for l in model.layers:
-            a = l.attention
-            a._project_qkv = functools.partial(_project_qkv, a, a._project_qkv)
+            l.attention.sp_exact = True
     if st.ok["overlap"] or st.ok["up"]:
         for f in moe:
-            f.spx_stock = f.seq_parallel_parts
-            f.seq_parallel_parts = functools.partial(_parts, f)
+            f.sp_exact = True
     if st.grp.rank_in_group == 0:
         logger.info(
             "Ergo exact SP prefill on: overlap %s, qkv exchange %s, up exchange %s, "
@@ -349,12 +345,12 @@ def _serves(sp, x):
     )
 
 
-def _parts(f, x, sp):
+def try_parts(f, x, sp):
     st = _st
     ov = ON["overlap"] and st.ok["overlap"]
     up = ON["up"] and st.ok["up"]
     if not (ov or up) or not _serves(sp, x):
-        return f.spx_stock(x, sp)
+        return None
     if ov:
         st.hits["overlap"] += 1
         main, side, rside = torch.cuda.current_stream(), st.side, st.rside
@@ -388,31 +384,18 @@ def _parts(f, x, sp):
         sh = sp.row_parallel(f.shared_down_proj, act)
         routed = f._seq_parallel_routed(x, None, sp)
     if AUDIT is not None:
-        ref = f.spx_stock(x, sp)
+        ref = f._seq_parallel_parts_stock(x, sp)
         AUDIT("shared", ref[0], sh)
         AUDIT("routed", ref[1], routed)
     return sh, routed
 
 
-def _project_qkv(a, stock, x, sp, *rest):
+def try_project_qkv(a, x, sp):
     st = _st
-    if sp is None or not ON["qkv"] or not _serves(sp, x):
-        return stock(x, sp, *rest)
+    if not ON["qkv"] or not _serves(sp, x):
+        return None
     st.hits["qkv"] += 1
     q = st.xq.push(_linear(x, a.spx_qkv), sp.num_tokens)
     if AUDIT is not None:
-        AUDIT("qkv", stock(x, sp, *rest), q)
+        AUDIT("qkv", a.wqkv(sp.gather(x)[: sp.num_tokens])[0], q)
     return q
-
-
-def install(E):
-    if not ENABLED:
-        return
-    pre0 = E.ErgoForCausalLM.precompile_kernels_after_loading
-
-    @functools.wraps(pre0)
-    def pre(self):
-        pre0(self)
-        setup(self)
-
-    E.ErgoForCausalLM.precompile_kernels_after_loading = pre

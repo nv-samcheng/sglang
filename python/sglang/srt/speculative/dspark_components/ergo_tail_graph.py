@@ -29,13 +29,18 @@ import functools
 import json
 import logging
 import sys
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, Iterator
 
 import torch
 import torch.nn.functional as F
 
 from sglang.srt.environ import envs
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.aux_hidden_states import AuxHiddenStates
+    from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 
 logger = logging.getLogger(__name__)
 
@@ -321,7 +326,7 @@ class _Batch:
 
 
 class TailGraph:
-    def __init__(self, worker, sizes, device, softmax):
+    def __init__(self, worker: DSparkWorkerV2, sizes, device, softmax):
         from sglang.kernels.ops.sampling.top_p_renorm_cluster import (
             top_p_renorm_probs_cluster,
         )
@@ -353,37 +358,14 @@ class TailGraph:
         self.on_publish = None
         self.proj = None
         self.proj_failed = False
+        self.capture_head = CFG.proj == "head" or CROSS is not None
         self.head_sizes = set()
         self.head_armed = 0
         self.head_done = False
         self.num_graphs = 0
         self.stats = dict(served=0, fallback=0, checked=0, mismatch=0)
 
-        self._run = ex.run_non_compact
-        self._begin = ex.begin_commit_projection
-        self._accept = ex.accept_and_finalize
-        self._commit = ex.commit_hidden
-        self._decode = worker._forward_decode
-        self._block = worker._block_accept_lens
-        self._init_backends = worker.init_attention_backends
-
     # ------------------------------------------------------------------ setup
-    def install(self):
-        ex, w = self.ex, self.worker
-        ex.run_non_compact = self.run_non_compact
-        ex.begin_commit_projection = self.begin_commit_projection
-        ex.accept_and_finalize = self.accept_and_finalize
-        ex.commit_hidden = self.commit_hidden
-        w._forward_decode = self.forward_decode
-        w._block_accept_lens = self.block_accept_lens
-        if CFG.proj == "head" or CROSS is not None:
-            w.init_attention_backends = self._init_attention_backends
-
-    def _init_attention_backends(self):
-        self._init_backends()
-        if self._build_projection():
-            self._install_head()
-
     def _build_projection(self):
         from sglang.srt.configs.model_execution import draft_model_scope
 
@@ -413,12 +395,12 @@ class TailGraph:
         self.proj = proj
         return True
 
-    def _install_head(self):
+    def prepare_head(self) -> None:
         """Record the projection in target verify graphs, beside the LM head."""
+        if not self.capture_head or not self._build_projection():
+            return
         mr = self.worker.model_runner
-        processor = mr.model.logits_processor
-        inner = processor.forward
-        side = torch.cuda.Stream(device=self.device)
+        self.head_stream = torch.cuda.Stream(device=self.device)
         limit = int(CFG.head_max_bs)
 
         def head_hook(runner, forward_batch):
@@ -439,59 +421,34 @@ class TailGraph:
                     CROSS.head_captured()
             self.head_armed, self.head_done = 0, False
 
-        def forward(
-            input_ids,
-            hidden_states,
-            lm_head,
-            logits_metadata,
-            aux_hidden_states=None,
-            *args,
-            **kwargs,
-        ):
-            aux = aux_hidden_states
-            if not self.head_armed or aux is None:
-                return inner(
-                    input_ids,
-                    hidden_states,
-                    lm_head,
-                    logits_metadata,
-                    aux,
-                    *args,
-                    **kwargs,
-                )
-            main = torch.cuda.current_stream()
-            side.wait_stream(main)
-            if isinstance(aux, torch.Tensor):
-                packed = aux
-                # SGLANG_OPT_ERGO_SIDE_GLUE fills this tensor on its own stream.
-                ergo = sys.modules.get("sglang.srt.models.ergo")
-                producer = getattr(ergo, "_AUX_STREAMS", {}).get(aux.device)
-                if producer is not None:
-                    side.wait_stream(producer)
-            else:
-                n, h = aux[0].shape
-                packed = aux[0].new_empty((n, h * len(aux)))
-            with torch.cuda.stream(side), self.proj.scope():
-                if packed is not aux:
-                    self.k.pack_aux(list(aux), packed)
-                self.proj.full(packed)
-            self.head_armed, self.head_done = 0, True
-            try:
-                return inner(
-                    input_ids,
-                    hidden_states,
-                    lm_head,
-                    logits_metadata,
-                    packed,
-                    *args,
-                    **kwargs,
-                )
-            finally:
-                main.wait_stream(side)
-
         mr.capture_head_hooks.append(head_hook)
         mr.capture_tail_hooks.append(tail_hook)
-        processor.forward = forward
+        mr.model.logits_processor.verify_aux_projection = self
+
+    @contextmanager
+    def project_head(self, aux: AuxHiddenStates) -> Iterator[torch.Tensor]:
+        main = torch.cuda.current_stream()
+        side = self.head_stream
+        side.wait_stream(main)
+        if isinstance(aux, torch.Tensor):
+            packed = aux
+            # SGLANG_OPT_ERGO_SIDE_GLUE fills this tensor on its own stream.
+            ergo = sys.modules.get("sglang.srt.models.ergo")
+            producer = getattr(ergo, "_AUX_STREAMS", {}).get(aux.device)
+            if producer is not None:
+                side.wait_stream(producer)
+        else:
+            n, h = aux[0].shape
+            packed = aux[0].new_empty((n, h * len(aux)))
+        with torch.cuda.stream(side), self.proj.scope():
+            if packed is not aux:
+                self.k.pack_aux(list(aux), packed)
+            self.proj.full(packed)
+        self.head_armed, self.head_done = 0, True
+        try:
+            yield packed
+        finally:
+            main.wait_stream(side)
 
     def _setup(self):
         from sglang.srt.kernel_plugins.nvidia.dspark_binding import DsparkDraftStrategy
@@ -768,7 +725,7 @@ class TailGraph:
         return g
 
     # ---------------------------------------------------------------- per step
-    def forward_decode(self, batch, on_publish, *args, **kwargs):
+    def begin_decode(self, on_publish) -> None:
         if self.ready is None:
             self.ready = self._setup()
         if self.ready and not self.relay_seen and on_publish is not None:
@@ -777,7 +734,6 @@ class TailGraph:
         self.step = self.done = None
         if self.relay is not None:
             self.relay.published_seq_lens = self.relay.published_bonus = None
-        return self._decode(batch, on_publish, *args, **kwargs)
 
     def _eligible(self, batch, bs, cfg):
         if not cfg.on or bs not in self.sizes or bs > cfg.max_bs:
@@ -842,7 +798,7 @@ class TailGraph:
                     b.pre_graph.replay()
                     self.pre_done.record(self.pre_stream)
                 self.pre_pending = True
-        result = self._run(
+        result = self.ex.run_non_compact(
             batch=batch,
             draft_input=draft_input,
             verify_ids_2d=verify_ids_2d,
@@ -972,7 +928,7 @@ class TailGraph:
     def begin_commit_projection(self, **kwargs):
         st = self.step
         if st is None:
-            return self._begin(**kwargs)
+            return self.ex.begin_commit_projection(**kwargs)
         ex = self.ex
         ex._pending_commit_kv = ex._pending_commit_hidden = None
         if hasattr(ex, "_pending_bundle_kv"):
@@ -1000,12 +956,12 @@ class TailGraph:
         self._join_proj()
         self.step = None
         self.stats["fallback"] += 1
-        return self._accept(**kwargs)
+        return self.ex.accept_and_finalize(**kwargs)
 
     def accept_and_finalize(self, **kwargs):
         st = self.step
         if st is None:
-            return self._accept(**kwargs)
+            return self.ex.accept_and_finalize(**kwargs)
         b = st.b
         info = kwargs["sampling_info"]
         block = kwargs["draft_block"]
@@ -1062,19 +1018,21 @@ class TailGraph:
         if self.done is not None:
             self.step = None
             return None
-        return self._commit(**kwargs)
+        return self.ex.commit_hidden(**kwargs)
 
     def block_accept_lens(self, *, accept, folded_accept, bs):
         done = self.done
         if done is not None and done[0] is accept:
             self.done = None
             return done[1]
-        return self._block(accept=accept, folded_accept=folded_accept, bs=bs)
+        return self.worker._block_accept_lens(
+            accept=accept, folded_accept=folded_accept, bs=bs
+        )
 
     # -------------------------------------------------------------- diagnostics
     def _reference(self, st, kwargs):
         rng = torch.cuda.get_rng_state(self.device)
-        ref = self._accept(**kwargs)
+        ref = self.ex.accept_and_finalize(**kwargs)
         ref = SimpleNamespace(
             **{
                 n: getattr(ref, n).clone()
@@ -1163,7 +1121,7 @@ class TailGraph:
         )
 
 
-def bind_tail_graph(worker):
+def bind_tail_graph(worker: DSparkWorkerV2) -> TailGraph | None:
     """Collective over the TP group, before graph capture."""
     global INSTANCE
     from sglang.srt.layers.logits_processor import LogitsProcessor
@@ -1243,6 +1201,5 @@ def bind_tail_graph(worker):
     if not _agree(not failed):
         logger.warning("Ergo tail graph off: unsupported %s", failed)
         return None
-    tail = INSTANCE = TailGraph(worker, sizes, device, softmax)
-    tail.install()
-    return tail
+    INSTANCE = TailGraph(worker, sizes, device, softmax)
+    return INSTANCE

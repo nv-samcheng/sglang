@@ -28,6 +28,7 @@ from sglang.srt.configs.model_execution import target_model_quantization
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_eager_max_batch_size
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner import ergo_tune_once
 from sglang.srt.runtime_context import (
     get_exec,
     get_lora,
@@ -357,14 +358,13 @@ def _process_managed_cache_root(model_runner: ModelRunner) -> Optional[Path]:
             if uses_flashinfer_managed_autotune_cache()
             else False
         )
-        if resources.flashinfer_autotune_root:
-            from sglang.srt.model_executor.runner import ergo_tune_once
-
-            if ergo_tune_once.ENABLED:
-                ergo_tune_once.install()
-                resources.flashinfer_autotune_root = ergo_tune_once.fresh_root(
-                    resources.flashinfer_autotune_root
-                )
+        if (
+            resources.flashinfer_autotune_root
+            and envs.SGLANG_OPT_ERGO_MOE_TUNE_ONCE.get()
+        ):
+            resources.flashinfer_autotune_root = ergo_tune_once.fresh_root(
+                resources.flashinfer_autotune_root
+            )
     return resources.flashinfer_autotune_root or None
 
 
@@ -564,10 +564,6 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
             yield
     torch.cuda.current_stream().wait_stream(mr.forward_stream)
     logger.info("FlashInfer autotune completed.")
-    if root is not None:
-        from sglang.srt.model_executor.runner import ergo_tune_once
-
-        ergo_tune_once.report()
 
 
 def _megamoe_autotune(model_runner: ModelRunner, *, managed: bool):
@@ -618,6 +614,9 @@ def _managed_cache_autotune(root: Path):
     """
     sync_group = _autotune_tactic_sync_group(get_parallel().tp_group)
     logger.info("Running FlashInfer autotune with managed cache: %s", root)
+    tune_once = envs.SGLANG_OPT_ERGO_MOE_TUNE_ONCE.get()
+    if tune_once:
+        ergo_tune_once.keep_profile_pool()
     with (
         _autotune_process_group(sync_group),
         _managed_autotune_v2(
@@ -627,6 +626,8 @@ def _managed_cache_autotune(root: Path):
         ),
     ):
         yield
+        if tune_once:
+            ergo_tune_once.report()
 
 
 @contextlib.contextmanager

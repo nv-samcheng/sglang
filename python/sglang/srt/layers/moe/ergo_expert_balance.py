@@ -39,6 +39,8 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
+from sglang.srt.environ import ERGO_STRICT_RUNTIME
+
 logger = logging.getLogger(__name__)
 
 # Only MegaMoE's own weights and gain copy move. Other expert paths that keep
@@ -937,9 +939,15 @@ def _fused_gate():
     try:
         from sgl_nvidia_mega.ergo import gate_dispatch as gate
     except ImportError:
+        if ERGO_STRICT_RUNTIME:
+            raise
         return None
     if "phys_ids" in inspect.signature(gate.gate_dispatch).parameters:
         return gate.gate_dispatch
+    if ERGO_STRICT_RUNTIME:
+        raise RuntimeError(
+            "Ergo expert placement requires Mega gate_dispatch(phys_ids)"
+        )
     try:
         source = remap_gate_source(
             pathlib.Path(gate.__file__).with_suffix(".cuh").read_text()

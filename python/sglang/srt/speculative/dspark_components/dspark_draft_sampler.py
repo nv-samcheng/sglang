@@ -16,6 +16,7 @@ from sglang.srt.kernel_plugins.nvidia.dspark_binding import (
     bind_dspark_draft_strategy,
 )
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.models import ergo_draft
 from sglang.srt.speculative.dspark_components.dspark_block_accept_estimator import (
     block_accept_estimate_enabled,
 )
@@ -204,9 +205,12 @@ class DsparkDraftSampler:
         self._force_greedy.set(sampling_info.facts.all_greedy)
 
     def _resolve_params(self, req_pool_indices, bs: int) -> None:
+        slots = req_pool_indices[:bs]
+        if ergo_draft.ENABLED and ergo_draft.try_resolve_params(self, slots):
+            return
         resolve_draft_params_by_slot(
             self.sampling_params_table,
-            req_pool_indices[:bs],
+            slots,
             force_greedy=self._force_greedy.flag,
             out=self.params,
         )
@@ -297,24 +301,31 @@ class DsparkDraftSampler:
             # step of the default walk.
             draft_tokens = self._tp_sync.sync(SpecTpSyncSite.DSPARK_DRAFT, draft_tokens)
             return draft_tokens, confidence_features
+        temperatures = self.params.step_temperatures[:bs]
+        logits = None if self.greedy_draft else self._step_logits(base_logits)[:bs]
+        publish_source = (
+            self.publisher.source(base_logits, self.step_logits)
+            if self.publisher is not None
+            else None
+        )
+        if ergo_draft.ENABLED:
+            draft_tokens = ergo_draft.try_walk(
+                self, base_logits, anchor, temperatures, logits, publish_source
+            )
+            if draft_tokens is not None:
+                return draft_tokens, confidence_features
         draft_tokens, _ = draft_markov_block(
             markov_head=self.markov_head,
             base_logits=base_logits,
             anchor_tokens=anchor,
             draft_hidden=sample_hidden,
-            step_temperatures=self.params.step_temperatures[:bs],
+            step_temperatures=temperatures,
             noise=self._noise,
             tp_sync=self._tp_sync,
-            logits_out=None
-            if self.greedy_draft
-            else self._step_logits(base_logits)[:bs],
+            logits_out=logits,
             greedy_draft=self.greedy_draft,
             sharded_accept=self.sharded_accept,
-            publish_source=(
-                self.publisher.source(base_logits, self.step_logits)
-                if self.publisher is not None
-                else None
-            ),
+            publish_source=publish_source,
         )
         self.out[: draft_tokens.numel()].copy_(draft_tokens.reshape(-1))
         return draft_tokens, confidence_features

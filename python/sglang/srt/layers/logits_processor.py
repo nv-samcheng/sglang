@@ -100,6 +100,7 @@ from sglang.srt.utils.device import (
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.trie_output_head import BeamTrieOutputHead
+    from sglang.srt.speculative.dspark_components.ergo_tail_graph import TailGraph
 
 logger = logging.getLogger(__name__)
 
@@ -608,6 +609,7 @@ class LogitsProcessor(nn.Module):
     input_logprob_processor_cls = InputLogprobProcessor
     # deferred_argmax via row_gather (Muse Spark, Hopper)
     use_row_gather = False
+    verify_aux_projection: Optional["TailGraph"] = None
 
     def __init__(
         self,
@@ -883,6 +885,39 @@ class LogitsProcessor(nn.Module):
         logits_metadata: Union[LogitsMetadata, ForwardBatch],
         aux_hidden_states: Optional[AuxHiddenStates] = None,
         hidden_states_before_norm: Optional[torch.Tensor] = None,
+    ) -> LogitsProcessorOutput:
+        projection = self.verify_aux_projection
+        if (
+            projection is not None
+            and projection.head_armed
+            and aux_hidden_states is not None
+        ):
+            with projection.project_head(aux_hidden_states) as packed:
+                return self._process_logits(
+                    input_ids,
+                    hidden_states,
+                    lm_head,
+                    logits_metadata,
+                    packed,
+                    hidden_states_before_norm,
+                )
+        return self._process_logits(
+            input_ids,
+            hidden_states,
+            lm_head,
+            logits_metadata,
+            aux_hidden_states,
+            hidden_states_before_norm,
+        )
+
+    def _process_logits(
+        self,
+        input_ids,
+        hidden_states,
+        lm_head: VocabParallelEmbedding,
+        logits_metadata: Union[LogitsMetadata, ForwardBatch],
+        aux_hidden_states: Optional[AuxHiddenStates],
+        hidden_states_before_norm: Optional[torch.Tensor],
     ) -> LogitsProcessorOutput:
         # Extract MIS / setwise indices before ForwardBatch → LogitsMetadata conversion
         multi_item_delimiter_indices = None

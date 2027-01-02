@@ -34,7 +34,8 @@ class TestErgoMegaMoeRowsChunks(CustomTestCase):
         buf = SimpleNamespace(num_max_tokens_per_rank=capacity, routed=None)
         routes = []
 
-        def fake_route(module_, buf_, part):
+        def fake_route(module_, buf_, part, *, num_token_non_padded=None):
+            self.assertIsNone(num_token_non_padded)
             # The buffer rows past len(part) get no routes: a zero output row.
             routes.append(part.shape[0])
             buf_.routed = torch.zeros(capacity, part.shape[1])
@@ -96,7 +97,7 @@ class TestErgoFusedGate(CustomTestCase):
         rows = Mock(shape=(live, 8192), is_cuda=True, dtype=torch.bfloat16)
         logits = Mock(shape=(live, 256), dtype=torch.float32)
         bias = Mock(shape=(256,), dtype=torch.float32)
-        module = Mock()
+        module = Mock(replica_plan=None, replica_votes=None)
         module.compute_router_logits.return_value = logits
         router = module.topk_router
         router.enable_waterfill = False

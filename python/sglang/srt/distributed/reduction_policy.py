@@ -50,9 +50,12 @@ import os
 import threading
 import time
 from collections import Counter
+from types import SimpleNamespace
 from typing import Callable, Dict, Optional, Tuple
 
 import torch
+
+from sglang.srt.environ import ERGO_STRICT_RUNTIME
 
 logger = logging.getLogger(__name__)
 
@@ -443,14 +446,7 @@ def _wrap_reduce(orig):
     return reduce
 
 
-def install_torch_distributed_guard() -> None:
-    """Route torch.distributed's NCCL sum-reductions through the policy (callers
-    that look the functions up on the module at call time; every SGLang call site
-    does: `dist.all_reduce`, `torch.distributed.reduce_scatter_tensor`)."""
-    if _INSTALLED[0]:
-        return
-    _INSTALLED[0] = True
-    dist = torch.distributed
+def _guarded_sums(dist, *, required=False):
     for name, wrap in (
         ("all_reduce", _wrap_all_reduce),
         ("reduce_scatter_tensor", _wrap_reduce_scatter_tensor),
@@ -459,8 +455,31 @@ def install_torch_distributed_guard() -> None:
     ):
         orig = getattr(dist, name, None)
         if orig is None or getattr(orig, "_sglang_reduction_policy", False):
+            if required:
+                raise ReductionPolicyError(f"Missing or already wrapped torch.{name}")
             continue
-        setattr(dist, name, wrap(orig))
+        yield name, wrap(orig)
+
+
+# The Ergo runtime calls the policy directly, without changing PyTorch's
+# functions. Other models can still have third-party callers of those functions.
+torch_sums = (
+    SimpleNamespace(**dict(_guarded_sums(torch.distributed, required=True)))
+    if ERGO_STRICT_RUNTIME
+    else torch.distributed
+)
+
+
+def install_torch_distributed_guard() -> None:
+    if ERGO_STRICT_RUNTIME:
+        if not strict_enabled():
+            raise ReductionPolicyError("Ergo strict runtime requires FP32 reductions")
+        return
+    if _INSTALLED[0]:
+        return
+    _INSTALLED[0] = True
+    for name, guarded in _guarded_sums(torch.distributed):
+        setattr(torch.distributed, name, guarded)
 
 
 def describe() -> str:

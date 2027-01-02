@@ -36,7 +36,6 @@ class PeerEmbedding:
         self.handle, self.peers = peer_table(self.table)
         torch.cuda.synchronize()
         torch.distributed.barrier(group=group.cpu_group)
-        self.stock = embed.forward
         self.enabled = True
         self.hot_id = -1
         self.hot = torch.zeros((self.hidden,), dtype=torch.float32, device=w.device)
@@ -56,7 +55,7 @@ class PeerEmbedding:
         )
         return out.view(*ids.shape, self.hidden)
 
-    def __call__(self, ids):
+    def try_lookup(self, ids):
         if (
             self.enabled
             and 0 < ids.numel() <= self.max_tokens
@@ -65,7 +64,7 @@ class PeerEmbedding:
             and ids.dtype in (torch.int32, torch.int64)
         ):
             return self.lookup(ids)
-        return self.stock(ids)
+        return None
 
 
 def _supported(embed, group) -> bool:
@@ -116,7 +115,7 @@ def install_peer_embedding(embed, max_tokens: int, hot_id: int = -1):
         ids = ids.to(peer.table.device)
         bad = 0
         for probe in (ids, ids[:32]):
-            ref = peer.stock(probe)
+            ref = embed.forward(probe)
             got = peer.lookup(probe)
             if ref.shape != got.shape or ref.dtype != got.dtype:
                 bad += 1
@@ -129,6 +128,6 @@ def install_peer_embedding(embed, max_tokens: int, hot_id: int = -1):
             )
             return None
         embed.weight.data = peer.table
-    embed.forward = peer
+    embed.peer_embedding = peer
     logger.info("Ergo peer embedding on for lookups of <= %d tokens", max_tokens)
     return peer

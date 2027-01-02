@@ -251,6 +251,7 @@ class VocabParallelEmbedding(torch.nn.Module):
         super().__init__()
         self.quant_config = quant_config
         self.output_dtype = output_dtype
+        self.peer_embedding = None
 
         self.enable_tp = enable_tp
         self.use_attn_tp_group = use_attn_tp_group
@@ -528,6 +529,10 @@ class VocabParallelEmbedding(torch.nn.Module):
         return output_parallel
 
     def forward(self, input_):
+        if self.peer_embedding is not None:
+            out = self.peer_embedding.try_lookup(input_)
+            if out is not None:
+                return out
         # Surface a bad token id (>= vocab_size, or a negative / unmasked sentinel) as a
         # located async assert instead of a silent OOB embedding gather (tp=1 does not mask).
         maybe_detect_oob(

@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.moe import ergo_exact_split_experts as _xsx
 from sglang.srt.layers.moe.mega_moe import (
     _configure_mega_moe_deep_gemm_num_sms,
     _destroy_mega_moe_localizer,
@@ -616,6 +617,23 @@ def _dp_route(module, buf, hidden_states, plan: _DpPlan, start: int, chunk: int)
     _route_into_buffer(module, buf, rows, launch_rows=chunk, num_token_non_padded=bound)
 
 
+def _dp_start(module, buf, hidden_states, plan: _DpPlan, forward_batch):
+    """One launch: carry the optional split tile from this route to its own join."""
+    rows = plan.launch_rows
+    _dp_route(module, buf, hidden_states, plan, 0, rows)
+    if _xsx.ENABLED and getattr(module, "xsx", None) is not None:
+        cfg = _xsx.plan(plan, forward_batch)
+        if cfg is not None:
+            return _xsx.front(module, buf, rows, cfg), cfg
+    return None
+
+
+def _dp_finish(module, buf, hidden_states, plan: _DpPlan, split_job):
+    if split_job is not None:
+        return _xsx.run_group(module, buf, plan.launch_rows, split_job)
+    return _dp_launch(module, buf, hidden_states, plan, plan.launch_rows, None, 0)
+
+
 def _dp_launch(module, buf, hidden_states, plan: _DpPlan, chunk: int, out, start):
     """Launch one chunk and place this DP group's rows of it."""
     topo = _DP
@@ -658,8 +676,8 @@ def _forward_dp(module, hidden_states, forward_batch) -> torch.Tensor:
     buf = get_ergo_mega_moe_buffer(module)
     capacity = buf.num_max_tokens_per_rank
     if plan.launch_rows <= capacity:
-        _dp_route(module, buf, hidden_states, plan, 0, plan.launch_rows)
-        return _dp_launch(module, buf, hidden_states, plan, plan.launch_rows, None, 0)
+        split_job = _dp_start(module, buf, hidden_states, plan, forward_batch)
+        return _dp_finish(module, buf, hidden_states, plan, split_job)
     out = hidden_states.new_empty((_DP.attn_tp, plan.launch_rows, hidden))
     for start in range(0, plan.launch_rows, capacity):
         chunk = min(capacity, plan.launch_rows - start)
@@ -742,7 +760,7 @@ class ErgoMegaMoeSideRoute:
         side.wait_stream(main)
         with torch.cuda.stream(side):
             if plan is not None:
-                _dp_route(module, buf, hidden_states, plan, 0, rows_per_rank)
+                split_job = _dp_start(module, buf, hidden_states, plan, forward_batch)
             else:
                 rows = hidden_states[first : min(first + rows_per_rank, num_tokens)]
                 _route_into_buffer(
@@ -756,7 +774,7 @@ class ErgoMegaMoeSideRoute:
         hidden_states.record_stream(side)
         route = cls(main, side, buf, num_tokens, num_ranks, rows_per_rank)
         if plan is not None:
-            route._dp = (hidden_states, plan)
+            route._dp = (hidden_states, plan, split_job)
         return route
 
     @torch.no_grad()
@@ -768,11 +786,9 @@ class ErgoMegaMoeSideRoute:
         self._launched = True
         self._main.wait_stream(self._side)
         if self._dp is not None:
-            hidden_states, plan = self._dp
+            hidden_states, plan, split_job = self._dp
             self._dp = None
-            return _dp_launch(
-                module, self._buf, hidden_states, plan, plan.launch_rows, None, 0
-            )
+            return _dp_finish(module, self._buf, hidden_states, plan, split_job)
         y = self._buf.gathered_y[: self._num_ranks * self._rows_per_rank]
         _launch(module, self._buf, y)
         return y[: self._num_tokens]
@@ -1053,6 +1069,7 @@ def route_ergo_replicas_local(
     logits_fn=None,
     real_rows: int | None = None,
     live_rows=None,
+    local_only: bool = False,
 ) -> bool:
     """SGLANG_OPT_ERGO_EP8_REPLICAS_EXCHANGE: route this rank's ``rows`` of a launch
     of ``launch_rows`` rows per rank, exchange their routes with the other ranks and
@@ -1062,12 +1079,14 @@ def route_ergo_replicas_local(
 
     ``logits_fn`` computes the router logits of ``rows``. Only the first
     ``real_rows`` rows are tokens. ``live_rows``: device int32 bound on this rank's
-    live rows, used where the forward context's count is not global."""
+    live rows, used where the forward context's count is not global.
+    ``local_only`` callers have no all-row gate below the exchange threshold."""
     from sglang.srt.layers.moe.topk import _sigmoid_gate_masks_padded_rows
 
+    exchange_min = 1 if local_only else _EXCHANGE_MIN_ROWS
     if not (
         _EXCHANGE
-        and 0 < _EXCHANGE_MIN_ROWS <= launch_rows
+        and 0 < exchange_min <= launch_rows
         and max(1, _REPLICA_MIN_ROWS) <= launch_rows <= _REPLICA_MAX_ROWS
         and launch_rows <= min(_EXCHANGE_MAX_ROWS, buf.num_max_tokens_per_rank)
         and module.replica_plan is not None
@@ -1272,6 +1291,7 @@ def _route_into_buffer(
     launch_rows: int | None = None,
     global_view: tuple[torch.Tensor, int, int] | None = None,
     num_token_non_padded: torch.Tensor | None = None,
+    router_logits: torch.Tensor | None = None,
 ) -> None:
     """Route local rows, masking padding up to the launch row count.
 
@@ -1280,6 +1300,8 @@ def _route_into_buffer(
     single launch, for the per-step replica choice.
     ``num_token_non_padded``: a device bound on the routed ``rows``, overriding
     the forward context's (the pass's global count).
+    ``router_logits`` reuses a prior gate attempt without bypassing the explicit
+    large-row GEMM policy.
     """
     from sglang.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
 
@@ -1312,6 +1334,8 @@ def _route_into_buffer(
         from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
 
         logits = linear_bf16_fp32(rows, module.gate_kernel)
+    elif router_logits is not None:
+        logits = router_logits
     else:
         logits = module.compute_router_logits(rows)
     if (

@@ -61,13 +61,13 @@ def _linear_ok(lin, shape):
 
 
 class Proj:
-    def __init__(self, model, hit):
+    def __init__(self, model):
         from sgl_nvidia_mega.ergo.dchain import fc1, gemm, qkv
 
         from sglang.srt.layers.activation import SiluAndMul
         from sglang.srt.models.dflash import DFlashAttention, DFlashMLP
 
-        self.qkv_mod, self.gemm_mod, self.fc1_mod, self.hit = qkv, gemm, fc1, hit
+        self.qkv_mod, self.gemm_mod, self.fc1_mod = qkv, gemm, fc1
         self.ok = True
         for layer in model.layers:
             a, m = layer.self_attn, layer.mlp
@@ -168,12 +168,10 @@ class Proj:
                                 8, 1, 128, a.q_norm.variance_epsilon, kv_out=None, q_out=q)  # fmt: skip
             out = a.attn(q, qkv[:, 1024:1152], qkv[:, 1152:], fb)
         else:
-            self.hit("d_qkv")
             out = a.attn(q, None, None, fb, save_kv_cache=False)
         y = self._gemm(out, a.o_proj.weight, cfg["o_early"], cfg["o_split"]) if use_o else None
         if y is None:
             return a.o_proj(out, skip_all_reduce=True)[0]
-        self.hit("d_o")
         return y
 
     def _fused_qkv(self, a, pos, x, fb, split=0):
@@ -214,10 +212,7 @@ class Proj:
         h = self._gemm(x, m.gate_up_proj.weight, cfg["up_early"], cfg["up_split"], True) if use_up else None
         if h is None:
             h = m.act_fn(m.gate_up_proj(x)[0])
-        else:
-            self.hit("d_up")
         y = self._gemm(h, m.down_proj.weight, cfg["down_early"], cfg["down_split"]) if use_dn else None
         if y is None:
             return m.down_proj(h, skip_all_reduce=True)[0]
-        self.hit("d_down")
         return y

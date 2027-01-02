@@ -29,13 +29,13 @@ import time
 from array import array
 from multiprocessing import shared_memory
 from typing import Dict, List, Optional, Sequence
-from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
 
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_device
+from sglang.srt.utils.shm import attach_shared_memory
 
 logger = logging.getLogger(__name__)
 
@@ -77,11 +77,7 @@ class ShmTagExchange:
         else:
             recv = [None]
             dist.broadcast_object_list(recv, src=ranks[0], group=group)
-            # The creator owns unlinking; do not let this process's tracker unlink it.
-            with patch(
-                "multiprocessing.resource_tracker.register", lambda *a, **k: None
-            ):
-                self.shm = shared_memory.SharedMemory(name=recv[0])
+            self.shm = attach_shared_memory(recv[0])
         self.table = (ctypes.c_int64 * (2 * self.rows * width)).from_buffer(
             self.shm.buf
         )
