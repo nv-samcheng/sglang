@@ -48,7 +48,9 @@ def _mod():
     return load_jit(
         "ergo_xsp_wide",
         cuda_files=["distributed/fused_all_reduce/push/ergo_xsp_wide.cuh"],
-        cuda_wrappers=[(n, ns + n) for n in ("bind", "stage", "reduce", "prenorm", "boundary")],
+        cuda_wrappers=[
+            (n, ns + n) for n in ("bind", "stage", "reduce", "prenorm", "boundary")
+        ],
     )
 
 
@@ -81,21 +83,33 @@ def setup(st):
     w.buf = SymmetricBuffer(st.grp.cpu_group, st.grp.device, size + nsem * 128)
     mc = w.buf.multicast_ptr
     if not mc:
-        raise RuntimeError(f"{_ENV} needs a multicast mapping on the attention TP group")
+        raise RuntimeError(
+            f"{_ENV} needs a multicast mapping on the attention TP group"
+        )
     s = w.buf.slabs
-    w.comm = Communicator(pull=PullPlane(st.rank, W, workspaces=[x[:size] for x in s],
-                                         semaphores=[x[size:].view(nsem, 128) for x in s],
-                                         mc_workspace=mc, mc_semaphore=mc + size, default_blocks=nsem))
+    w.comm = Communicator(
+        pull=PullPlane(
+            st.rank,
+            W,
+            workspaces=[x[:size] for x in s],
+            semaphores=[x[size:].view(nsem, 128) for x in s],
+            mc_workspace=mc,
+            mc_semaphore=mc + size,
+            default_blocks=nsem,
+        )
+    )
     w.mod.bind(w.comm)
     w.stage = s[st.rank][:size].view(torch.bfloat16).view(-1, H)
     w.dw = {}  # n -> GEMMs that keep their bits when writing into the staging buffer
     w.can = WO | DOWN
-    for l in st.model.layers[st.first:]:
+    for l in st.model.layers[st.first :]:
         if not _plain(l.attention.wo):
             w.can &= ~WO
         if not _plain(l.feed_forward.shared_down_proj):
             w.can &= ~DOWN
-    w.can = (0 if st.total(not w.can & WO) else WO) | (0 if st.total(not w.can & DOWN) else DOWN)
+    w.can = (0 if st.total(not w.can & WO) else WO) | (
+        0 if st.total(not w.can & DOWN) else DOWN
+    )
     logger.info("Ergo exact SP verify wide on: tokens %d-%d", LO, st.max_tokens)
     return w
 
@@ -109,24 +123,42 @@ def _stock_mc(st, n):
     )
 
     grp, ca = st.grp, getattr(st.grp, "ca_comm", None)
-    if not isinstance(ca, CustomAllReduceV2) or ca.disabled or ca.forced_algo is not None:
+    if (
+        not isinstance(ca, CustomAllReduceV2)
+        or ca.disabled
+        or ca.forced_algo is not None
+    ):
         return False
     if ca.world_size != W or ca.rank != st.rank or n * ROW > ca._max_pull_size:
         return False
     probe = torch.zeros((n, H), dtype=torch.bfloat16, device=st.dev)
-    if grp._can_use_flashinfer_allreduce(probe) or grp._resolve_outplace_all_reduce_method(probe) != "ca":
+    if (
+        grp._can_use_flashinfer_allreduce(probe)
+        or grp._resolve_outplace_all_reduce_method(probe) != "ca"
+    ):
         return False
     for g in (False, True):
         ch = choose_algo(ca.config, n * ROW, can_use_graph=g)
-        if ch is None or ch.algo != AllReduceAlgo.TWO_SHOT_PULL or not ch.use_multicast or ch.use_graph \
-                or ch.use_hier or ch.use_ring:
+        if (
+            ch is None
+            or ch.algo != AllReduceAlgo.TWO_SHOT_PULL
+            or not ch.use_multicast
+            or ch.use_graph
+            or ch.use_hier
+            or ch.use_ring
+        ):
             return False
     return True
 
 
 def stock_mode(st, model, fb, n):
-    if st.wide is None or n > HI or model._ar_norm_comm(fb, n) is not None \
-            or model._shared_split_comm(fb, n) is not None or not _stock_mc(st, n):
+    if (
+        st.wide is None
+        or n > HI
+        or model._ar_norm_comm(fb, n) is not None
+        or model._shared_split_comm(fb, n) is not None
+        or not _stock_mc(st, n)
+    ):
         return None
     return (MC, MC)
 
@@ -138,17 +170,54 @@ def _stage(st, part, ctas):
     st.wide.mod.stage(part, ctas)
 
 
-def _launch(st, source, src, routed, sw, res, bn, blend, nn_, nxt, off, bar, flags, aux, raw):
+def _launch(
+    st, source, src, routed, sw, res, bn, blend, nn_, nxt, off, bar, flags, aux, raw
+):
     out = torch.empty_like(res)
-    st.wide.mod.boundary(st.comm, source, 2, src, routed, sw, res, bn.weight, blend.branch_coefficient,
-                         blend.residual_coefficient, nn_.weight, out, nxt, raw, float(bn.eps), st.arrive, off, bar,
-                         flags, *aux)
+    st.wide.mod.boundary(
+        st.comm,
+        source,
+        2,
+        src,
+        routed,
+        sw,
+        res,
+        bn.weight,
+        blend.branch_coefficient,
+        blend.residual_coefficient,
+        nn_.weight,
+        out,
+        nxt,
+        raw,
+        float(bn.eps),
+        st.arrive,
+        off,
+        bar,
+        flags,
+        *aux,
+    )
     return out
 
 
 def boundary(st, src, routed, sw, res, bn, blend, nn_, nxt, off, bar, flags, aux, raw):
     _stage(st, src, WIDE["cp"])
-    return _launch(st, FUSED_SUM, None, routed, sw, res, bn, blend, nn_, nxt, off, bar, flags, aux, raw)
+    return _launch(
+        st,
+        FUSED_SUM,
+        None,
+        routed,
+        sw,
+        res,
+        bn,
+        blend,
+        nn_,
+        nxt,
+        off,
+        bar,
+        flags,
+        aux,
+        raw,
+    )
 
 
 def send(st, sh, sw, eps, R, cfg, raw):
@@ -172,10 +241,16 @@ def _plain(lin):
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
     w = getattr(lin, "weight", None)
-    return (type(getattr(lin, "quant_method", None)) is UnquantizedLinearMethod
-            and hasattr(lin.quant_method, "apply_into") and getattr(lin, "bias", None) is None
-            and getattr(lin, "input_is_parallel", False) and w is not None and w.dim() == 2
-            and w.shape[0] == H and w.dtype == torch.bfloat16)
+    return (
+        type(getattr(lin, "quant_method", None)) is UnquantizedLinearMethod
+        and hasattr(lin.quant_method, "apply_into")
+        and getattr(lin, "bias", None) is None
+        and getattr(lin, "input_is_parallel", False)
+        and w is not None
+        and w.dim() == 2
+        and w.shape[0] == H
+        and w.dtype == torch.bfloat16
+    )
 
 
 def projection_buffers(st, n, cfg):
@@ -187,7 +262,12 @@ def projection_buffers(st, n, cfg):
 
 
 def project(lin, x, out):
-    if x.dim() == 2 and x.shape[0] == out.shape[0] and x.dtype == torch.bfloat16 and x.is_contiguous():
+    if (
+        x.dim() == 2
+        and x.shape[0] == out.shape[0]
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+    ):
         return lin.quant_method.apply_into(lin, x, out)
     return lin(x, skip_all_reduce=True)[0].contiguous()
 
@@ -195,7 +275,7 @@ def project(lin, x, out):
 def _check_dw(st, n):
     """Which GEMMs give the bits of the stock call when they write into the staging buffer."""
     w = st.wide
-    layers = st.model.layers[st.first:]
+    layers = st.model.layers[st.first :]
     main, side = torch.cuda.current_stream(), st.side2
     bad = torch.zeros(2, dtype=torch.int64, device=st.dev)
     err, words = [0, 0], 0
@@ -217,13 +297,22 @@ def _check_dw(st, n):
                 with torch.cuda.stream(s):
                     got = project(lin, x, w.stage[:n])
                 main.wait_stream(s)
-                if got.shape != ref.shape or got.dtype != ref.dtype or got.data_ptr() != w.stage.data_ptr():
+                if (
+                    got.shape != ref.shape
+                    or got.dtype != ref.dtype
+                    or got.data_ptr() != w.stage.data_ptr()
+                ):
                     err[j] = 1
                     break
-                bad[j] += (ref.contiguous().view(torch.int16) != got.contiguous().view(torch.int16)).sum()
+                bad[j] += (
+                    ref.contiguous().view(torch.int16)
+                    != got.contiguous().view(torch.int16)
+                ).sum()
                 words += ref.numel()
         except Exception:  # noqa: BLE001
-            logger.exception("Ergo exact SP verify wide: direct write failed at %d rows", n)
+            logger.exception(
+                "Ergo exact SP verify wide: direct write failed at %d rows", n
+            )
             err[j] = 1
     st.fence()
     torch.cuda.synchronize()
@@ -232,7 +321,12 @@ def _check_dw(st, n):
     st.report.append(dict(n=n, dw=bad, bad=sum(bad), words=words))
     (logger.warning if any(bad) else logger.info)(
         "Ergo exact SP verify wide direct-write check: %d rows, %d (wo) and %d (shared down) of %d words differ%s",
-        n, bad[0], bad[1], words, " -> copied" if any(bad) else "")
+        n,
+        bad[0],
+        bad[1],
+        words,
+        " -> copied" if any(bad) else "",
+    )
     return (0 if bad[0] else WO) | (0 if bad[1] else DOWN)
 
 

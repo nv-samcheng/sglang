@@ -24,7 +24,16 @@ SMALL = 128  # global rows up to which 8-row tiles run; 32-row tiles above
 # SGLANG_OPT_ERGO_EXACT_SPLIT_EXPERTS8_CFG, an optional JSON object: `min`, `max` rows per rank served (within
 # 1..32). The other settings are fixed to the ones covered by the bitwise comparison. Token rows per tile: 8 up
 # to 16 rows per rank, 32 above. `sums` "shared": one accumulator per route, on one rank, in the combine.
-CFG = {"min": 1, "max": MAX_ROWS, "ctas": 0, "tile": 0, "nsend": 16, "sums": "shared", "shape": 82, "fuse": 0}
+CFG = {
+    "min": 1,
+    "max": MAX_ROWS,
+    "ctas": 0,
+    "tile": 0,
+    "nsend": 16,
+    "sums": "shared",
+    "shape": 82,
+    "fuse": 0,
+}
 _user = json.loads(envs.SGLANG_OPT_ERGO_EXACT_SPLIT_EXPERTS8_CFG.get() or "{}")
 if set(_user) - {"min", "max"}:
     raise ValueError(f"{_NAME}_CFG: unknown keys {sorted(set(_user) - {'min', 'max'})}")
@@ -62,7 +71,9 @@ def _group():
     from sglang.srt.runtime_context import get_parallel
 
     p = get_parallel()
-    if not (p.attn_tp_size == 8 and p.moe_ep_size == 8 and p.moe_ep_rank == p.attn_tp_rank):
+    if not (
+        p.attn_tp_size == 8 and p.moe_ep_size == 8 and p.moe_ep_rank == p.attn_tp_rank
+    ):
         raise ValueError(f"{_NAME} needs TP8/EP8 without attention DP")
     if torch.cuda.get_device_capability() != (10, 3):
         raise ValueError(f"{_NAME} needs SM103")
@@ -77,16 +88,33 @@ def _check_routing(ff):
 
     router, moe = ff.topk_router, get_exec().moe
     cfg = router.topk_config
-    moved = [k for k in ("SGLANG_OPT_ERGO_EXPERT_BALANCE", "SGLANG_OPT_ERGO_EXPERT_BALANCE_PREFILL",
-                         "SGLANG_OPT_ERGO_EP8_REPLICAS", "SGLANG_OPT_ERGO_MEGA_MOE_GEMM_ROUTER_MIN_ROWS")
-             if getattr(envs, k, None) is not None and getattr(envs, k).get()]
-    if not (cfg.top_k == 8 and cfg.custom_routing_function is None and not cfg.use_grouped_topk
-            and not router.enable_waterfill and can_postprocess_precomputed_topk(cfg)
-            and moe.expert_distribution_recorder_mode is None and moe.ep_dispatch_algorithm is None
-            and moe.init_expert_location == "trivial" and not moe.enable_eplb
-            and not moved and getattr(ff, "replica_plan", None) is None
-            and getattr(mm, "_BALANCE", None) is None):
-        raise ValueError(f"{_NAME} keeps experts in checkpoint order: no EPLB, remapping, replicas or placement {moved}")
+    moved = [
+        k
+        for k in (
+            "SGLANG_OPT_ERGO_EXPERT_BALANCE",
+            "SGLANG_OPT_ERGO_EXPERT_BALANCE_PREFILL",
+            "SGLANG_OPT_ERGO_EP8_REPLICAS",
+            "SGLANG_OPT_ERGO_MEGA_MOE_GEMM_ROUTER_MIN_ROWS",
+        )
+        if getattr(envs, k, None) is not None and getattr(envs, k).get()
+    ]
+    if not (
+        cfg.top_k == 8
+        and cfg.custom_routing_function is None
+        and not cfg.use_grouped_topk
+        and not router.enable_waterfill
+        and can_postprocess_precomputed_topk(cfg)
+        and moe.expert_distribution_recorder_mode is None
+        and moe.ep_dispatch_algorithm is None
+        and moe.init_expert_location == "trivial"
+        and not moe.enable_eplb
+        and not moved
+        and getattr(ff, "replica_plan", None) is None
+        and getattr(mm, "_BALANCE", None) is None
+    ):
+        raise ValueError(
+            f"{_NAME} keeps experts in checkpoint order: no EPLB, remapping, replicas or placement {moved}"
+        )
 
 
 @torch.no_grad()
@@ -103,25 +131,38 @@ def build_weights(ffns):
             continue
         if not ff.use_mega_moe or ff.persistent_experts is not None:
             raise ValueError(f"{_NAME} needs MegaMoE without persistent experts")
-        if getattr(ex, "_mega_moe_weights_built", False) or ex.w13_weight.dtype != torch.uint8:
+        if (
+            getattr(ex, "_mega_moe_weights_built", False)
+            or ex.w13_weight.dtype != torch.uint8
+        ):
             raise ValueError(f"{_NAME} needs the checkpoint MXFP4 layout")
-        if tuple(ex.w13_weight.shape) != (32, 4096, 4096) or tuple(ex.w2_weight.shape) != (32, 8192, 2048):
-            raise ValueError(f"{_NAME}: unexpected expert shapes {tuple(ex.w13_weight.shape)}")
+        if tuple(ex.w13_weight.shape) != (32, 4096, 4096) or tuple(
+            ex.w2_weight.shape
+        ) != (32, 8192, 2048):
+            raise ValueError(
+                f"{_NAME}: unexpected expert shapes {tuple(ex.w13_weight.shape)}"
+            )
         ff.xsx8_weights = runtime.reshard(
             ex.w13_weight.data, ex.w13_weight_scale.data, ex.w2_weight.data, ex.w2_weight_scale.data,
             world.world_size, world.all_to_all_single,
         )  # fmt: skip
     torch.cuda.synchronize()
     gib = sum(t.nbytes for ff in ffns for t in ff.xsx8_weights) / 2**30
-    logger.info("Ergo exact split experts: resharded %d layers (%.1f GiB) in %.1f s", len(ffns), gib,
-                time.perf_counter() - t0)
+    logger.info(
+        "Ergo exact split experts: resharded %d layers (%.1f GiB) in %.1f s",
+        len(ffns),
+        gib,
+        time.perf_counter() - t0,
+    )
 
 
 def _opt(cfg):
     from sgl_nvidia_mega.ergo.xsx8 import runtime
 
     # Release the dependent launch early when the sum starts beside the expert kernel.
-    return cfg.get("opt") or (runtime.OPT | (256 if cfg["sums"] in ("early", "pre") else 0))
+    return cfg.get("opt") or (
+        runtime.OPT | (256 if cfg["sums"] in ("early", "pre") else 0)
+    )
 
 
 @torch.no_grad()
@@ -130,6 +171,7 @@ def init(layers):
     global _runtime
     import deep_gemm
     from sgl_nvidia_mega.ergo.xsx8 import runtime
+
     from sglang.srt.layers.moe.mega_moe import _configure_mega_moe_deep_gemm_num_sms
 
     if _runtime is not None:
@@ -137,15 +179,30 @@ def init(layers):
     world = _group()
     dev = torch.device("cuda", torch.cuda.current_device())
     setups = [CFG] + [{**CFG, **s} for s in DIAG_SETUPS]
-    setups += [{**CFG, **{k: v for k, v in e.items() if k in CFG}} for e in [SERIAL, PLAIN] + [e for *_, e in SCHEDULE]]
-    tiles = tuple(sorted({_tile(s, r) for s in setups for r in range(1, CFG["max"] + 1)}))
+    setups += [
+        {**CFG, **{k: v for k, v in e.items() if k in CFG}}
+        for e in [SERIAL, PLAIN] + [e for *_, e in SCHEDULE]
+    ]
+    tiles = tuple(
+        sorted({_tile(s, r) for s in setups for r in range(1, CFG["max"] + 1)})
+    )
     kmax = {} if any(s["tile"] == 8 for s in setups) else {8: SMALL}
     opts = tuple(sorted({_opt(s) for s in setups} | {runtime.OPT}))
     with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
         sms = deep_gemm.get_num_sms()
-    rt = runtime.Runtime(world.cpu_group, CFG["max"], dev, tiles=tiles, kmax=kmax, nsend=CFG["nsend"],
-                         ctas=CFG["ctas"] or min(sms, 150), sums=CFG["sums"], shape=CFG["shape"],
-                         fuse=CFG["fuse"], opts=opts)
+    rt = runtime.Runtime(
+        world.cpu_group,
+        CFG["max"],
+        dev,
+        tiles=tiles,
+        kmax=kmax,
+        nsend=CFG["nsend"],
+        ctas=CFG["ctas"] or min(sms, 150),
+        sums=CFG["sums"],
+        shape=CFG["shape"],
+        fuse=CFG["fuse"],
+        opts=opts,
+    )
     bound = []
     for layer in layers:
         ff = layer.feed_forward
@@ -157,9 +214,19 @@ def init(layers):
     _streams["route"] = torch.cuda.Stream(device=dev)
     _self_check(rt, bound, dev, setups)
     _runtime = rt
-    logger.info("Ergo exact split experts enabled: %d ranks, %d..%d rows per rank, full-K FC2 over %d channels, "
-                "%d SMs, %.0f MiB, cfg %s, schedule %s else %s", rt.W, CFG["min"], rt.cap, rt.nc, rt.ctas,
-                rt.nbytes / 2**20, CFG, SCHEDULE, SERIAL)
+    logger.info(
+        "Ergo exact split experts enabled: %d ranks, %d..%d rows per rank, full-K FC2 over %d channels, "
+        "%d SMs, %.0f MiB, cfg %s, schedule %s else %s",
+        rt.W,
+        CFG["min"],
+        rt.cap,
+        rt.nc,
+        rt.ctas,
+        rt.nbytes / 2**20,
+        CFG,
+        SCHEDULE,
+        SERIAL,
+    )
 
 
 def _rel(a, b):
@@ -171,14 +238,26 @@ def _tile(cfg, r):
 
 
 def front(ff, buf, r, cfg):
-    return ff.xsx8.front(buf.x, buf.x_sf, buf.topk_idx, buf.topk_weights, r, _tile(cfg, r), cfg["nsend"])
+    return ff.xsx8.front(
+        buf.x, buf.x_sf, buf.topk_idx, buf.topk_weights, r, _tile(cfg, r), cfg["nsend"]
+    )
 
 
 def run(ff, tile, r, out, cfg, dbg=None, ctas=0, dlv=None):
     """Experts and combine after `front`. `out` is [8r, 8192], or [r, 8192] with dlv="owner" (this rank's rows
     only, as a broadcast_y=False launch). `ctas` overrides the SM count."""
-    return ff.xsx8.run(tile, r, out, ctas=ctas or cfg["ctas"], opt=_opt(cfg), sums=cfg["sums"], shape=cfg["shape"],
-                       fuse=cfg["fuse"], dbg=dbg, dlv=dlv)
+    return ff.xsx8.run(
+        tile,
+        r,
+        out,
+        ctas=ctas or cfg["ctas"],
+        opt=_opt(cfg),
+        sums=cfg["sums"],
+        shape=cfg["shape"],
+        fuse=cfg["fuse"],
+        dbg=dbg,
+        dlv=dlv,
+    )
 
 
 def _self_check(rt, bound, dev, setups):
@@ -194,14 +273,17 @@ def _self_check(rt, bound, dev, setups):
         ff = layer.feed_forward
         buf = mm.get_ergo_mega_moe_buffer(ff)
         for r in sorted({min(n, rt.cap) for n in (1, 2, 4, 8, 16, 17, rt.cap)}):
-            x = (torch.randn(r, 8192, device=dev, generator=g) * layer.ffn_norm.weight.data).bfloat16()
+            x = (
+                torch.randn(r, 8192, device=dev, generator=g)
+                * layer.ffn_norm.weight.data
+            ).bfloat16()
             mm._route_into_buffer(ff, buf, x, launch_rows=r)
             if r > 2:
                 # Padded tail rows, and a wholly idle last rank, carry no routes and must not disturb the rest.
                 live = 0 if rt.rank == 7 else r - rt.rank % 2
                 buf.topk_idx[live:r] = -1
                 buf.topk_weights[live:r] = 0
-            y = buf.gathered_y[:8 * r]
+            y = buf.gathered_y[: 8 * r]
             mm._launch(ff, buf, y)
             ref = y.clone()
             err = 0.0
@@ -210,11 +292,18 @@ def _self_check(rt, bound, dev, setups):
                 e = _rel(run(ff, front(ff, buf, r, s), r, y, s), ref)
                 err = max(err, e if e == e else float("inf"))
             worst = max(worst, err)
-            logger.info("Ergo exact split experts check layer#%d rows=%d rel L2 vs MegaMoE %.2e", i, r, err)
+            logger.info(
+                "Ergo exact split experts check layer#%d rows=%d rel L2 vs MegaMoE %.2e",
+                i,
+                r,
+                err,
+            )
     t = torch.tensor([worst], dtype=torch.float64)
     torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.MAX, group=rt.world)
     if not t[0] < 1e-3:
-        raise RuntimeError(f"Ergo exact split experts disagree with MegaMoE (rel L2 {t[0].item()})")
+        raise RuntimeError(
+            f"Ergo exact split experts disagree with MegaMoE (rel L2 {t[0].item()})"
+        )
 
 
 def _capturing():
@@ -234,7 +323,12 @@ def plan_rows(ff, n, fb):
     if rt is None or getattr(ff, "xsx8", None) is None or fb is None:
         return None
     mode = fb.forward_mode
-    if n == 0 or n % 8 or not (mode.is_decode() or mode.is_target_verify()) or not _capturing():
+    if (
+        n == 0
+        or n % 8
+        or not (mode.is_decode() or mode.is_target_verify())
+        or not _capturing()
+    ):
         return None
     cfg = CFG
     if DIAG is not None:
@@ -267,7 +361,9 @@ def route(ff, buf, rows, r):
     from sglang.srt.layers.moe import ergo_mega_moe as mm
 
     if r > 8 and envs.SGLANG_OPT_ERGO_MEGA_MOE_FUSED_GATE.get():
-        if mm._try_fused_gate_dispatch(ff, buf, rows, ff.compute_router_logits(rows), r):
+        if mm._try_fused_gate_dispatch(
+            ff, buf, rows, ff.compute_router_logits(rows), r
+        ):
             return
     mm._route_into_buffer(ff, buf, rows, launch_rows=r)
 
@@ -277,7 +373,7 @@ def _rows(ff, x):
 
     r, k = x.shape[0] // 8, _runtime.rank
     buf = mm.get_ergo_mega_moe_buffer(ff)
-    return r, buf, x[k * r:(k + 1) * r], buf.gathered_y[:8 * r]
+    return r, buf, x[k * r : (k + 1) * r], buf.gathered_y[: 8 * r]
 
 
 @torch.no_grad()
@@ -293,15 +389,22 @@ def forward_split(ff, x, comm, c, side, push_threads):
         return ff.shared_down_proj(a, skip_all_reduce=True)[0].contiguous()
 
     def send(sh):
-        push.ergo_shared_partial_push(comm, sh, num_ctas=c["push"], num_threads=push_threads,
-                                      delay_ns=c["delay"] * 1000)
+        push.ergo_shared_partial_push(
+            comm,
+            sh,
+            num_ctas=c["push"],
+            num_threads=push_threads,
+            delay_ns=c["delay"] * 1000,
+        )
 
     def start():
         route(ff, buf, rows, r)
         return front(ff, buf, r, c) if c["side"] else None
 
     def finish(tile):
-        ff.xsx8.experts(front(ff, buf, r, c) if tile is None else tile, c["ctas"], _opt(c))
+        ff.xsx8.experts(
+            front(ff, buf, r, c) if tile is None else tile, c["ctas"], _opt(c)
+        )
 
     def comb():
         ff.xsx8.comb(r, y, sums=c["sums"], shape=c["shape"], fuse=c["fuse"])

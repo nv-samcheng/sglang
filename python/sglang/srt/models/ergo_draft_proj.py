@@ -87,7 +87,10 @@ class Proj:
             return
         for layer in model.layers:
             a = layer.self_attn
-            a._d_qn, a._d_kn = a.q_norm.weight.data.float(), a.k_norm.weight.data.float()
+            a._d_qn, a._d_kn = (
+                a.q_norm.weight.data.float(),
+                a.k_norm.weight.data.float(),
+            )
         self.ok = self._check(model.layers[0])
 
     def _gemm(self, x, w, early=None, split=0, swiglu=False):
@@ -113,7 +116,16 @@ class Proj:
         split = _pick(split, x.shape[0])
         if split:
             cfg = (cfg[0], split, self.qkv_mod._stage_capacity(cfg[0], split))
-        if not _ready(self.qkv_mod.compile_qkv, cfg, 8192, False, True, True, True, cs.dtype == torch.bfloat16):
+        if not _ready(
+            self.qkv_mod.compile_qkv,
+            cfg,
+            8192,
+            False,
+            True,
+            True,
+            True,
+            cs.dtype == torch.bfloat16,
+        ):
             return None
         return self.qkv_mod.fused_qkv(x, a.qkv_proj.weight.data, a._d_qn, a._d_kn, pos, cs, loc, kc, vc,
                                       x.new_empty((x.shape[0], 1024)), float(a.q_norm.variance_epsilon), cfg=cfg)  # fmt: skip
@@ -124,11 +136,19 @@ class Proj:
         a, m = layer.self_attn, layer.mlp
         dev = a._d_qn.device
         g = torch.Generator(device=dev).manual_seed(3)
-        rel = lambda u, v: float((u.float() - v.float()).norm() / v.float().norm().clamp_min(1e-30))  # noqa: E731
+        rel = lambda u, v: float(
+            (u.float() - v.float()).norm() / v.float().norm().clamp_min(1e-30)
+        )  # noqa: E731
         worst = 0.0
         for rows in (7, 14, 112):
             x = torch.randn(rows, 8192, device=dev, generator=g).bfloat16()
-            pos = torch.randint(0, min(100000, a.rotary_emb.cos_sin_cache.shape[0]), (rows,), device=dev, generator=g)
+            pos = torch.randint(
+                0,
+                min(100000, a.rotary_emb.cos_sin_cache.shape[0]),
+                (rows,),
+                device=dev,
+                generator=g,
+            )
             loc = torch.arange(rows, device=dev)
             kc, vc = x.new_zeros((rows, 128)), x.new_zeros((rows, 128))
             q = self._qkv(a, x, pos, loc, kc, vc)
@@ -147,7 +167,11 @@ class Proj:
                     rel(up, up_ref), rel(dn, dn_ref)]  # fmt: skip
             worst = max(worst, *(e if e == e else 1.0 for e in errs))
         ok = worst < 1e-2
-        logger.info("Ergo draft: projections %s (max rel %.1e)", "on" if ok else "self-check failed, off", worst)
+        logger.info(
+            "Ergo draft: projections %s (max rel %.1e)",
+            "on" if ok else "self-check failed, off",
+            worst,
+        )
         return ok
 
     def attention(self, cfg, a, pos, x, fb):
@@ -160,7 +184,9 @@ class Proj:
         if q is None and not use_o:
             return None
         if q is None:
-            from sglang.kernels.ops.attention.table_qk_norm_rope import table_qk_norm_rope_
+            from sglang.kernels.ops.attention.table_qk_norm_rope import (
+                table_qk_norm_rope_,
+            )
 
             qkv, _ = a.qkv_proj(x)
             q = qkv.new_empty((rows, 1024))
@@ -169,7 +195,11 @@ class Proj:
             out = a.attn(q, qkv[:, 1024:1152], qkv[:, 1152:], fb)
         else:
             out = a.attn(q, None, None, fb, save_kv_cache=False)
-        y = self._gemm(out, a.o_proj.weight, cfg["o_early"], cfg["o_split"]) if use_o else None
+        y = (
+            self._gemm(out, a.o_proj.weight, cfg["o_early"], cfg["o_split"])
+            if use_o
+            else None
+        )
         if y is None:
             return a.o_proj(out, skip_all_reduce=True)[0]
         return y
@@ -181,7 +211,11 @@ class Proj:
 
         be = get_attn_backend()
         rows = x.shape[0]
-        if type(be) is not TRTLLMHAAttnBackend or be._draft_kv_ring is not None or fb.out_cache_loc is None:
+        if (
+            type(be) is not TRTLLMHAAttnBackend
+            or be._draft_kv_ring is not None
+            or fb.out_cache_loc is None
+        ):
             return _skip("qkv", "backend")
         layer = be.kv_layers.read(a.attn.layer_id)
         kc, vc = layer.kv()
@@ -191,8 +225,15 @@ class Proj:
         # The ids the backend's own store would use.
         loc = fb.out_cache_loc
         if not layer.plain:
-            loc = layer._write_loc(a.attn, KVWriteLoc.for_batch(
-                fb, window_locs=window_write_locs(be.runner_ids, be.forward_metadata.swa_out_cache_loc))).loc
+            loc = layer._write_loc(
+                a.attn,
+                KVWriteLoc.for_batch(
+                    fb,
+                    window_locs=window_write_locs(
+                        be.runner_ids, be.forward_metadata.swa_out_cache_loc
+                    ),
+                ),
+            ).loc
         elif be._swa_kv_pool is not None:
             return _skip("qkv", "pool")
         for t in (loc, pos):
@@ -209,10 +250,18 @@ class Proj:
         use_dn = "down" in on and cfg["down_min"] <= rows <= cfg["down_max"]
         if not (use_up or use_dn):
             return None
-        h = self._gemm(x, m.gate_up_proj.weight, cfg["up_early"], cfg["up_split"], True) if use_up else None
+        h = (
+            self._gemm(x, m.gate_up_proj.weight, cfg["up_early"], cfg["up_split"], True)
+            if use_up
+            else None
+        )
         if h is None:
             h = m.act_fn(m.gate_up_proj(x)[0])
-        y = self._gemm(h, m.down_proj.weight, cfg["down_early"], cfg["down_split"]) if use_dn else None
+        y = (
+            self._gemm(h, m.down_proj.weight, cfg["down_early"], cfg["down_split"])
+            if use_dn
+            else None
+        )
         if y is None:
             return m.down_proj(h, skip_all_reduce=True)[0]
         return y

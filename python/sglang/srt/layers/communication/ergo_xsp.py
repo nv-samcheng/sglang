@@ -69,8 +69,30 @@ MAX_TOKENS = envs.SGLANG_OPT_ERGO_XSP_MAX_TOKENS.get()
 #   prio    priority of the plain side stream under over=2
 #   xsx     1 use the installed output-split expert runtime where it serves the pass
 #   xfront  1 start its input exchange right after routing, 0 just before its expert kernel
-DEFAULT = dict(over=-1, g=0, slack=0, fork=0, late=1, tile=1, pre=-1, pgreen=0, c=4, c2=0, bar=2, early=1,
-               flags=0, bc=-1, gate=-1, ctas=0, delay=20, side=1, xsx=1, xfront=1, upmain=0, prio=0)
+DEFAULT = dict(
+    over=-1,
+    g=0,
+    slack=0,
+    fork=0,
+    late=1,
+    tile=1,
+    pre=-1,
+    pgreen=0,
+    c=4,
+    c2=0,
+    bar=2,
+    early=1,
+    flags=0,
+    bc=-1,
+    gate=-1,
+    ctas=0,
+    delay=20,
+    side=1,
+    xsx=1,
+    xfront=1,
+    upmain=0,
+    prio=0,
+)
 # The one setting a serving config may change (SGLANG_OPT_ERGO_XSP_CFG, a JSON object): {"xsx": 0} keeps MegaMoE
 # inside this path. `flags` selects negative controls and is always 0 outside diagnostics.
 SERVABLE = ("xsx",)
@@ -100,7 +122,9 @@ def requested():
 
 
 def _all_cfgs():
-    return [DEFAULT] + ([{**DEFAULT, **c} for c in DIAG.configs()] if DIAG is not None else [])
+    return [DEFAULT] + (
+        [{**DEFAULT, **c} for c in DIAG.configs()] if DIAG is not None else []
+    )
 
 
 def _auto_g(n):
@@ -129,7 +153,9 @@ def _resolve_base(cfg, n):
     if cfg["over"] < 0:
         cfg["over"] = _auto_over(n)
     if cfg["gate"] < 0:
-        cfg["gate"] = 3 if cfg["over"] and envs.SGLANG_OPT_ERGO_MEGA_MOE_FUSED_GATE.get() else 0
+        cfg["gate"] = (
+            3 if cfg["over"] and envs.SGLANG_OPT_ERGO_MEGA_MOE_FUSED_GATE.get() else 0
+        )
     if cfg["over"]:
         cfg["g"] = cfg["g"] or _auto_g(n)
         # A green context and MegaMoE must not claim the same SMs: oversubscribing them hung in capture.
@@ -155,19 +181,31 @@ def _dp_agrees(fb, n):
     if topo is None:
         return True
     counts = getattr(fb, "global_num_tokens_cpu", None)
-    return (counts is not None and len(counts) == topo.num_ranks // W and all(int(c) == n for c in counts)
-            and not getattr(fb, "is_extend_in_batch", False)
-            and not getattr(fb, "dp_spec_prefill_coordination_applied", False)
-            and getattr(fb, "num_token_non_padded", None) is not None
-            and bool(getattr(fb, "attn_tp_sequence_sharded", False)))
+    return (
+        counts is not None
+        and len(counts) == topo.num_ranks // W
+        and all(int(c) == n for c in counts)
+        and not getattr(fb, "is_extend_in_batch", False)
+        and not getattr(fb, "dp_spec_prefill_coordination_applied", False)
+        and getattr(fb, "num_token_non_padded", None) is not None
+        and bool(getattr(fb, "attn_tp_sequence_sharded", False))
+    )
 
 
 def config(model, fb, n):
     """The settings for this pass, or None for the replicated path. The same on every rank."""
     st = _state
-    if st is None or not (fb.forward_mode.is_decode() or fb.forward_mode.is_target_verify()):
+    if st is None or not (
+        fb.forward_mode.is_decode() or fb.forward_mode.is_target_verify()
+    ):
         return None
-    if n % W or n < LO or n > st.max_tokens or not _capturing() or not _dp_agrees(fb, n):
+    if (
+        n % W
+        or n < LO
+        or n > st.max_tokens
+        or not _capturing()
+        or not _dp_agrees(fb, n)
+    ):
         return None
     if DIAG is not None:
         cfg = DIAG.active()
@@ -188,8 +226,14 @@ SPLIT_PLAIN = (40, 64, 12)
 def _split_schedule(n, fb, cfg):
     st = _state
     lo, hi, g = SPLIT_PLAIN
-    if (st.dp is None or st.split is None or not lo <= n <= hi or cfg.get("over", -1) >= 0 or cfg.get("g", 0)
-            or _split_experts(n, fb, {**DEFAULT, **cfg}) is None):
+    if (
+        st.dp is None
+        or st.split is None
+        or not lo <= n <= hi
+        or cfg.get("over", -1) >= 0
+        or cfg.get("g", 0)
+        or _split_experts(n, fb, {**DEFAULT, **cfg}) is None
+    ):
         return cfg
     return {**cfg, "over": 2, "g": g}
 
@@ -215,7 +259,11 @@ def plan(model, fb, n, cfg):
                 return None
             ok = st.gemm_ok[key] = _check_gemm(n, cfg)
         if not ok:
-            cfg = {**_resolve({**cfg, "over": 0, "pre": -1, "ctas": 0}, n), "am": mode[0], "mm": mode[1]}
+            cfg = {
+                **_resolve({**cfg, "over": 0, "pre": -1, "ctas": 0}, n),
+                "am": mode[0],
+                "mm": mode[1],
+            }
     if cfg["am"] == _wide.MC:
         return _wide.plan(st, n, cfg)
     return cfg
@@ -250,27 +298,43 @@ class _State:
         self.buf = SymmetricBuffer(grp.cpu_group, grp.device, self.nbytes)
         mc = self.buf.multicast_ptr
         if not mc:
-            raise RuntimeError(f"{_ENV}MIN_TOKENS needs a multicast mapping on the attention TP group")
+            raise RuntimeError(
+                f"{_ENV}MIN_TOKENS needs a multicast mapping on the attention TP group"
+            )
         s = self.buf.slabs
         self.epoch = torch.zeros(1, dtype=torch.int64, device=self.dev)
         self.arrive = torch.zeros(32, dtype=torch.int32, device=self.dev)
-        push = PushPlane(self.rank, W, workspaces=[x[:push_b].view(2 * W, slot) for x in s],
-                         counter=self.epoch, default_blocks=152, mc_workspace=mc)
-        pull = PullPlane(self.rank, W, workspaces=[x[push_b:push_b + pull_b] for x in s],
-                         semaphores=[x[push_b + pull_b:].view(nsem, 128) for x in s],
-                         mc_workspace=mc + push_b, mc_semaphore=mc + push_b + pull_b, default_blocks=nsem)
+        push = PushPlane(
+            self.rank,
+            W,
+            workspaces=[x[:push_b].view(2 * W, slot) for x in s],
+            counter=self.epoch,
+            default_blocks=152,
+            mc_workspace=mc,
+        )
+        pull = PullPlane(
+            self.rank,
+            W,
+            workspaces=[x[push_b : push_b + pull_b] for x in s],
+            semaphores=[x[push_b + pull_b :].view(nsem, 128) for x in s],
+            mc_workspace=mc + push_b,
+            mc_semaphore=mc + push_b + pull_b,
+            default_blocks=nsem,
+        )
         self.comm = Communicator(push=push, pull=pull)
-        self.pull = s[self.rank][push_b:push_b + pull_b].view(torch.bfloat16)
+        self.pull = s[self.rank][push_b : push_b + pull_b].view(torch.bfloat16)
         self.side = torch.cuda.Stream(device=self.dev)
         self.side2 = torch.cuda.Stream(device=self.dev)
         self.mod = _mod()
-        self.total_sms = torch.cuda.get_device_properties(self.dev).multi_processor_count
+        self.total_sms = torch.cuda.get_device_properties(
+            self.dev
+        ).multi_processor_count
         self.green, self.prio = {}, {}
         self.modes, self.gemm_ok, self.report, self.probed = {}, {}, [], set()
 
     def view(self, off, rows, width=H):
         o = off // 2
-        return self.pull[o:o + rows * width].view(rows, width)
+        return self.pull[o : o + rows * width].view(rows, width)
 
     def total(self, v):
         t = torch.tensor([int(v)], dtype=torch.int64)
@@ -300,8 +364,10 @@ def _auto_max_tokens():
 
     gc = get_exec().graph.cuda_graph_config
     dec = gc.decode if gc is not None else None
-    bs = max([(dec.max_bs or 0) if dec else 0, get_schedule().max_running_requests or 0]
-             + list((dec.bs or []) if dec else []))
+    bs = max(
+        [(dec.max_bs or 0) if dec else 0, get_schedule().max_running_requests or 0]
+        + list((dec.bs or []) if dec else [])
+    )
     return min(max(bs * (get_spec().speculative_num_draft_tokens or 1), 128), HI)
 
 
@@ -330,23 +396,39 @@ def setup(model):
     moe = [l.feed_forward for l in model.layers[first:]] if all(kinds[first:]) else []
     need = {
         "TP8 / EP8, or attention DP over TP8 groups": (
-            (dp is not None and dp.attn_tp == W) if is_dp_attention_enabled()
-            else p.tp_size == p.attn_tp_size == p.moe_ep_size == W and not require_gathered_buffer()),
+            (dp is not None and dp.attn_tp == W)
+            if is_dp_attention_enabled()
+            else p.tp_size == p.attn_tp_size == p.moe_ep_size == W
+            and not require_gathered_buffer()
+        ),
         "an SM103 GPU": current_arch().is_sm(10, 3),
-        "hidden size 8192 in BF16": model.config.hidden_size == H and model.compute_dtype == torch.bfloat16,
-        "DeepGEMM MegaMoE layers after the dense ones": bool(moe) and all(
-            f.use_mega_moe and not f.allreduce_ep and f.persistent_experts is None for f in moe),
+        "hidden size 8192 in BF16": model.config.hidden_size == H
+        and model.compute_dtype == torch.bfloat16,
+        "DeepGEMM MegaMoE layers after the dense ones": bool(moe)
+        and all(
+            f.use_mega_moe and not f.allreduce_ep and f.persistent_experts is None
+            for f in moe
+        ),
         "TP-sharded BF16 shared experts": all(
-            f.shard_shared_expert and isinstance(f.shared_down_proj.quant_method, UnquantizedLinearMethod)
-            and f.shared_up_proj.weight.dtype == torch.bfloat16 for f in moe),
+            f.shard_shared_expert
+            and isinstance(f.shared_down_proj.quant_method, UnquantizedLinearMethod)
+            and f.shared_up_proj.weight.dtype == torch.bfloat16
+            for f in moe
+        ),
         "the fused boundaries of the tp8c14/c24/c36 templates": (
-            E._AR_NORM_FUSION and model.ar_norm_lease is not None and model.shared_split_ok
-            and E._FUSE_FFN_OUT_NORMS and E._ar_norm_cluster(H) == 8 and not E._PE8_MEGA),
+            E._AR_NORM_FUSION
+            and model.ar_norm_lease is not None
+            and model.shared_split_ok
+            and E._FUSE_FFN_OUT_NORMS
+            and E._ar_norm_cluster(H) == 8
+            and not E._PE8_MEGA
+        ),
         "SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM": envs.SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM.get(),
         "no NCCL symmetric memory": not is_symmetric_memory_enabled(),
         "no expert replicas, or EP8 replicas with the route exchange": (
             not any(f.replica_plan is not None for f in moe)
-            or _xrep.supported(mm, moe, dp)),
+            or _xrep.supported(mm, moe, dp)
+        ),
     }
     missing = [k for k, ok in need.items() if not ok]
     if missing:
@@ -360,8 +442,14 @@ def setup(model):
     split = E._xsx if dp is not None else E._xsx8
     st.split = split if split.ENABLED else None
     _state = st
-    sizes = sorted({c["g"] or _auto_g(n) for c in _all_cfgs() for n in (LO, 128, st.max_tokens)
-                    if (c["over"] if c["over"] >= 0 else _auto_over(n)) == 1})
+    sizes = sorted(
+        {
+            c["g"] or _auto_g(n)
+            for c in _all_cfgs()
+            for n in (LO, 128, st.max_tokens)
+            if (c["over"] if c["over"] >= 0 else _auto_over(n)) == 1
+        }
+    )
     try:
         for g in sizes:
             _green(g)
@@ -369,22 +457,66 @@ def setup(model):
         logger.warning("Ergo exact SP verify: no green context (%s)", e)
         st.green_ok = False
     st.green_ok = st.total(not st.green_ok) == 0
-    logger.info("Ergo exact SP verify on: tokens %d-%d, %.0f MiB, green %s, cfg %s",
-                max(MIN_TOKENS, LO), st.max_tokens, st.nbytes / 2**20, sizes if st.green_ok else "off", _USER)
+    logger.info(
+        "Ergo exact SP verify on: tokens %d-%d, %.0f MiB, green %s, cfg %s",
+        max(MIN_TOKENS, LO),
+        st.max_tokens,
+        st.nbytes / 2**20,
+        sizes if st.green_ok else "off",
+        _USER,
+    )
     st.wide = _wide.setup(st) if st.max_tokens > _wide.BASE_HI else None
     _xrep.setup(st)
 
 
 # ------------------------------------------------------------------ kernels
-def _boundary(arith, source, c, src, routed, sw, res, bn, blend, nn_, nxt, off, bar, flags=0, aux=(0, 0, 0),
-              raw=None):
+def _boundary(
+    arith,
+    source,
+    c,
+    src,
+    routed,
+    sw,
+    res,
+    bn,
+    blend,
+    nn_,
+    nxt,
+    off,
+    bar,
+    flags=0,
+    aux=(0, 0, 0),
+    raw=None,
+):
     st = _state
     if arith == _wide.MC:
-        return _wide.boundary(st, src, routed, sw, res, bn, blend, nn_, nxt, off, bar, flags, aux, raw)
+        return _wide.boundary(
+            st, src, routed, sw, res, bn, blend, nn_, nxt, off, bar, flags, aux, raw
+        )
     out = torch.empty_like(res)
-    st.mod.boundary(st.comm, arith, source, c, src, routed, sw, res, bn.weight, blend.branch_coefficient,
-                    blend.residual_coefficient, nn_.weight, out, nxt, raw, float(bn.eps), st.arrive, off, bar,
-                    flags, *aux)
+    st.mod.boundary(
+        st.comm,
+        arith,
+        source,
+        c,
+        src,
+        routed,
+        sw,
+        res,
+        bn.weight,
+        blend.branch_coefficient,
+        blend.residual_coefficient,
+        nn_.weight,
+        out,
+        nxt,
+        raw,
+        float(bn.eps),
+        st.arrive,
+        off,
+        bar,
+        flags,
+        *aux,
+    )
     return out
 
 
@@ -394,7 +526,9 @@ def _send(sh, sw, eps, R, cfg, delay, raw=None):
         return _wide.send(st, sh, sw, eps, R, cfg, raw)
     if cfg["pre"]:
         out = sh.new_empty((R, H))
-        st.mod.prenorm(st.comm, cfg["mm"], sh, sw, out, raw, float(eps), cfg["pre"], cfg["flags"])
+        st.mod.prenorm(
+            st.comm, cfg["mm"], sh, sw, out, raw, float(eps), cfg["pre"], cfg["flags"]
+        )
         return out
     st.mod.push(st.comm, sh, cfg["ctas"], delay)
     return sh
@@ -403,7 +537,17 @@ def _send(sh, sw, eps, R, cfg, delay, raw=None):
 def _finish(sent, routed, sw, res, cfg, tail, raw=None):
     if cfg["mm"] == _wide.MC:
         return _wide.finish(_state, sent, routed, sw, res, cfg, tail, raw)
-    return _boundary(cfg["mm"], PRE if cfg["pre"] else PUSHED, cfg["c2"], sent, routed, sw, res, *tail, raw=raw)
+    return _boundary(
+        cfg["mm"],
+        PRE if cfg["pre"] else PUSHED,
+        cfg["c2"],
+        sent,
+        routed,
+        sw,
+        res,
+        *tail,
+        raw=raw,
+    )
 
 
 @contextmanager
@@ -431,7 +575,9 @@ def _retile(t, m, n, k):
     tn = 32 if m <= 32 else 64
     for tm in (128, 64):
         cand = K.SplitKTactic(tm, tn, sk, 2)
-        stages = min(K._max_ab_stages_for(cand, K._SMEM_CAPACITY_BYTES), k // 128 // sk, 8)
+        stages = min(
+            K._max_ab_stages_for(cand, K._SMEM_CAPACITY_BYTES), k // 128 // sk, 8
+        )
         if stages >= 3:
             return (tm, tn, sk, stages)
     return t
@@ -452,8 +598,14 @@ def _up(ff, x, tile):
         return K.run_warp_splitk_dense_relu2(x, w.T, out, tac)
     from sglang.kernels.ops.gemm import dense_bf16_gemm_sm100_splitk_epilogue as K
 
-    return K.run_splitk_dense_relu2(x, w.T, out, True, K.SplitKTactic(*_retile(t, x.shape[0], *w.shape)),
-                                    max_m=E._UP_RELU2_SPLITK_MAX_M)
+    return K.run_splitk_dense_relu2(
+        x,
+        w.T,
+        out,
+        True,
+        K.SplitKTactic(*_retile(t, x.shape[0], *w.shape)),
+        max_m=E._UP_RELU2_SPLITK_MAX_M,
+    )
 
 
 def _down(ff, a, tile, out=None):
@@ -463,15 +615,26 @@ def _down(ff, a, tile, out=None):
     if tile:
         from sglang.srt.layers.quantization import unquant as U
 
-        t = U._BF16_WIDE_SPLITK_TACTICS.get((a.shape[0], *w.shape)) if U._enable_bf16_splitk_gemm else None
+        t = (
+            U._BF16_WIDE_SPLITK_TACTICS.get((a.shape[0], *w.shape))
+            if U._enable_bf16_splitk_gemm
+            else None
+        )
         if t is not None:
             from sglang.kernels.ops.gemm import (
                 dense_bf16_gemm_sm100_splitk_epilogue as K,
             )
 
             out = a.new_empty((a.shape[0], w.shape[0]))
-            return K.run_splitk_dense(a, w.T, None, out, True,
-                                      K.SplitKTactic(*_retile(t, a.shape[0], *w.shape)), max_m=U._WIDE_SPLITK_MAX_M)
+            return K.run_splitk_dense(
+                a,
+                w.T,
+                None,
+                out,
+                True,
+                K.SplitKTactic(*_retile(t, a.shape[0], *w.shape)),
+                max_m=U._WIDE_SPLITK_MAX_M,
+            )
     return ff.shared_down_proj(a, skip_all_reduce=True)[0].contiguous()
 
 
@@ -495,7 +658,9 @@ def _route(ff, buf, x, R, bound, cfg):
     if cfg.get("split") is None:
         return _route_rows(ff, buf, x, R, bound, cfg)
     _route_rows(ff, buf, x, R, bound, cfg)
-    cfg["job"] = None if cfg["xfront"] == 0 else _state.split.front(ff, buf, R, cfg["split"])
+    cfg["job"] = (
+        None if cfg["xfront"] == 0 else _state.split.front(ff, buf, R, cfg["split"])
+    )
 
 
 def _route_rows(ff, buf, x, R, bound, cfg):
@@ -513,7 +678,13 @@ def _route_rows(ff, buf, x, R, bound, cfg):
         gate
         and (R <= 8 or gate >= 2)
         and mm._try_fused_gate_dispatch(
-            ff, buf, x, logits, R, bound, phys_ids=ff.replica_prim_phys if st.replicas else None
+            ff,
+            buf,
+            x,
+            logits,
+            R,
+            bound,
+            phys_ids=ff.replica_prim_phys if st.replicas else None,
         )
     ):
         return
@@ -537,9 +708,9 @@ def _split_launch(ff, buf, R, cfg, like):
         cfg["job"] = st.split.front(ff, buf, R, cfg["split"])
     if cfg["bc"]:
         base = st.ep_rank // W * W
-        y = buf.gathered_y[base * R:(base + W) * R]
+        y = buf.gathered_y[base * R : (base + W) * R]
         st.split.run(ff, cfg["job"], R, y, cfg["split"], ctas=ctas)
-        return y[st.rank * R:(st.rank + 1) * R]
+        return y[st.rank * R : (st.rank + 1) * R]
     y = like.new_empty((R, H))
     st.split.run(ff, cfg["job"], R, y, cfg["split"], ctas=ctas, dlv="owner")
     return y
@@ -553,7 +724,7 @@ def _launch(ff, buf, R, cfg, like):
         if cfg["bc"]:
             y = buf.gathered_y[: st.ep * R]
             st.mm._launch(ff, buf, y)
-            return y[st.ep_rank * R:(st.ep_rank + 1) * R]
+            return y[st.ep_rank * R : (st.ep_rank + 1) * R]
         y = like.new_empty((R, H))
         st.mm._launch(ff, buf, y, broadcast_y=False)
         return y
@@ -572,26 +743,35 @@ def forward(model, input_ids, positions, fb, cfg):
     caps = [i for i in range(len(layers)) if i in model.aux_capture_layer_ids]
     K = len(caps)
     if K > st.n_aux:
-        raise RuntimeError(f"Ergo exact SP verify holds at most {st.n_aux} aux captures")
+        raise RuntimeError(
+            f"Ergo exact SP verify holds at most {st.n_aux} aux captures"
+        )
     aux_off = 3 * st.region
 
     res = model._embed(input_ids, None, None)
     full = layers[0].attention_norm(res).to(model.compute_dtype)
     if st.first:
-        ar = {"ar_comm": model._ar_norm_comm(fb, n), "ar_two_shot": 0 < E._AR_NORM_TWO_SHOT_ATTN <= n,
-              "ar_split": model._shared_split_comm(fb, n)}
+        ar = {
+            "ar_comm": model._ar_norm_comm(fb, n),
+            "ar_two_shot": 0 < E._AR_NORM_TWO_SHOT_ATTN <= n,
+            "ar_split": model._shared_split_comm(fb, n),
+        }
         for lid in range(st.first):
-            res, full = layers[lid](res, full, nxt_norms[lid], positions, fb, None, **ar)
+            res, full = layers[lid](
+                res, full, nxt_norms[lid], positions, fb, None, **ar
+            )
             if lid in caps:
                 k = caps.index(lid)
-                st.view(aux_off, n, K * H)[:, k * H:(k + 1) * H] = res
+                st.view(aux_off, n, K * H)[:, k * H : (k + 1) * H] = res
     res = res[mine]
 
     bound = None
     if st.dp is not None:
         dp_plan = st.mm._dp_plan(n, fb)
         if dp_plan.launch_rows != R or dp_plan.bound is None:
-            raise RuntimeError("Ergo exact SP verify under attention DP needs equal rows in every group")
+            raise RuntimeError(
+                "Ergo exact SP verify under attention DP needs equal rows in every group"
+            )
         bound = dp_plan.bound
     cfg = {**cfg, "split": _split_experts(n, fb, cfg)}
 
@@ -607,22 +787,48 @@ def forward(model, input_ids, positions, fb, cfg):
         layer = layers[lid]
         ff = layer.feed_forward
         if wo_out is None:
-            part = layer.attention(full, positions, fb, skip_all_reduce=True).contiguous()
+            part = layer.attention(
+                full, positions, fb, skip_all_reduce=True
+            ).contiguous()
         else:
-            a = layer.attention(full, positions, fb, skip_all_reduce=True, before_wo=True)
+            a = layer.attention(
+                full, positions, fb, skip_all_reduce=True, before_wo=True
+            )
             part = _wide.project(layer.attention.wo, a, wo_out)
         x = torch.empty((R, H), dtype=torch.bfloat16, device=res.device)
         defer = bool(early and (over or cfg["side"]))
-        res = _boundary(cfg["am"], INLINE, cfg["c"], part, None, None, res, layer.post_attention_norm,
-                        layer.post_attention_residual, layer.ffn_norm, x, 0, 0 if defer else bar, flags)
+        res = _boundary(
+            cfg["am"],
+            INLINE,
+            cfg["c"],
+            part,
+            None,
+            None,
+            res,
+            layer.post_attention_norm,
+            layer.post_attention_residual,
+            layer.ffn_norm,
+            x,
+            0,
+            0 if defer else bar,
+            flags,
+        )
         xs = st.view(0, n)
         if TAP is not None:
             TAP("ares", lid, res)
             TAP("x", lid, x)
         off2 = (2 if lid == last else 1) * st.region
         k = caps.index(lid) if lid in caps else -1
-        tail = (layer.post_ffn_norm, layer.post_ffn_residual, nxt_norms[lid], None, off2, bar, flags,
-                (aux_off, k, K) if k >= 0 else (0, 0, 0))
+        tail = (
+            layer.post_ffn_norm,
+            layer.post_ffn_residual,
+            nxt_norms[lid],
+            None,
+            off2,
+            bar,
+            flags,
+            (aux_off, k, K) if k >= 0 else (0, 0, 0),
+        )
         sw = ff.shared_expert_output_norm.scale
         eps = layer.post_ffn_norm.eps
         if over:
@@ -706,11 +912,20 @@ def forward(model, input_ids, positions, fb, cfg):
 # ------------------------------------------------------------------ first-use checks
 def _iv(t):
     t = t.contiguous()
-    return t.view({1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}[t.element_size()])
+    return t.view(
+        {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}[
+            t.element_size()
+        ]
+    )
 
 
 def ndiff(a, b):
-    assert a.shape == b.shape and a.dtype == b.dtype, (a.shape, b.shape, a.dtype, b.dtype)
+    assert a.shape == b.shape and a.dtype == b.dtype, (
+        a.shape,
+        b.shape,
+        a.dtype,
+        b.dtype,
+    )
     return int((_iv(a) != _iv(b)).sum())
 
 
@@ -724,10 +939,17 @@ def _stock_two_shot(n):
 
     st = _state
     grp, ca = st.grp, getattr(st.grp, "ca_comm", None)
-    if not isinstance(ca, CustomAllReduceV2) or ca.disabled or ca.forced_algo is not None:
+    if (
+        not isinstance(ca, CustomAllReduceV2)
+        or ca.disabled
+        or ca.forced_algo is not None
+    ):
         return False
     probe = torch.zeros((n, H), dtype=torch.bfloat16, device=st.dev)
-    if grp._can_use_flashinfer_allreduce(probe) or grp._resolve_outplace_all_reduce_method(probe) != "ca":
+    if (
+        grp._can_use_flashinfer_allreduce(probe)
+        or grp._resolve_outplace_all_reduce_method(probe) != "ca"
+    ):
         return False
     for g in (False, True):
         ch = choose_algo(ca.config, n * ROW, can_use_graph=g)
@@ -759,7 +981,12 @@ def stock_attn(model, fb, layer, part, res):
     bd = (layer.post_attention_norm, layer.post_attention_residual, layer.ffn_norm)
     comm = model._ar_norm_comm(fb, n)
     if comm is not None:
-        return (*E._ar_norm_boundary(comm, part, res, *bd, 0 < E._AR_NORM_TWO_SHOT_ATTN <= n), None)
+        return (
+            *E._ar_norm_boundary(
+                comm, part, res, *bd, 0 < E._AR_NORM_TWO_SHOT_ATTN <= n
+            ),
+            None,
+        )
     tot = _state.grp.all_reduce(part.clone())
     return (*E._blend(tot, res, *bd), tot)
 
@@ -770,8 +997,13 @@ def stock_moe(model, fb, layer, nxt, part, routed, res):
     E = _state.E
     comm = model._shared_split_comm(fb, part.shape[0])
     if comm is not None:
-        push.ergo_shared_partial_push(comm, part, num_ctas=E._SHARED_AR_SPLIT_PUSH_CTAS,
-                                      num_threads=E._SHARED_AR_SPLIT_PUSH_THREADS, delay_ns=0)
+        push.ergo_shared_partial_push(
+            comm,
+            part,
+            num_ctas=E._SHARED_AR_SPLIT_PUSH_CTAS,
+            num_threads=E._SHARED_AR_SPLIT_PUSH_THREADS,
+            delay_ns=0,
+        )
         return (*layer._split_megamoe_boundary(comm, routed, res, nxt), None)
     tot = _state.grp.all_reduce(part.clone())
     return (*layer._moe_blend(tot, routed, torch.bfloat16, res, nxt), tot)
@@ -813,11 +1045,27 @@ def edge_inputs(n, seed=0):
     return part.to(torch.bfloat16), res, routed.to(torch.bfloat16)
 
 
-def compare(model, fb, lid, part, res, routed, mode, c=4, c2=4, flags=0, variants=("pushed", "pre", "inline")):
+def compare(
+    model,
+    fb,
+    lid,
+    part,
+    res,
+    routed,
+    mode,
+    c=4,
+    c2=4,
+    flags=0,
+    variants=("pushed", "pre", "inline"),
+):
     """{name: (differing, compared)} of this rank's rows against the stock boundaries."""
     st = _state
     layer = model.layers[lid]
-    nxt = model.layers[lid + 1].attention_norm if lid + 1 < len(model.layers) else model.norm
+    nxt = (
+        model.layers[lid + 1].attention_norm
+        if lid + 1 < len(model.layers)
+        else model.norm
+    )
     n = part.shape[0]
     R = n // W
     s = slice(st.rank * R, (st.rank + 1) * R)
@@ -832,8 +1080,23 @@ def compare(model, fb, lid, part, res, routed, mode, c=4, c2=4, flags=0, variant
     lres = res[s].contiguous()
     r1, y1, tot = stock_attn(model, fb, layer, part, res)
     y, raw = torch.empty_like(y1[s]), torch.empty_like(y1[s])
-    o = _boundary(am, INLINE, c, part, None, None, lres, layer.post_attention_norm, layer.post_attention_residual,
-                  layer.ffn_norm, y, 0, 2, flags, raw=raw)
+    o = _boundary(
+        am,
+        INLINE,
+        c,
+        part,
+        None,
+        None,
+        lres,
+        layer.post_attention_norm,
+        layer.post_attention_residual,
+        layer.ffn_norm,
+        y,
+        0,
+        2,
+        flags,
+        raw=raw,
+    )
     add("attn_res", r1[s], o)
     add("attn_x", y1[s], y)
     add("attn_all", y1, st.view(0, n))
@@ -845,7 +1108,16 @@ def compare(model, fb, lid, part, res, routed, mode, c=4, c2=4, flags=0, variant
     lrt = routed[s].contiguous()
     aux = (3 * st.region, 1, 2)
     for v in variants:
-        tail = (layer.post_ffn_norm, layer.post_ffn_residual, nxt, None, st.region, 2, flags, aux)
+        tail = (
+            layer.post_ffn_norm,
+            layer.post_ffn_residual,
+            nxt,
+            None,
+            st.region,
+            2,
+            flags,
+            aux,
+        )
         if v == "inline":
             o = _boundary(mm_, INLINE, c2, part, lrt, sw, lres, *tail, raw=raw)
         else:
@@ -854,7 +1126,11 @@ def compare(model, fb, lid, part, res, routed, mode, c=4, c2=4, flags=0, variant
             o = _finish(sent, lrt, sw, lres, cfg, tail, raw=raw)
         add(f"moe_{v}_res", r2[s], o)
         add(f"moe_{v}_all", y2, st.view(st.region, n))
-        add(f"moe_{v}_aux", r2.to(torch.bfloat16), st.view(3 * st.region, n, 2 * H)[:, H:])
+        add(
+            f"moe_{v}_aux",
+            r2.to(torch.bfloat16),
+            st.view(3 * st.region, n, 2 * H)[:, H:],
+        )
         if tot is not None:
             add(f"moe_{v}_raw", tot[s], raw)
     torch.cuda.synchronize()
@@ -894,20 +1170,26 @@ def compare_r2(model, fb, lid, part, res, routed, mode, c=4, c2=4, flags=0):
     am, mm_ = mode
     # attention
     bd = (layer.post_attention_norm, layer.post_attention_residual)
-    o = _boundary(am, INLINE, c, part, None, None, lres, *bd, one, None, 0, 2, 64, raw=raw)
+    o = _boundary(
+        am, INLINE, c, part, None, None, lres, *bd, one, None, 0, 2, 64, raw=raw
+    )
     r2 = raw.view(torch.float32)[0, 0].clone()
     nw = NS(weight=_midpoint_weights(o[0], r2), eps=one.eps)
     E = st.E
     comm = model._ar_norm_comm(fb, n)
     if comm is not None:
-        ref = E._ar_norm_boundary(comm, part, res, *bd, nw, 0 < E._AR_NORM_TWO_SHOT_ATTN <= n)[1]
+        ref = E._ar_norm_boundary(
+            comm, part, res, *bd, nw, 0 < E._AR_NORM_TWO_SHOT_ATTN <= n
+        )[1]
     else:
         ref = E._blend(st.grp.all_reduce(part.clone()), res, *bd, nw)[1]
     _boundary(am, INLINE, c, part, None, None, lres, *bd, nw, None, 0, 2, flags)
     out["r2_attn"] = [ndiff(ref[s], st.view(0, n)[s]), ref[s].numel()]
     # MoE
     bd = (layer.post_ffn_norm, layer.post_ffn_residual)
-    o = _boundary(mm_, INLINE, c2, part, lrt, sw, lres, *bd, one, None, st.region, 2, 64, raw=raw)
+    o = _boundary(
+        mm_, INLINE, c2, part, lrt, sw, lres, *bd, one, None, st.region, 2, 64, raw=raw
+    )
     r2 = raw.view(torch.float32)[0, 0].clone()
     nw = NS(weight=_midpoint_weights(o[0], r2), eps=one.eps)
     ref = stock_moe(model, fb, layer, nw, part, routed, res)[1]
@@ -920,14 +1202,27 @@ def _check_shape(model, fb, n, cfg):
     st = _state
     mode = stock_mode(model, fb, n)
     if st.total(mode is None):
-        logger.warning("Ergo exact SP verify: %d rows stay replicated (stock path not reproduced)", n)
+        logger.warning(
+            "Ergo exact SP verify: %d rows stay replicated (stock path not reproduced)",
+            n,
+        )
         st.report.append(dict(n=n, mode=None))
         return False
     acc = {}
     for i, lid in enumerate((st.first, len(model.layers) // 2, len(model.layers) - 1)):
         part, res, routed = edge_inputs(n, i)
-        for k, (d, t) in compare(model, fb, lid, part, res, routed, mode, cfg["c"], cfg["c2"],
-                                 variants=("pushed", "pre")).items():
+        for k, (d, t) in compare(
+            model,
+            fb,
+            lid,
+            part,
+            res,
+            routed,
+            mode,
+            cfg["c"],
+            cfg["c2"],
+            variants=("pushed", "pre"),
+        ).items():
             a = acc.setdefault(k, [0, 0])
             a[0] += d
             a[1] += t
@@ -941,16 +1236,25 @@ def _check_shape(model, fb, n, cfg):
             routed = st.rnd(900 + i, 1, H)
             part, res, routed = (t.expand(n, H) for t in (part, res, routed))
             lid = st.first + (i * 7) % (len(model.layers) - st.first)
-            for k, (d, t) in compare_r2(model, fb, lid, part, res, routed, mode, cfg["c"], cfg["c2"]).items():
+            for k, (d, t) in compare_r2(
+                model, fb, lid, part, res, routed, mode, cfg["c"], cfg["c2"]
+            ).items():
                 a = acc.setdefault(k, [0, 0])
                 a[0] += d
                 a[1] += t
     bad = st.total(sum(d for d, _ in acc.values()))
     words = st.total(sum(t for _, t in acc.values()))
-    st.report.append(dict(n=n, mode=mode, c=[cfg["c"], cfg["c2"]], bad=bad, words=words, r=acc))
+    st.report.append(
+        dict(n=n, mode=mode, c=[cfg["c"], cfg["c2"]], bad=bad, words=words, r=acc)
+    )
     (logger.warning if bad else logger.info)(
-        "Ergo exact SP verify check: %d rows, modes %s, %d of %d words differ%s", n, mode, bad, words,
-        " -> replicated path" if bad else "")
+        "Ergo exact SP verify check: %d rows, modes %s, %d of %d words differ%s",
+        n,
+        mode,
+        bad,
+        words,
+        " -> replicated path" if bad else "",
+    )
     if bad and not (DIAG is not None and getattr(DIAG, "force", False)):
         return False
     return mode
@@ -977,11 +1281,22 @@ def _check_gemm(n, cfg):
             bad += ndiff(ref, got)
             words += ref.numel()
     except Exception:  # noqa: BLE001
-        logger.exception("Ergo exact SP verify: shared expert beside MegaMoE failed at %d rows", n)
+        logger.exception(
+            "Ergo exact SP verify: shared expert beside MegaMoE failed at %d rows", n
+        )
         err = 1
     bad, words = st.total(bad + err), st.total(words)
-    st.report.append(dict(n=n, over=cfg["over"], g=cfg["g"], tile=cfg["tile"], bad=bad, words=words))
+    st.report.append(
+        dict(n=n, over=cfg["over"], g=cfg["g"], tile=cfg["tile"], bad=bad, words=words)
+    )
     (logger.warning if bad else logger.info)(
         "Ergo exact SP verify shared expert check: %d rows, over %d, %d SMs, tile %d: %d of %d words differ%s",
-        n, cfg["over"], cfg["g"], cfg["tile"], bad, words, " -> serial" if bad else "")
+        n,
+        cfg["over"],
+        cfg["g"],
+        cfg["tile"],
+        bad,
+        words,
+        " -> serial" if bad else "",
+    )
     return bad == 0

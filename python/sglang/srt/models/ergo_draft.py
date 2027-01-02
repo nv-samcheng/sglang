@@ -39,10 +39,21 @@ DEFAULTS = dict(
     walk_max=256,
     fused_max=16,
     fused_fma=3,  # up to this many requests the fused walk uses FMAs
-    qkv_min=1, qkv_max=512, qkv_split=0,
-    o_min=1, o_max=256, o_early=None, o_split=0,
-    up_min=1, up_max=512, up_early=None, up_split=0,
-    down_min=1, down_max=256, down_early=None, down_split=0,
+    qkv_min=1,
+    qkv_max=512,
+    qkv_split=0,
+    o_min=1,
+    o_max=256,
+    o_early=None,
+    o_split=0,
+    up_min=1,
+    up_max=512,
+    up_early=None,
+    up_split=0,
+    down_min=1,
+    down_max=256,
+    down_early=None,
+    down_split=0,
 )
 HIDDEN, VOCAB, WIDTH, RANK = 8192, 262144, 32768, 256
 FUSED_CAP = 32
@@ -54,7 +65,9 @@ def _parse(s):
         return frozenset(TUNED if s == "1" else ALL)
     got = frozenset(p for p in s.split(",") if p and p != "0")
     if got - set(ALL):
-        raise ValueError(f"SGLANG_OPT_ERGO_DRAFT: unknown stages {sorted(got - set(ALL))}")
+        raise ValueError(
+            f"SGLANG_OPT_ERGO_DRAFT: unknown stages {sorted(got - set(ALL))}"
+        )
     return got
 
 
@@ -96,7 +109,9 @@ def _rel(a, b):
 
 
 def _differ(a, b):
-    return int((a.contiguous().view(torch.int16) != b.contiguous().view(torch.int16)).sum())
+    return int(
+        (a.contiguous().view(torch.int16) != b.contiguous().view(torch.int16)).sum()
+    )
 
 
 class _Draft:
@@ -109,7 +124,9 @@ class _Draft:
         self.model = weakref.proxy(model)
         self.lease = lease = model._ar_norm_lease
         c = get_all_reduce_config(lease.world_size)
-        self.comm = lease.get_communicator(push_blocks=c.num_push_blocks, pull_blocks=c.num_pull_blocks)
+        self.comm = lease.get_communicator(
+            push_blocks=c.num_push_blocks, pull_blocks=c.num_pull_blocks
+        )
         self.pg = lease.group  # the attention-TP group under attention DP
         slot = lease.capacity.push_slot_bytes
         self.ar_cap = slot // (2 * HIDDEN * 2) * 8
@@ -122,7 +139,9 @@ class _Draft:
             self.k = load_jit(
                 "ergo_draft_v2",
                 cuda_files=["distributed/fused_all_reduce/push/ergo_draft.cuh"],
-                cuda_wrappers=[(n, f"ergo_draft::Kernels::{n}") for n in ("ar_norm", "embed_norm")],
+                cuda_wrappers=[
+                    (n, f"ergo_draft::Kernels::{n}") for n in ("ar_norm", "embed_norm")
+                ],
             )
         if "ar" in STAGES:
             self.ar = self._check_ar()
@@ -181,7 +200,9 @@ class _Draft:
             bad += _differ(self.ar_norm(x, r, norm, c, 1)[1], ref)
         ok = _all_ok(self.pg, bad == 0)
         if not ok:
-            logger.warning("Ergo draft: all-reduce self-check failed (%d), keeping stock", bad)
+            logger.warning(
+                "Ergo draft: all-reduce self-check failed (%d), keeping stock", bad
+            )
         return ok
 
     # ---- embedding ----
@@ -196,7 +217,9 @@ class _Draft:
     def _setup_embed(self):
         from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
         from sglang.srt.runtime_context import get_spec
-        from sglang.srt.speculative.dspark_components.dspark_config import resolve_runtime_config
+        from sglang.srt.speculative.dspark_components.dspark_config import (
+            resolve_runtime_config,
+        )
 
         m, e = self.model, self.model.embed_tokens
         w = getattr(e, "weight", None)
@@ -204,7 +227,8 @@ class _Draft:
             type(e) is VocabParallelEmbedding
             and m._embed_cast_dtype == torch.bfloat16
             and e.tp_size == 8
-            and list(e.tp_group.ranks) == torch.distributed.get_process_group_ranks(self.pg)
+            and list(e.tp_group.ranks)
+            == torch.distributed.get_process_group_ranks(self.pg)
             and e.output_dtype is None
             and w.dtype == torch.float32
             and tuple(w.shape) == (WIDTH, HIDDEN)
@@ -231,7 +255,12 @@ class _Draft:
             self.hot_id = -1
         if not 0 <= self.hot_id < VOCAB:
             self.hot_id = -1
-        self.hot = e(torch.tensor([max(self.hot_id, 0)], device=self.dev)).bfloat16().view(-1).contiguous()
+        self.hot = (
+            e(torch.tensor([max(self.hot_id, 0)], device=self.dev))
+            .bfloat16()
+            .view(-1)
+            .contiguous()
+        )
         g = torch.Generator().manual_seed(0)
         ids = torch.randint(0, VOCAB, (70,), generator=g)
         ids[1::7] = max(self.hot_id, 0)
@@ -239,7 +268,9 @@ class _Draft:
         ids = ids.to(self.dev)
         ref = e(ids).bfloat16()
         out, res = self.embed_norm(ids)
-        _, res1 = self.embed_norm(torch.full((14,), max(self.hot_id, 0), device=self.dev))
+        _, res1 = self.embed_norm(
+            torch.full((14,), max(self.hot_id, 0), device=self.dev)
+        )
         ok = (_differ(res, ref) == 0 and _differ(res1, self.hot.expand(14, -1)) == 0
               and _rel(out, m.layers[0].input_layernorm(ref.clone())) < 5e-3)  # fmt: skip
         ok = _all_ok(self.pg, ok)
@@ -253,10 +284,16 @@ class _Draft:
 
         cfg = CFG
         m, rows, on = self.model, ids.shape[0], cfg["on"]
-        ar = ("ar" in on and self.ar and max(1, cfg["ar_min"]) <= rows <= min(cfg["ar_max"], self.ar_cap))
+        ar = (
+            "ar" in on
+            and self.ar
+            and max(1, cfg["ar_min"]) <= rows <= min(cfg["ar_max"], self.ar_cap)
+        )
         embed = ("embed" in on and self.embed and 0 < rows <= min(cfg["embed_max"], self.embed_cap)
                  and ids.dim() == 1 and ids.is_contiguous() and ids.dtype in (torch.int32, torch.int64))  # fmt: skip
-        proj = self.proj if self.proj is not None and any(p in on for p in PROJ) else None
+        proj = (
+            self.proj if self.proj is not None and any(p in on for p in PROJ) else None
+        )
         if not (ar or embed or proj) or get_forward().sp_active:
             return None
         layers = m.layers
@@ -280,7 +317,9 @@ class _Draft:
                 for i, layer in enumerate(layers):
                     if i:
                         x, res = layer.input_layernorm(x, res)
-                    x, res = layer.post_attention_layernorm(layer.self_attn(positions, x, fb), res)
+                    x, res = layer.post_attention_layernorm(
+                        layer.self_attn(positions, x, fb), res
+                    )
                     x = layer.mlp(x)
                 return m.norm(x, res)[0]
             from sglang.kernels.ops.communication.fused_all_reduce import push
@@ -293,11 +332,15 @@ class _Draft:
 
         for i, layer in enumerate(layers):
             attn, mlp = layer.self_attn, layer.mlp
-            partial = None if proj is None else proj.attention(cfg, attn, positions, x, fb)
+            partial = (
+                None if proj is None else proj.attention(cfg, attn, positions, x, fb)
+            )
             if partial is None:
                 attn.skip_o_proj_all_reduce = True
                 try:
-                    partial = attn(positions=positions, hidden_states=x, forward_batch=fb)
+                    partial = attn(
+                        positions=positions, hidden_states=x, forward_batch=fb
+                    )
                 finally:
                     attn.skip_o_proj_all_reduce = False
             x, res = boundary(partial, res, layers[i].post_attention_layernorm)
@@ -308,12 +351,18 @@ class _Draft:
                     partial = mlp(x)
                 finally:
                     mlp.skip_down_all_reduce = False
-            x, res = boundary(partial, res, layers[i + 1].input_layernorm if i + 1 < len(layers) else m.norm)
+            x, res = boundary(
+                partial,
+                res,
+                layers[i + 1].input_layernorm if i + 1 < len(layers) else m.norm,
+            )
         return x
 
     # ---- Markov walk ----
     def _walk_ok(self):
-        from sglang.srt.distributed.device_communicators.vocab_gather import NVLinkVocabGather
+        from sglang.srt.distributed.device_communicators.vocab_gather import (
+            NVLinkVocabGather,
+        )
         from sglang.srt.models.dspark import VanillaMarkov
 
         h = getattr(self.model, "markov_head", None)
@@ -341,7 +390,9 @@ class _FusedWalk:
 
     def __init__(self, st, gamma):
         from sglang.kernels.jit.utils import load_jit
-        from sglang.srt.distributed.device_communicators.symm_workspace import SymmetricBuffer
+        from sglang.srt.distributed.device_communicators.symm_workspace import (
+            SymmetricBuffer,
+        )
 
         self.gamma, self.rank, self.dev, self.ok = gamma, st.lease.rank, st.dev, False
         h = st.model.markov_head
@@ -357,13 +408,17 @@ class _FusedWalk:
         # A grid that needs 128 SMs at once cannot share the GPU with a concurrent prefill.
         fits = fits and not os.environ.get("SGLANG_OPT_ERGO_PD_OVERLAP")
         if not _all_ok(st.pg, fits and st.lease.has_multicast):
-            logger.warning("Ergo draft: fused walk off (kernel or multicast unavailable)")
+            logger.warning(
+                "Ergo draft: fused walk off (kernel or multicast unavailable)"
+            )
             return
         shape = (FUSED_CAP, gamma, 256)
         self.buf = SymmetricBuffer(st.pg, self.dev, FUSED_CAP * gamma * 256 * 8)
         self.box = self.buf.slabs[self.rank].view(torch.int64).view(shape)
         self.calls = torch.zeros(FUSED_CAP, dtype=torch.int64, device=self.dev)
-        self.ok = _all_ok(st.pg, bool(self.buf.multicast_ptr)) and self._check(st, h.vocab_shard)
+        self.ok = _all_ok(st.pg, bool(self.buf.multicast_ptr)) and self._check(
+            st, h.vocab_shard
+        )
 
     def __call__(self, base, anchor, temps, key, offset, out, tokens, fma=3):
         self.k.run(anchor, self.w1, self.w2, base.contiguous(), out, temps, offset, self.calls, self.box,
@@ -377,15 +432,21 @@ class _FusedWalk:
         c = torch.Generator(device=self.dev).manual_seed(5)
         ok, worst, same, seen = True, 0.0, 0, 0
         for bs, fma in ((3, 3), (3, 0), (11, 3), (2, 3), (3, 3)):
-            base = (torch.randn(bs, self.gamma, WIDTH, device=self.dev, generator=g) * 3).bfloat16()
-            ids = torch.randint(0, VOCAB, (bs, self.gamma), device=self.dev, generator=c)
+            base = (
+                torch.randn(bs, self.gamma, WIDTH, device=self.dev, generator=g) * 3
+            ).bfloat16()
+            ids = torch.randint(
+                0, VOCAB, (bs, self.gamma), device=self.dev, generator=c
+            )
             temps = torch.full((bs,), 0.8, device=self.dev)
             temps[0] = 0.0
             res = []
             for fused in (False, True):
                 off = torch.full((1,), 77, dtype=torch.int64, device=self.dev)
                 out = torch.full_like(base, float("nan"))
-                tok = torch.full((bs, self.gamma), -1, dtype=torch.int64, device=self.dev)
+                tok = torch.full(
+                    (bs, self.gamma), -1, dtype=torch.int64, device=self.dev
+                )
                 if fused:
                     self(base, ids[:, 0], temps, 0x1234567890AB, off, out, tok, fma)
                 else:
@@ -395,7 +456,9 @@ class _FusedWalk:
             (t0, o0, n0), (t1, o1, n1) = res
             eq = t0 == t1
             # Compare each step whose earlier tokens agree.
-            live = torch.cat([torch.ones_like(eq[:, :1]), eq[:, :-1].int().cumprod(1).bool()], 1)
+            live = torch.cat(
+                [torch.ones_like(eq[:, :1]), eq[:, :-1].int().cumprod(1).bool()], 1
+            )
             err = _rel(o1[live], o0[live])
             worst = max(worst, err)
             same, seen = same + int(eq[live].sum()), seen + int(live.sum())
