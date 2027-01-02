@@ -32,6 +32,13 @@ GENERAL_PLUGINS_GROUP = "sglang.srt.plugins"
 _plugins_loaded = False
 
 
+def _check_strict_runtime() -> None:
+    if envs.SGLANG_PLUGINS.get():
+        raise RuntimeError("Ergo strict runtime disallows SGLANG_PLUGINS")
+    if HookRegistry._hooks or HookRegistry._patched:
+        raise RuntimeError("Ergo strict runtime disallows registered hooks")
+
+
 def load_plugins_by_group(
     group: str,
     excluded_dists: set[str] | None = None,
@@ -48,6 +55,10 @@ def load_plugins_by_group(
     Returns:
         Dictionary mapping plugin name to ``(callable, dist_name)``.
     """
+    if ERGO_STRICT_RUNTIME and group == GENERAL_PLUGINS_GROUP:
+        _check_strict_runtime()
+        return {}
+
     # SGLANG_PLUGINS whitelist (comma-separated plugin names)
     allowed_set: set[str] | None = None
     allowed_str = envs.SGLANG_PLUGINS.get()
@@ -76,10 +87,6 @@ def load_plugins_by_group(
                 dist_name,
             )
             continue
-        if ERGO_STRICT_RUNTIME and group == GENERAL_PLUGINS_GROUP:
-            raise RuntimeError(
-                f"Ergo strict runtime disallows general plugin {ep.name}"
-            )
         try:
             func = ep.load()
             plugins[ep.name] = (func, dist_name)
@@ -121,6 +128,10 @@ def load_plugins():
     This should be called early in every process (main, engine core, workers).
     """
     global _plugins_loaded
+    if ERGO_STRICT_RUNTIME:
+        # Kernel wheels can advertise unrelated plugins. Never import them or apply hooks.
+        _check_strict_runtime()
+        return
     if _plugins_loaded:
         return
     _plugins_loaded = True
@@ -141,7 +152,5 @@ def load_plugins():
         finally:
             _current_plugin_source.reset(token)
 
-    if ERGO_STRICT_RUNTIME and (HookRegistry._hooks or HookRegistry._patched):
-        raise RuntimeError("Ergo strict runtime disallows registered hooks")
     # Apply all registered hooks (idempotent — already-patched targets are skipped).
     HookRegistry.apply_hooks()
