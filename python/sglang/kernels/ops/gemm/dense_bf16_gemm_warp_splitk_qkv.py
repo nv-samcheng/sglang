@@ -802,15 +802,15 @@ class CpAsyncWarpSplitKQkvKernel(CpAsyncWarpSplitKKernel):
                                     )
                     else:
                         for i in cutlass.range_constexpr(self.epi_tokens):
-                            row = epi_first + i
+                            q_row = epi_first + i
                             valid = cutlass.Int32(1)
-                            if row > epi_last_row:
-                                row = epi_last_row
+                            if q_row > epi_last_row:
+                                q_row = epi_last_row
                                 valid = cutlass.Int32(0)
                             for j in cutlass.range_constexpr(4):
                                 col = head * HEAD_DIM + j * 32 + lane_idx
                                 _store_bf16_pred(
-                                    q_out.iterator + q_out.layout((row, col)),
+                                    q_out.iterator + q_out.layout((q_row, col)),
                                     r[i * 4 + j],
                                     valid,
                                 )
