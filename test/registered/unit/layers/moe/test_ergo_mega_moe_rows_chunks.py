@@ -27,14 +27,20 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestErgoMegaMoeRowsChunks(CustomTestCase):
-    def _run(self, rows, num_real_rows, capacity):
+    def _run(self, rows, num_real_rows, capacity, live_rows=None):
         hidden = 8
         x = torch.arange(rows * hidden, dtype=torch.float32).view(rows, hidden) + 1
         module = SimpleNamespace(experts=SimpleNamespace(_mega_moe_weights_built=True))
         buf = SimpleNamespace(num_max_tokens_per_rank=capacity, routed=None)
         routes = []
 
-        def fake_route(module_, buf_, part):
+        def fake_route(module_, buf_, part, *, num_token_non_padded):
+            if live_rows is None:
+                self.assertIsNone(num_token_non_padded)
+            else:
+                remaining = max(0, live_rows.item() - len(routes) * capacity)
+                self.assertEqual(num_token_non_padded.item(), remaining)
+                part = part[:remaining]
             # The buffer rows past len(part) get no routes: a zero output row.
             routes.append(part.shape[0])
             buf_.routed = torch.zeros(capacity, part.shape[1])
@@ -49,10 +55,21 @@ class TestErgoMegaMoeRowsChunks(CustomTestCase):
             patch.object(ergo_mega_moe, "_route_into_buffer", fake_route),
             patch.object(ergo_mega_moe, "_launch", fake_launch),
         ):
-            out = ergo_mega_moe.forward_ergo_mega_moe_rows(module, x, num_real_rows)
+            out = ergo_mega_moe.forward_ergo_mega_moe_rows(
+                module, x, num_real_rows, live_rows
+            )
         expected = x * 2
         expected[num_real_rows:] = 0
+        if live_rows is not None:
+            expected[live_rows.item() :] = 0
         return out, expected, routes
+
+    def test_replay_bound_is_relative_to_each_chunk(self):
+        out, expected, routes = self._run(
+            10, 10, 4, torch.tensor([5], dtype=torch.int32)
+        )
+        self.assertEqual(routes, [4, 1, 0])
+        torch.testing.assert_close(out, expected)
 
     def test_rows_above_capacity_run_every_chunk(self):
         # TP4 chunked prefill 16384 -> 4096 rows per rank > capacity 3840.
@@ -96,7 +113,7 @@ class TestErgoFusedGate(CustomTestCase):
         rows = Mock(shape=(live, 8192), is_cuda=True, dtype=torch.bfloat16)
         logits = Mock(shape=(live, 256), dtype=torch.float32)
         bias = Mock(shape=(256,), dtype=torch.float32)
-        module = Mock()
+        module = Mock(replica_plan=None, replica_votes=None)
         module.compute_router_logits.return_value = logits
         router = module.topk_router
         router.enable_waterfill = False

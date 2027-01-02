@@ -18,7 +18,8 @@ register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 class TestErgoDpFusedGate(CustomTestCase):
     def _route(self, dp, ep=16, launch=4):
-        stock, fused, module = Mock(), Mock(), Mock()
+        stock, fused = Mock(), Mock()
+        module = Mock(replica_plan=None, replica_votes=None)
         rows = Mock(shape=(launch, 8192), is_cuda=True, dtype=torch.bfloat16)
         module.compute_router_logits.return_value = Mock(
             shape=(launch, 256), dtype=torch.float32
