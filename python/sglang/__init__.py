@@ -14,13 +14,6 @@ from sglang.srt.environ import (
 
 _redirect_third_party_caches()
 
-from sglang.srt.environ import envs as _envs
-
-if _envs.SGLANG_OPT_ERGO_MEGA_MOE_DG_TUNE.get():
-    from sglang.srt.ergo_dg_overlay import install as _install_ergo_dg_overlay
-
-    _install_ergo_dg_overlay()
-
 from sglang._logging_once import install_logging_once as _install_logging_once
 
 _install_logging_once()

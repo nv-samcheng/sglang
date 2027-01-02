@@ -31,7 +31,6 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 from sglang.kernels.ops.attention.utils import canonicalize_stride
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention import (
-    trtllm_mha_prims_ts_early,
     trtllm_mha_prims_ts_fi,
 )
 from sglang.srt.layers.attention.base_attn_backend import (
@@ -1027,8 +1026,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             else ()
         )
         # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_EARLY_TRIGGER: release the PDL dependents right
-        # after the acquire (FlashInfer patch 0004's config field when present, else
-        # trtllm_mha_prims_ts_early on stock FlashInfer).
+        # after the acquire in the packaged Mega kernels.
         early_trigger = envs.SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_EARLY_TRIGGER.get()
         early_mode = ""
         if early_trigger:
@@ -1039,19 +1037,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     "acquire): Prims-TS keeps its tail release."
                 )
                 early_trigger = False
-            elif trtllm_mha_prims_ts_early.config_has_field():
-                launch_fields += (("early_launch_dependents", True),)
-                early_trigger, early_mode = False, "FlashInfer early_launch_dependents"
-            elif why := trtllm_mha_prims_ts_early.supported():
-                logger.warning(
-                    "SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_EARLY_TRIGGER: the early release "
-                    "cannot be applied to this FlashInfer (%s); Prims-TS keeps plain "
-                    "PDL with its tail release.",
-                    why,
-                )
-                early_trigger = False
             else:
-                early_mode = "sglang release after the PDL acquire"
+                early_mode = "Mega release after the PDL acquire"
         families: dict[str, PrimsTSFamily] = {}
         skipped: set[str] = set()  # families not planned here (logged once)
         for module in model_runner.model.modules():

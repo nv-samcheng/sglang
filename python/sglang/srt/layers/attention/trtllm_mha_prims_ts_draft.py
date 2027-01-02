@@ -153,26 +153,24 @@ class PackedDraft:
             mask_type="causal",
             window_left=fam.window_left,
         )
-        with owner._forced(fam, vrows, qcap):
-            # Workspace sizing selects packed mode from a concrete indptr.
-            # This synthetic one is used outside capture only, never at launch.
-            offsets = (
-                torch.arange(vrows + 1, device=owner.device, dtype=torch.int32) * qcap
-            )
-            size = owner._prims_ts.get_prims_ts_batch_decode_workspace_size(
-                *args, qo_indptr=offsets, device=owner.device, **kwargs
-            )
-            if size_only:
-                return size
-            workspace = owner._ensure_workspace(size)
-            wrapper = owner._prims_ts.BatchDecodePagedTSWrapper("HND")
-            wrapper.plan(
-                owner.device,
-                *args,
-                packed_query=True,
-                workspace_buffer=workspace,
-                **kwargs,
-            )
+        kwargs["decode_policy"] = owner._policy(fam, vrows, qcap)
+        # Workspace sizing selects packed mode from a concrete indptr.
+        # This synthetic one is used outside capture only, never at launch.
+        offsets = torch.arange(vrows + 1, device=owner.device, dtype=torch.int32) * qcap
+        size = owner._prims_ts.get_prims_ts_batch_decode_workspace_size(
+            *args, qo_indptr=offsets, device=owner.device, **kwargs
+        )
+        if size_only:
+            return size
+        workspace = owner._ensure_workspace(size)
+        wrapper = owner._prims_ts.BatchDecodePagedTSWrapper("HND")
+        wrapper.plan(
+            owner.device,
+            *args,
+            packed_query=True,
+            workspace_buffer=workspace,
+            **kwargs,
+        )
         state = wrapper.plan_state
         cfg = state.config
         if not (

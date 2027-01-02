@@ -1826,9 +1826,8 @@ class Envs:
     # and its standalone split reducer release their PDL dependents (the o_proj GEMM,
     # which loads its whole weight slice into its SMEM ring before its
     # griddepcontrol.wait) right after their own acquire instead of at their tails, so
-    # the o_proj weights stream during the attention. FlashInfer patch 0004's
-    # early_launch_dependents when the installed FlashInfer has it, else applied from
-    # sglang at compile time (trtllm_mha_prims_ts_early). The dependents still wait
+    # the o_proj weights stream during the attention. The Mega Prims-TS planner
+    # specializes early_launch_dependents per plan. The dependents still wait
     # for the attention grid to complete: same bits.
     SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_EARLY_TRIGGER = EnvBool(False)
     # "1": the SM103 BF16 sliding-window verify attention of one 8-row request
@@ -2218,11 +2217,11 @@ class Envs:
     # rows/rank; 19 vs 3 a further -2.3 to -4.3 us at 1-16 rows/rank.
     SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M = EnvInt(0)
     SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M_MAX_ROWS = EnvInt(16)
-    # Ergo TP8 decode: load DeepGEMM from a private copy whose MegaMoE header has
+    # Ergo TP8 decode: select DeepGEMM's packaged tp8-tuned MegaMoE kernel with
     # tuned register budgets and TMA cache hints for the EP8 kernel (256 or 320
     # experts, 3840-row capacity, SMALL_M=19), and extend the small-M range to
     # 96 rows per rank, where the eight-chunk combine keeps the grid barrier.
-    # No arithmetic changes. See srt/ergo_dg_overlay.py.
+    # No arithmetic changes. See srt/layers/moe/ergo_mega_moe.py.
     SGLANG_OPT_ERGO_MEGA_MOE_DG_TUNE = EnvBool(False)
     # Ergo MoE layers on DeepGEMM MegaMoE, decode / target verify with this rank's
     # slice in one launch: the routing front (router, top-k, MegaMoE pre-dispatch

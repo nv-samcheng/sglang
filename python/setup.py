@@ -23,6 +23,10 @@ Two filters can narrow the discovered set:
   "sglang.srt.rust_extensions._server". It is read directly from os.environ
   instead of sglang.srt.environ, which is not importable until the package is
   built.
+
+For offline builds with unchanged Rust sources, "prebuilt" packages the four
+native modules from SGLANG_PREBUILT_RUST_ROOT (the installed sglang package).
+The release builder must verify their provenance against the pinned image.
 """
 
 import json
@@ -33,7 +37,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from setuptools import setup
+from setuptools import Extension, setup
+from setuptools.command.build_ext import build_ext
 from setuptools.command.sdist import sdist
 
 try:
@@ -238,7 +243,33 @@ class Sdist(sdist):
             shutil.copyfile(target, destination)
 
 
-if build_rust is not None:
+if os.environ.get(_BUILD_RUST_EXTS_ENV, "").strip().lower() == "prebuilt":
+
+    class PrebuiltRust(build_ext):
+        """Use the build interpreter's ABI suffix and platform wheel tag."""
+
+        def build_extension(self, ext):
+            root = Path(os.environ["SGLANG_PREBUILT_RUST_ROOT"]).resolve(strict=True)
+            relative = Path(self.get_ext_filename(ext.name)).relative_to("sglang")
+            source = (root / relative).resolve(strict=True)
+            source.relative_to(root)
+            target = Path(self.get_ext_fullpath(ext.name))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+
+    setup(
+        cmdclass={"build_ext": PrebuiltRust, "sdist": Sdist},
+        ext_modules=[
+            Extension(name, sources=[])
+            for name in (
+                "sglang.srt.rust_extensions._bench",
+                "sglang.srt.rust_extensions._multimodal",
+                "sglang.srt.rust_extensions._server",
+                "sglang.srt.mem_cache.rust_tree_core.mem_cache",
+            )
+        ],
+    )
+elif build_rust is not None:
 
     class BuildRust(build_rust):
         """Build only the Rust extensions selected by SGLANG_BUILD_RUST_EXTS."""

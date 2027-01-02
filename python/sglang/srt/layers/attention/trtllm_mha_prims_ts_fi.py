@@ -1,15 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-"""FlashInfer Prims-TS decode internals that sglang's Prims-TS verify attention
-patches or reuses (FlashInfer >= 0.7.7: ``attention/prims_ts/variants/decode``).
-
-Everything here is a module object or a symbol looked up on it, never a copied
-function, so a patch made through it is the one FlashInfer calls: the planner
-imports ``make_decode_config`` lazily from ``kernel.selection``, the launch-spec
-and compiled-decode memos (``resolve_decode_launch_spec``,
-``get_compiled_decode``) are ``functools.cache``, and ``launch`` calls
-``build_and_load_attention_kernel`` as a module global.
-"""
+"""Read-only access to FlashInfer's Prims-TS decode helpers."""
 
 from __future__ import annotations
 
@@ -23,8 +14,6 @@ _DECODE = "flashinfer.attention.prims_ts.variants.decode"
 _MODULES = {
     "config": f"{_DECODE}.kernel.config",
     "selection": f"{_DECODE}.kernel.selection",
-    "kernel": f"{_DECODE}.kernel.kernel",
-    "launch": f"{_DECODE}.launch",
     "reduction": f"{_DECODE}.kernel.reduction",
     "constants": f"{_DECODE}.kernel.device.constants",
     "q_rows": f"{_DECODE}.kernel.device.q_rows",

@@ -1,55 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 """SGLANG_OPT_ERGO_QKV_LEADER_LOADS: dense_bf16_gemm_warp_splitk_qkv in which only
 the warp that runs the head epilogue loads its metadata (cache locations, RoPE
-rows, norm weights). The other compute warps never read those values. Derived
-from that module's source at first use, for the 16 x 8 tactic on sliding-window
-layers with a BF16 cache, and checked against it bit for bit."""
+rows, norm weights). The 16 x 8 BF16 sliding-window specialization must
+pass a bitwise comparison against the ordinary kernel before selection."""
 
 import functools
-import importlib.util
 import logging
-import sys
-import tempfile
-from pathlib import Path
 
 import torch
+
+from sglang.kernels.ops.gemm import dense_bf16_gemm_warp_splitk_qkv as stock
 
 logger = logging.getLogger(__name__)
 
 # Whether eligible calls take this path; a same-boot A/B may switch it.
 ACTIVE = True
 _READY = set()
-_START = "            for i in cutlass.range_constexpr(self.epi_tokens):\n                row = epi_first + i\n"
-_END = "            mma_tid = tidx - self.compute_warp_base * cute.arch.WARP_SIZE\n"
-
-
-def derive(src: str) -> str:
-    if src.count(_START) != 1 or src.count(_END) != 1:
-        raise RuntimeError("unexpected QKV epilogue source")
-    a, b = src.index(_START), src.index(_END)
-    body = "".join("    " + line for line in src[a:b].splitlines(True))
-    guard = (
-        "            epi_inv_k = cutlass.Float32(0)\n"
-        "            epi_inv_v = cutlass.Float32(0)\n"
-        "            if warp_idx == self.compute_warp_base:\n"
-    )
-    return src[:a] + guard + body + src[b:]
-
-
-@functools.cache
-def module():
-    from sglang.kernels.ops.gemm import dense_bf16_gemm_warp_splitk_qkv as stock
-
-    work = tempfile.TemporaryDirectory(prefix="sglang-qkv-leader-")
-    path = Path(work.name) / "ergo_qkv_leader_impl.py"
-    path.write_text(derive(Path(stock.__file__).read_text()))
-    name = "sglang.kernels.ops.gemm._ergo_qkv_leader_impl"
-    spec = importlib.util.spec_from_file_location(name, path)
-    mod = importlib.util.module_from_spec(spec)
-    mod._source_dir = work
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
+_run_leader = functools.partial(stock.run_qkv_norm_rope_kv, leader_loads=True)
 
 
 def eligible(key) -> bool:
@@ -68,8 +35,7 @@ def _bits(t):
 
 
 def compare(key, weight=None, qw=None, kw=None, table=None, cases=6):
-    """[words, differing words] of the derived kernel against the stock one."""
-    from sglang.kernels.ops.gemm import dense_bf16_gemm_warp_splitk_qkv as stock
+    """[words, differing words] of the leader kernel against the stock one."""
 
     dev_i, n, k, tactic, nq, nkv, eps, _, wdt, _, _, early, _ = key
     dev = f"cuda:{dev_i}"
@@ -88,7 +54,7 @@ def compare(key, weight=None, qw=None, kw=None, table=None, cases=6):
         loc = torch.randperm(64, device=dev, generator=g)[:m].contiguous()
         pos = torch.randint(0, table.shape[0], (m,), device=dev, generator=g)
         res = []
-        for fn in (stock.run_qkv_norm_rope_kv, module().run_qkv_norm_rope_kv):
+        for fn in (stock.run_qkv_norm_rope_kv, _run_leader):
             kc = torch.zeros((64, 128), dtype=torch.bfloat16, device=dev)
             vc = torch.zeros_like(kc)
             qkv = torch.zeros((m, n), dtype=torch.bfloat16, device=dev)
@@ -122,7 +88,7 @@ def prepare(key) -> None:
     if not eligible(key):
         return
     try:
-        module().precompile_qkv_epilogue(key)
+        stock.precompile_qkv_epilogue(key, leader_loads=True)
         words, bad = compare(key)
     except Exception:  # noqa: BLE001 - optional kernel
         logger.exception("Ergo QKV leader loads unavailable")
@@ -138,4 +104,4 @@ def prepare(key) -> None:
 
 
 def runner(key, default):
-    return module().run_qkv_norm_rope_kv if ACTIVE and key in _READY else default
+    return _run_leader if ACTIVE and key in _READY else default

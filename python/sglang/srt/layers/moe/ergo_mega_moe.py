@@ -6,8 +6,8 @@ Ergo's experts are ReLU2 and not gated, and each expert's output is RMS-normaliz
 with that expert's own gain before the route-weighted sum
 (``ErgoMoEFeedForward._finalize_routes``). DeepGEMM's SM100 FP8 x FP4 MegaMoE runs
 the whole block in one persistent kernel: dispatch, the ReLU2 FC1, FC2, the
-per-expert norm and gain, and the weighted combine. It needs the patched
-sgl-deep-gemm of ``docker/ergo/deepgemm`` (``activation="relu2"`` and a
+per-expert norm and gain, and the weighted combine. It needs the Ergo build of
+sgl-deep-gemm (``activation="relu2"`` and a
 ``[num_local_experts, hidden]`` ``post_expert_norm_weight``). The routed scaling
 factor is already in the top-k weights, which the kernel applies after the norm,
 as Ergo does.
@@ -56,13 +56,11 @@ _SMALL_M_FLAGS = envs.SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M.get()
 _SMALL_M_MAX_ROWS = envs.SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M_MAX_ROWS.get()
 _DG_TUNE = envs.SGLANG_OPT_ERGO_MEGA_MOE_DG_TUNE.get()
 if _DG_TUNE:
-    from sglang.srt import ergo_dg_overlay
-
     if _SMALL_M_FLAGS != 19:
         raise ValueError(
             "SGLANG_OPT_ERGO_MEGA_MOE_DG_TUNE needs SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M=19"
         )
-    _SMALL_M_MAX_ROWS = max(_SMALL_M_MAX_ROWS, ergo_dg_overlay.MAX_ROWS)
+    _SMALL_M_MAX_ROWS = max(_SMALL_M_MAX_ROWS, 96)
 _FUSED_GATE_MAX_ROWS = min(128, envs.SGLANG_OPT_ERGO_MEGA_MOE_FUSED_GATE_MAX_ROWS.get())
 _GEMM_ROUTER_MIN_ROWS = envs.SGLANG_OPT_ERGO_MEGA_MOE_GEMM_ROUTER_MIN_ROWS.get()
 _small_m_configured = False
@@ -117,12 +115,41 @@ _DP = None
 _ROW_BOUNDS = None
 
 
+def _configure_ergo_kernel(deep_gemm) -> None:
+    """Select the packaged kernel before creating buffers or compiling launches."""
+    if _DG_TUNE:
+        policy = "tp8-tuned"
+        digest = "c4ea982af9ea1ba18d04c474513edecbfde9aed8f008040b7f2c39735ece69dd"
+    elif _DP is not None and not _DP.gather:
+        # The stock broadcast crosses attention groups and corrupts their rows.
+        if _DP.attn_tp != 8 or _DP.num_ranks not in (16, 32):
+            raise ValueError("Ergo wide broadcast requires EP16 or EP32 over TP8")
+        policy = "wide-exact-v2"
+        digest = "533a298ab508047896d07849ee9c9f38158ee1e25762edf9d106464f206f76a6"
+    else:
+        return
+    configure = getattr(deep_gemm.mega, "configure_ergo_moe", None)
+    if configure is None or configure(policy) != digest:
+        raise RuntimeError(
+            f"Expected the {policy} kernel from sgl-deep-gemm 0.2.9+ergo.2"
+        )
+    logger.info(
+        "Ergo MegaMoE %s DeepGEMM header %s from %s",
+        "tuned" if _DG_TUNE else policy,
+        digest,
+        deep_gemm.__file__,
+    )
+
+
 def _configure_small_m(deep_gemm) -> bool:
     """Hand SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M to DeepGEMM, which reads its variables
     at every launch; True when the small-M kernels can be selected. Once per
     process."""
     global _small_m_configured
+    if not _small_m_configured:
+        _configure_ergo_kernel(deep_gemm)
     if not _SMALL_M_FLAGS:
+        _small_m_configured = True
         return False
     features = getattr(getattr(deep_gemm, "mega", None), "SMALL_M_FEATURES", None)
     if features is None:
@@ -142,12 +169,6 @@ def _configure_small_m(deep_gemm) -> bool:
             f"DeepGEMM's small-M features {features}."
         )
     if not _small_m_configured:
-        if _DG_TUNE:
-            logger.info(
-                "Ergo MegaMoE tuned DeepGEMM header %s from %s",
-                ergo_dg_overlay.require(deep_gemm),
-                deep_gemm.__file__,
-            )
         os.environ["DG_MEGA_MOE_SMALL_M"] = str(_SMALL_M_FLAGS)
         os.environ["DG_MEGA_MOE_SMALL_M_MAX_TOKENS"] = str(_SMALL_M_MAX_ROWS)
         names = [k for k, v in features.items() if _SMALL_M_FLAGS & v]
@@ -200,7 +221,12 @@ def check_ergo_mega_moe_parallelism() -> None:
             )
         if parallel.moe_ep_size > 32:
             raise ValueError("Ergo MegaMoE supports at most 32 EP ranks.")
-        if envs.SGLANG_OPT_ERGO_EP8_REPLICAS.get() or _DG_TUNE or _GEMM_ROUTER_MIN_ROWS or _FUSED_GATE_MAX_ROWS != 8:
+        if (
+            envs.SGLANG_OPT_ERGO_EP8_REPLICAS.get()
+            or _DG_TUNE
+            or _GEMM_ROUTER_MIN_ROWS
+            or _FUSED_GATE_MAX_ROWS != 8
+        ):
             raise ValueError(
                 "SGLANG_OPT_ERGO_MEGA_MOE_DP excludes expert replicas, DG_TUNE and the "
                 "GEMM router and fused gate row knobs."
@@ -268,6 +294,7 @@ def get_ergo_mega_moe_buffer(module: ErgoMoEFeedForward) -> SymmBuffer:
                 raise RuntimeError(
                     "Allocate the Ergo MegaMoE buffer before CUDA graph capture."
                 )
+            _configure_small_m(deep_gemm)
             buf = SymmBuffer(
                 group,
                 experts.num_experts,
@@ -293,7 +320,6 @@ def get_ergo_mega_moe_buffer(module: ErgoMoEFeedForward) -> SymmBuffer:
             )
             # Only the SM100 kernels read the SM locality map; stop the MLOPart helper.
             _destroy_mega_moe_localizer()
-            _configure_small_m(deep_gemm)
             _warm_up_kernels(module, buf)
             if _EXCHANGE_MIN_ROWS > 0 and not _EXCHANGE:
                 _init_exchange(module, buf)
@@ -1325,6 +1351,8 @@ def _route_into_buffer(
         phys_ids=(
             module.replica_prim_phys
             if replicas
-            else None if _BALANCE is None else module.expert_balance.table
+            else None
+            if _BALANCE is None
+            else module.expert_balance.table
         ),
     )
